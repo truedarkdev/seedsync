@@ -9,6 +9,7 @@ from bottle import HTTPResponse
 from common import Context, overrides
 from common.breadcrumb_trace import unavailable_trace_health
 from controller import Controller
+from controller.peer_observation import PeerObservations
 from ..web_app import IHandler, WebApp
 
 
@@ -52,6 +53,14 @@ class PerformanceDiagnosticsHandler(IHandler):
             return HTTPResponse(body="limit is outside the retained sample bounds", status=400)
         payload = self.__context.performance_diagnostics.snapshot(since_sequence, limit)
         payload["runtime_counts"] = self.__controller.runtime_counters.snapshot()
+        if payload.get("enabled") is True:
+            try:
+                observations = self.__controller.peer_observations
+                if isinstance(observations, PeerObservations):
+                    generation = self.__context.performance_diagnostics.duration_generation()
+                    payload["peer_placement"] = observations.snapshot(generation)
+            except Exception:
+                pass
         breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
         health_snapshot = getattr(breadcrumb_trace, "performance_diagnostic_health_snapshot", None)
         if callable(health_snapshot):

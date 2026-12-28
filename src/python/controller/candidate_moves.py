@@ -45,6 +45,7 @@ from .update_timing import _ModelFinalizationBreadcrumbSpan
 
 from .candidate_publication import CandidatePublication, clear_floor
 from .pending_observation import PendingObservation
+from .peer_observation import observe_peer
 
 if TYPE_CHECKING:
     pass
@@ -148,6 +149,9 @@ class CandidateMoves:
                         )
                     ),
                 )
+                if not file.is_dir:
+                    observe_peer(self.controller, file_id, "route", placement=placement,
+                                 regular=regular, recovering=recovering)
                 if authority.folder_peer and placement.route is not None:
                     # The writer only captures and joins evidence. Worker results
                     # cannot bypass the current scan, poll or ownership checks.
@@ -337,6 +341,8 @@ class CandidateMoves:
             move_result = self.automatic_move(file.name, file.path_pair_id, boundary)
         else:
             move_result = self.move_from_staging(file.name, file.path_pair_id)
+        if not file.is_dir:
+            observe_peer(self.controller, file.file_id, "move", result=move_result)
         if boundary is not None and AutomaticMoveOutcome.resolve(move_result).published:
             try:
                 receipt = boundary.final_publication
@@ -445,6 +451,8 @@ class CandidateMoves:
         place = partial(self.execute, file, route, trace_completion_gate, quiet)
         with self.attempts.execute(file, place, quiet=quiet) as outcome:
             if isinstance(outcome, MoveReservationDenial):
+                if not file.is_dir:
+                    observe_peer(self.controller, file.file_id, "reservation")
                 reason = outcome.value
                 if trace_completion_gate:
                     with suppress(Exception):

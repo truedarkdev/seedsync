@@ -666,6 +666,15 @@ class PerformanceDiagnosticsCollector:
         """Return the current generation after observing the enable state."""
         return self.duration_worker_state()[1]
 
+    def observation_generation(self) -> int | None:
+        """Skip optional events if the sampler is busy, disabled or changing sessions."""
+        if not self.__enabled_getter() or not self.__lock.acquire(blocking=False):
+            return None
+        try:
+            return self.__active_generation if self.__enabled_state is True else None
+        finally:
+            self.__lock.release()
+
     def __clear_active_if_disabled(self, enabled: Optional[bool] = None) -> None:
         """Drop in-flight spans when diagnostics is hot-disabled.
 

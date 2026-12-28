@@ -1226,6 +1226,76 @@ def test_reserved_peer_link_rechecks_authority_after_slow_writer(retired_regular
 
 
 @pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair,change", [
+    ("pair-a", "current"), ("pair-b", "current"), ("pair-a", "incomplete"),
+    ("pair-a", "resumed"), ("pair-a", "stop"), ("pair-a", "shutdown"), ("pair-a", "stalled"),
+])
+def test_prepared_link_uses_poll_harvest_without_restarting(retired_regular, peer_pair, change, monkeypatch):
+    from controller.lftp_operation_owner import LftpCommand, LftpExecutionTrace
+    from lftp import Lftp
+    from model.transfer import TransferPoll
+    from unittest.mock import MagicMock
+
+    controller, _, key, source, destination, place, _ = retired_regular
+    controller.scan_authority.local = set()
+    controller._Controller__model_builder.set_unknown_local_path_pair_ids({"pair-a"})
+    owner = controller._Controller__lftp_owner
+    stage = controller._Controller__path_pair_staging_paths[peer_pair]
+    remote = controller._Controller__path_pairs_by_id[peer_pair].remote_path
+    name = source.name if change == "resumed" else "peer.bin"
+    peer = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, name, "",
+                         remote_path=os.path.join(remote, name), local_path=stage)
+    peer.path_pair_id = peer_pair
+    rows = ((peer.file_id, peer_pair, peer.remote_path, peer.local_path, peer.type, peer.state, None),)
+    poll = TransferPoll([peer], True, change != "incomplete", rows)
+
+    def reject_rename(*_):
+        raise OSError(errno.EINVAL, "unsupported")
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    with controller.decisions.turn():
+        assert place(wait=False) is Controller.MoveFromStagingResult.DEFERRED
+        job = controller._peer_links._jobs[key]
+        deadline = time.monotonic() + 2
+        while not controller.decisions._pending:
+            assert time.monotonic() < deadline
+            time.sleep(.002)
+        # A completed poll is still unavailable until the writer adopts it.
+        owner.status.begin_poll(asynchronous=True)
+        owner.status.refresh_at()
+        assert owner.submit(LftpCommand("status", lambda: poll), LftpExecutionTrace())
+        assert owner.status_future.result(2) is poll
+        controller.decisions.serve()
+        assert controller.decisions._pending and not job.committed
+        assert source.exists() and not destination.exists()
+    if change == "shutdown":
+        controller.exit()
+    elif change == "stalled":
+        # The writer cannot collect this transport. Stop yielding after
+        # one further turn, without starting a second worker or journal.
+        for _ in range(2):
+            with controller.decisions.turn():
+                controller.decisions.serve()
+        owner.discard_status()
+    else:
+        if change == "stop":
+            controller.queue_command(Controller.Command(Controller.Command.Action.STOP, key))
+        with patch.object(controller, "_Controller__lftp", MagicMock(spec=Lftp, last_status_poll_healthy=True)):
+            controller.runtime_turn.run()
+            assert owner.status_future is None and owner.status.adopted.statuses is poll.statuses
+    if change != "current":
+        assert isinstance(job.future.exception(2), placement_publication.MovePublicationDeferred)
+        controller._peer_links.harvest()
+        assert not job.committed and not destination.exists() and source.read_bytes() == b"selected"
+        assert key not in controller._move_attempts.entries
+        return
+    assert job.future.result(2) is None
+    controller._peer_links.harvest()
+    assert job.committed and not source.exists() and destination.read_bytes() == b"selected"
+    assert key in controller._Controller__persist.final_move_succeeded_file_names
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
 @pytest.mark.parametrize("peer_pair", ["pair-a", "pair-b"])
 def test_peer_commands_during_queued_link_decision(retired_regular, peer_pair, monkeypatch):
     controller, peer_id, key, source, destination, place, serve = retired_regular

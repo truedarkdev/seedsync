@@ -28,8 +28,9 @@ class OwnerDecisions:
         self._wake = wake
         self._owner: Thread | None = None
         self._scheduled = False
+        self._turn_number = 0
         self.admission = ObservedLock("turn_admission", getLogger(__name__))
-        self._pending: deque[tuple[bool, Callable[[], None]]] = deque()
+        self._pending: deque[tuple[bool, Callable[[], bool]]] = deque()
         self._closed = False
 
     def start(self, *, scheduled: bool = False) -> None:
@@ -52,6 +53,7 @@ class OwnerDecisions:
             if self._owner is not None:
                 raise RuntimeError("Concurrent controller updates")
             self._owner = current_thread()
+            self._turn_number += 1
         finally:
             self.admission.release()
         try:
@@ -63,16 +65,16 @@ class OwnerDecisions:
                timeout: float = DECISION_TIMEOUT, *, pre_send: bool = False) -> _Result:
         return self._request(check, unavailable, timeout, pre_send=pre_send)
 
-    def decide_reserved(self, check: Callable[[], bool]) -> bool:
+    def decide_reserved(self, check: Callable[[], bool], *, pending: Callable[[], bool] | None = None) -> bool:
         """A reserved background worker waits for the writer or shutdown.
 
         No user request or shared lock may wait on this path. The reservation
         protects the worker's intent, never the freshness of its evidence.
         """
-        return self._request(check, False, None, pre_send=False)
+        return self._request(check, False, None, pre_send=False, pending=pending)
 
     def _request(self, check: Callable[[], _Result], unavailable: _Result,
-                 timeout: float | None, *, pre_send: bool) -> _Result:
+                 timeout: float | None, *, pre_send: bool, pending: Callable[[], bool] | None = None) -> _Result:
         if self._closed or (timeout is not None and timeout <= 0):
             return unavailable
         if (self._owner is None and not self._scheduled) or self._owner is current_thread():
@@ -80,15 +82,30 @@ class OwnerDecisions:
 
         deadline = None if timeout is None else monotonic() + timeout
         result: Future[_Result] = Future()
+        last_turn: int | None = None
 
-        def run() -> None:
+        def run() -> bool:
+            nonlocal last_turn
+            # The first checks can precede status harvest. Give the scheduled
+            # writer through its next update to adopt that poll. A stalled
+            # transport cannot keep the reservation across further turns.
+            if pending is not None and self._scheduled and not self._closed:
+                try:
+                    if last_turn is None:
+                        last_turn = self._turn_number + 1
+                    if self._turn_number <= last_turn and pending():
+                        return False
+                except Exception:
+                    # The normal authority check still decides the request.
+                    pass
             if not result.set_running_or_notify_cancel():
-                return
+                return True
             try:
                 expired = deadline is not None and monotonic() >= deadline
                 result.set_result(unavailable if self._closed or expired else check())
             except BaseException as error:
                 result.set_exception(error)
+            return True
 
         self._pending.append((pre_send, run))
         # Close can race the append. Either the owner drains this request or
@@ -132,10 +149,15 @@ class OwnerDecisions:
                 # that arrived before a folder's ownership check.
                 if pre_send_only and not self._pending[0][0]:
                     return
-                _, run = self._pending.popleft()
+                pre_send, run = self._pending.popleft()
             except IndexError:  # Shutdown has already refused this batch.
                 break
-            run()
+            if not run():
+                self._pending.append((pre_send, run))
+                # Close may have drained the queue while this check ran.
+                if self._closed:
+                    self._drain()
+                    return
 
     def close(self) -> None:
         self._closed = True

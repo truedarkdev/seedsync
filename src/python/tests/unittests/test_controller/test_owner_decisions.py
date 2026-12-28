@@ -139,3 +139,23 @@ def test_expired_send_cannot_run_from_a_late_render_checkpoint():
     owner.serve()
     check.assert_not_called()
     owner.close()
+
+
+def test_close_during_reserved_yield_cannot_strand_worker_or_admit_late():
+    wake = Event()
+    owner = OwnerDecisions(wake.set)
+    owner.start(scheduled=True)
+    check = Mock()
+
+    def pending():
+        # Close drained an empty queue while the writer held this check.
+        owner.close()
+        return True
+
+    with ThreadPoolExecutor(1) as pool, owner.turn():
+        answer = pool.submit(owner.decide_reserved, check, pending=pending)
+        assert wake.wait(1)
+        owner.serve()
+        assert answer.result(timeout=1) is False
+    check.assert_not_called()
+    assert not owner._pending

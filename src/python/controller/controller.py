@@ -152,6 +152,7 @@ from .path_pair_refresh import PathPairRefresh, PathPairRefreshRequests, Refresh
 from .process_shutdown import ProcessShutdown, WorkerHealth
 from .runtime_turn import CommandPhases, RuntimeConfiguration, RuntimeModelTurn, RuntimeTurn, RuntimeTurnWork
 from .retry_observation import RetryObservations
+from .peer_observation import PeerObservations
 from .runtime_shutdown import PendingRuntimeCommands, RuntimeShutdown, RuntimeWorkClose, RuntimeWorkersClose, TransferShutdown
 from .process_wake import ProcessCadence, ProcessWake, busy, queue_busy, scanners_pending, transfer_active
 from .poll_trace import PollTrace
@@ -429,6 +430,7 @@ class Controller:
         self._lftp_status = self.__lftp_owner.status
         # Diagnostic-only lineage for the current PTY status poll.
         self._poll_trace = PollTrace()
+        self.peer_observations = PeerObservations()
         self.__bind_transfer_status()
         self.__pending_queues = QueueDispatchRegistry()
         self.__native_children = NativeChildRecovery[_NativeChildAuthority](self.wake_process)

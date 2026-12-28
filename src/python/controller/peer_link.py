@@ -14,6 +14,7 @@ from model import ModelError, ModelFile
 
 from . import retirement_journal
 from .automatic_move import AutomaticMoveMarkers
+from .peer_observation import observe_peer
 from .automatic_placement import _AutomaticMoveBoundary, move_publication_binding
 from .placement_commands import PlacementCommandScope
 from .placement_completion import MoveBinding, MoveFromStagingResult, PlacementCompletion, PlacementOperation, PlacementOutcome
@@ -45,7 +46,10 @@ class _Link:
 
     def run(self, release: Callable[[], None]) -> OSError | None:
         try:
-            return self._publish()
+            observe_peer(self.controller, self.key, "worker")
+            rejected = self._publish()
+            observe_peer(self.controller, self.key, "journal_returned", error=rejected)
+            return rejected
         finally:
             release()
 
@@ -60,10 +64,11 @@ class _Link:
         )
 
     def _permit(self, link: Callable[[], None]) -> None:
+        observe_peer(self.controller, self.key, "prepared")
         # Keep this prepared intent across long renders. Only the reserved
         # worker waits. Shutdown refuses an unserved request and the writer
         # rechecks every ownership and evidence predicate before granting it.
-        if self.cancelled or not self.controller.decisions.decide_reserved(self._commit):
+        if self.cancelled or not self.controller.decisions.decide_reserved(self._commit, pending=self._poll_pending):
             raise MovePublicationDeferred()
         # The writer committed this one operation while holding the command
         # gate. The reservation excludes overlapping commands and refresh
@@ -74,9 +79,16 @@ class _Link:
                 raise MovePublicationDeferred()
         try:
             link()
+            observe_peer(self.controller, self.key, "linked")
         except OSError:
             self.tracker.uncertain()
             raise
+
+    def _poll_pending(self) -> bool:
+        if self.cancelled or self.controller._Controller__lftp_owner.status_future is None:
+            return False
+        observe_peer(self.controller, self.key, "await_poll")
+        return True
 
     def _current(self) -> ModelFile | None:
         controller, key = self.controller, self.key
@@ -101,6 +113,8 @@ class _Link:
         file = self._current()
         if self.cancelled or self.committed or file is None or not controller._completion_custody().root_ownership_clear(
                 file, reservation=self.scope):
+            observe_peer(controller, self.key, "owner_changed" if self.cancelled or self.committed or file is None
+                         else "custody_denied")
             return False
         # A newer scan may have displaced the original proof. Rebuild the
         # gate only from a current matching proof for the same retired job.
@@ -111,6 +125,7 @@ class _Link:
         if (proof is None or proof.get("source_identity") != file_stamp(self.attempt.identity)
                 or proof.get("root_authority") != self.attempt.roots
                 or not controller._Controller__model_builder.has_verified_pending_regular_source(self.key, proof["root"])):
+            observe_peer(controller, self.key, "proof_changed")
             return False
         scans = controller.stage_execution.scans
         self.scan = scans.publication(file.name, file.path_pair_id, boundary)
@@ -120,7 +135,9 @@ class _Link:
         def commit() -> None:
             self.committed = True
 
-        return boundary.publish_no_replace(commit)
+        granted = boundary.publish_no_replace(commit)
+        observe_peer(controller, self.key, "committed" if granted else "commit_denied")
+        return granted
 
     def failed(self) -> None:
         from .stage_publication import request_final_move_scan
@@ -209,24 +226,30 @@ class PeerLinks:
         copies = controller.placement_continuity.copies
         lane = copies.link_attempt(pair, key) if copies is not None else None
         if retirement is None or remote is None or lane is None:
+            observe_peer(controller, key, "unsupported" if retirement is None else
+                         "missing_remote" if remote is None else "no_lane")
             return
         scope = PlacementCommandScope.retry(name, pair, retry_root_logical_scopes(name, *journal.roots))
         job = _Link(controller, key, scope, binding, attempt, retirement, remote)
         moves = controller._move_attempts
         with self._admission:
             if self._closed or controller._retain_runtime is None:
+                observe_peer(controller, key, "closed")
                 return
             release = controller._retain_runtime()
             if release is None:
+                observe_peer(controller, key, "no_lease")
                 return
             try:
                 # The original turn can release only its old token, not this owner.
                 with moves.lock:
                     if moves.entries.get(key) is not token or any(
                             other != key and scope.overlaps_path(other) for other in moves.entries):
+                        observe_peer(controller, key, "overlap")
                         return
                     moves.entries[key] = scope
                 self._jobs[key] = job
+                observe_peer(controller, key, "submit")
                 job.future = lane.run_native_child(lambda: job.run(release))
             finally:
                 if job.future is None:
@@ -250,10 +273,14 @@ class PeerLinks:
     def finish(self, key: str) -> MoveFromStagingResult:
         job = self._jobs[key]
         try:
-            return job.settle()
+            result = job.settle()
+            observe_peer(self._controller, key, "harvest", result=result)
+            return result
         except MovePublicationDeferred:
+            observe_peer(self._controller, key, "harvest", result=MoveFromStagingResult.DEFERRED)
             return MoveFromStagingResult.DEFERRED
         except OSError as error:
+            observe_peer(self._controller, key, "harvest", result=MoveFromStagingResult.FAILED, error=error)
             job.failed()
             self._controller.logger.warning("Regular placement interrupted (errno %s)", error.errno)
             return MoveFromStagingResult.FAILED
