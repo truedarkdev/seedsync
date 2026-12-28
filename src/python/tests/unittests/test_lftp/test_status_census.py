@@ -249,3 +249,57 @@ def test_single_complete_summary_cannot_survive_following_eof():
     later, healthy, census = backend._status_with_private_census()
     assert not later and healthy is False and census is False
     assert backend._running_row_provenance(rows) is LftpRunningRowProvenance.UNAVAILABLE
+
+
+PGET_A = '[2] pget -c /remote/second -o /stage/'
+PGET_B = '[3] pget -c "/remote/third file" -o /stage/'
+PGET_LEAD = f'Now executing: {PGET_A} -- 2.5 MiB/s\n-{PGET_B} -- 900.1 KiB/s\n'
+PGET_QUEUE = 'Commands queued:\n1. pget -c /remote/fourth -o /stage/\n'
+PGET_ROWS = (f'{PGET_A}  -- 2.5 MiB/s\nsftp://user:@host/remote\n'
+             f'{PGET_B}  -- 900.1 KiB/s\nsftp://user:@host/remote\n')
+
+
+@pytest.mark.parametrize('queue', ['', PGET_QUEUE])
+@pytest.mark.parametrize('connecting', [False, True])
+def test_pget_slot_handoff_reports_complete_native_poll(queue, connecting):
+    from unittest.mock import MagicMock
+    from tests.unittests.test_lftp.test_lftp import TestLftp
+
+    backend = TestLftp._build_status_poll_test_lftp()
+    backend._Lftp__job_status_parser = LftpJobStatusParser()
+    frame = PREFIX + PGET_LEAD + queue + PGET_ROWS
+    if connecting:
+        frame = frame.replace(' -- 900.1 KiB/s', '')
+    backend._Lftp__run_command = MagicMock(return_value=frame)
+    poll = backend.poll_transfers()
+    assert poll.healthy and poll.complete
+    assert [row.name for row in poll.statuses] == (['fourth'] if queue else []) + ['second', 'third file']
+    assert len(poll.rows) == len(poll.statuses)
+
+
+@pytest.mark.parametrize('lead,queue,rows', [
+    (PGET_LEAD, '', PGET_ROWS.split(PGET_B)[0]),
+    (PGET_LEAD.replace('900.1', '900.2'), '', PGET_ROWS),
+    (PGET_LEAD.replace('third file', 'other'), '', PGET_ROWS),
+    (PGET_LEAD.replace(PGET_B, PGET_A), '', PGET_ROWS),
+    (PGET_LEAD, '', PGET_ROWS.replace('[3]', '[2]')),
+    (PGET_LEAD, '', PGET_ROWS.replace('  --', '   --')),
+    (PGET_LEAD, '', PGET_ROWS + 'unrecognized detail\n'),
+    (PGET_LEAD, '', PGET_ROWS + '\x1b[?2004h\n'),
+    (PGET_LEAD, PGET_QUEUE.replace('fourth', 'second'), PGET_ROWS),
+    (PGET_LEAD, PGET_QUEUE.replace('fourth', './second'), PGET_ROWS),
+    (PGET_LEAD, PGET_QUEUE.replace('fourth', 'nested/second'), PGET_ROWS),
+    (PGET_LEAD, PGET_QUEUE.replace('/stage/', 'stage/'), PGET_ROWS),
+    (PGET_LEAD, PGET_QUEUE.replace('-c', '-x'), PGET_ROWS),
+    (PGET_LEAD, PGET_QUEUE.replace('pget', 'get'), PGET_ROWS),
+    (PGET_LEAD.replace('[3]', '[0]'), '', PGET_ROWS.replace('[3]', '[0]')),
+    (PGET_LEAD.replace('KiB/s', 'oops/'), '', PGET_ROWS.replace('KiB/s', 'oops/')),
+    (PGET_LEAD, PGET_QUEUE.replace('1.', '2.'), PGET_ROWS),
+    (PGET_LEAD, PGET_QUEUE + '2. ...\n', PGET_ROWS),
+    (PGET_LEAD.replace('/remote/', 'remote/'), '', PGET_ROWS.replace('/remote/', 'remote/')),
+])
+def test_ambiguous_pget_handoff_cannot_retire_missing_jobs(lead, queue, rows):
+    parser = LftpJobStatusParser()
+    parser.parse(PREFIX + lead + queue + rows)
+    assert parser.last_census_complete is False
+    assert parser.last_running_row_provenance is LftpRunningRowProvenance.UNAVAILABLE
