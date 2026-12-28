@@ -136,16 +136,22 @@ class ChildTransfers:
 
     @staticmethod
     def _rebinds_checkpoint(
-            active: int, selected: int | None, measured: _TransferState,
+            stage: SystemFile, selected: int | None, measured: _TransferState,
             previous: _RecentLiveTransferSnapshot | None, total: int,
     ) -> bool:
+        # A mirror may still write its old open inode after pathname
+        # replacement. Neither matching scans nor a later byte count can
+        # transfer that job's measurement to the new inode.
+        if previous is None or previous.stage_checkpoint is None or not previous.stage_checkpoint.owns(stage):
+            return False
+        active = stage.size
         # Agreement between two reset scans alone cannot validate a repeated
         # pre-reset sample. Require agreement with the new baseline or
         # progress from a positive count that both scans have reached.
         size = measured.size_local
         if selected != active or measured.size_remote != total or size is None or not active <= size <= total:
             return False
-        prior = previous.measurement if previous is not None else None
+        prior = previous.measurement
         before = prior.size_local if prior is not None else None
         return size == active or (before is not None and 0 < before <= active < size)
 
@@ -167,7 +173,7 @@ class ChildTransfers:
                 if mirror_stage.status_sidecar_ready:
                     selected = local.size if local is not None and local.status_sidecar_ready else None
                     if not reset_checkpoint or self._rebinds_checkpoint(
-                            mirror_stage.size, selected, live_observation.raw, prior, remote.size,
+                            mirror_stage, selected, live_observation.raw, prior, remote.size,
                     ):
                         checkpoint = MirrorCheckpoint(mirror_stage.active_stat_witness, mirror_stage.size, selected)
                 elif (transfer.size_local and self.mirror_handoff_bytes(
@@ -319,6 +325,9 @@ class ChildRenderer:
                 previous = (self.transfers.retention.recent.get(_child_file_id) or
                             self.transfers.retention.stopped.get(_child_file_id))
                 if (observation.status.type == TransferKind.FOLDER_WORK and previous is not None
+                        and previous.root_file_id == observation.file_id
+                        and previous.lftp_job_id == observation.status.id
+                        and previous.lftp_job_type == observation.status.type.value
                         and previous.stage_checkpoint is not None
                         and previous.stage_checkpoint.regressed(mirror_stage, _local_child)):
                     # A fresh measurement still counts. Neither a retained

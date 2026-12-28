@@ -1,0 +1,88 @@
+"""A running mirror may continue writing an inode that left its staged path."""
+
+import os
+import sys
+
+import pytest
+
+from controller.model_builder import ModelBuilder
+from controller.model_query import capture_model_page, render_model_records
+from controller.scan import LocalScanner, MultiPathActiveScanner, MultiPathLocalScanner
+from lftp import LftpJobStatus
+from model import ModelFile
+from system import SystemFile
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Active inode observations")
+@pytest.mark.parametrize("event", ["same", "rename", "replacement", "lost_then_replaced", "new_job"])
+def test_mirror_measurement_stays_with_its_staged_inode(tmp_path, event):
+    final, stage = tmp_path / "final", tmp_path / "stage"
+    folder = stage / "folder"
+    final.mkdir()
+    folder.mkdir(parents=True)
+    name = folder / "leaf"
+    payload = folder / "leaf.lftp" if event == "rename" else name
+    payload.write_bytes(b"a" * 1000)
+    sidecar = payload.with_name(payload.name + ".lftp-pget-status")
+    sidecar.write_text("size=1000\n0.pos=480\n")
+    stamp = 1_700_000_000_000_000_000
+    remote = SystemFile("folder", 1000, True)
+    remote.path_pair_id = "one"
+    remote.add_child(SystemFile("leaf", 1000, mtime_ns=stamp + 123))
+    active = MultiPathActiveScanner({"one": str(stage)}, use_temp_file=True)
+    active.set_active_files([("folder", "one", "one")])
+    local = MultiPathLocalScanner([LocalScanner(str(final), True, staging_path=str(stage), path_pair_id="one")])
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+    key = ModelFile.build_file_id("folder", "one")
+
+    def render(count=None, *, job=7, verifying=False, missing=False):
+        status = LftpJobStatus(job, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")
+        status.path_pair_id = "one"
+        status.total_transfer_state = LftpJobStatus.TransferState(900, 1000, 90, 5, 1)
+        if count is not None or verifying:
+            status.add_active_file_transfer_state("leaf", LftpJobStatus.TransferState(
+                count, 1000 if count is not None else None, count // 10 if count is not None else None, 5, 1,
+            ))
+        builder.set_lftp_statuses([status])
+        builder.set_local_files(local.scan())
+        builder.set_active_files([] if missing else active.scan(), check_layout=True)
+        builder.request_rebuild()
+        model = builder.build_model()
+        rows = render_model_records(capture_model_page(model, "one", 10, None, None, key))["records"]
+        row, = rows
+        assert row["file_id"] == ModelFile.build_file_id("folder/leaf", "one")
+        assert not row["final_move_succeeded"]
+        return row["view"]["transferred"]
+
+    with payload.open("r+b", buffering=0) as writer:
+        assert render(490) == 490
+        replaced = event in ("replacement", "lost_then_replaced", "new_job")
+        if replaced:
+            incoming = folder / "incoming"
+            incoming.write_bytes(b"b" * 1000)
+            incoming.replace(name)
+            assert not os.path.samestat(os.fstat(writer.fileno()), name.stat())
+        if event == "rename":
+            sidecar.unlink()
+            payload.rename(name)
+            os.utime(name, ns=(stamp,) * 2)
+            assert os.path.samestat(os.fstat(writer.fileno()), name.stat())
+        else:
+            sidecar.write_text("size=1000\n0.pos=500\n")
+            if event == "lost_then_replaced":
+                assert render(700, missing=True) == 700
+            writer.seek(899)
+            writer.write(b"x")
+        for count in (900, 910):
+            assert render(count) == count
+        assert render(verifying=True) == (None if replaced else 910)
+        assert render() == (500 if replaced else 910)
+        if replaced:
+            assert name.read_bytes() == b"b" * 1000
+            assert not builder.has_complete_local_coverage(key)
+        if event == "new_job":
+            # A different admitted mirror can measure the replacement.
+            assert render(550, job=8) == 550
+            assert render(verifying=True, job=8) == 550
+            assert render(job=8) == 550
