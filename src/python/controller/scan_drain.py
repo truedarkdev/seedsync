@@ -217,15 +217,28 @@ def _drain_progressive_scan_updates(
         native = getattr(controller, "native_recovery", None)
         guard = (native.guard_scan if isinstance(native, NativeRecovery)
                  else getattr(controller, "_guard_native_child_local_scan", None))
-    final_sources = final_presentation_sources(controller)
+    final_sources = final_presentation_sources(controller) if side == "local" else None
+    completions: list[tuple[str | None, object, set[str]]] = []
+
+    def remember_completion(pair: str | None, started: object, protected: set[str]) -> None:
+        completions.append((pair, started, protected))
+
     result = intake.apply(
         accumulator, binding, read_configured_pairs,
         local_guard=guard if callable(guard) else None,
         record_ingress=record_ingress if root_shape_trace_enabled else None,
         marker_trace=scan_marker_trace_enabled, root_trace=root_shape_trace_enabled,
         terminal_observer=read_terminal_observer,
-        local_pair_observer=final_sources.retire_after_local_scan if side == "local" and final_sources else None,
+        local_pair_observer=remember_completion if final_sources else None,
     )
+    if final_sources:
+        # A later manifest in this drain can revoke the earlier completion
+        # for pair adoption. Resolve presentation against the final scan cut.
+        final_sources.release_confirmed(session_token, accumulator.refreshing_final)
+        for pair, started, protected in completions:
+            final_sources.retire_after_local_scan(
+                pair, started, protected, session=session_token, refreshing=accumulator.refreshing_final,
+            )
     events = intake.events
     if terminal_selected is not None:
         with private_observation.observe_phase(terminal_selected[0], "terminal_regular_admission"):

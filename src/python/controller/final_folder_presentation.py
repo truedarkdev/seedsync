@@ -34,6 +34,9 @@ class FinalPresentationSources:
         compatible_fence: Callable[[FinalPublicationReceipt], bool],
     ) -> None:
         self.__receipts: dict[str, FinalPublicationReceipt] = {}
+        # A confirmed Final can still be waiting for the builder to stop
+        # rendering its previous Stage. These rows no longer protect custody.
+        self.__confirmed: dict[str, str] = {}
         self.__projection_pending = False
         self.__publish = publish
         self.__current_binding = current_binding
@@ -49,18 +52,21 @@ class FinalPresentationSources:
         return self.__receipts.get(file_id)
 
     def file_ids(self) -> tuple[str, ...]:
-        return tuple(self.__receipts)
+        """Only unconfirmed receipts can protect a root from absence checks."""
+        return tuple(key for key in self.__receipts if key not in self.__confirmed)
 
     def record(self, file_id: str, receipt: FinalPublicationReceipt) -> None:
         fence = receipt.scope.fence
         if ModelFile.build_file_id(fence.name, fence.pair_id) != file_id or not self.__current(
                 file_id, receipt, require_published=False):
             return
+        self.__confirmed.pop(file_id, None)
         self.__receipts[file_id] = receipt
         # A successful move hands off its source before the terminal markers publish.
         self.__reconcile(require_published=False, admitted=file_id)
 
     def discard(self, file_id: str) -> None:
+        self.__confirmed.pop(file_id, None)
         if self.__receipts.pop(file_id, None) is not None:
             self.__project()
 
@@ -81,7 +87,7 @@ class FinalPresentationSources:
         for file_id, receipt in self.__receipts.items():
             fence = receipt.scope.fence
             scan = namespaces.get(fence.pair_id)
-            if (scan is not None and scan.generation > fence.generation
+            if (file_id not in self.__confirmed and scan is not None and scan.generation > fence.generation
                     and datetime_strictly_after(scan.started_at, receipt.completed_at) is True
                     and self.__current(file_id, receipt, require_published=True)):
                 candidates[fence.pair_id, fence.name] = receipt
@@ -92,17 +98,33 @@ class FinalPresentationSources:
             self.__project()
 
     def retire_after_local_scan(
-        self, pair_id: Optional[str], started_at: object, protected: AbstractSet[str],
+        self, pair_id: Optional[str], started_at: object, protected: AbstractSet[str], *,
+        session: str | None = None, refreshing: Callable[[str | None, SystemFile], bool] | None = None,
     ) -> None:
-        if self.__remove(lambda _, receipt: (
-            receipt.scope.fence.pair_id == pair_id and receipt.source.name not in protected
-            and datetime_strictly_after(started_at, receipt.completed_at) is True
+        def retire(key: str, receipt: FinalPublicationReceipt) -> bool:
+            if (receipt.scope.fence.pair_id != pair_id or receipt.source.name in protected
+                    or datetime_strictly_after(started_at, receipt.completed_at) is not True):
+                return False
+            if session and refreshing is not None and refreshing(pair_id, receipt.source):
+                self.__confirmed[key] = session
+                return False
+            return True
+
+        if self.__remove(retire):
+            self.__reconcile()
+
+    def release_confirmed(
+        self, session: str | None, refreshing: Callable[[str | None, SystemFile], bool],
+    ) -> None:
+        if self.__confirmed and self.__remove(lambda key, receipt: key in self.__confirmed and (
+                session != self.__confirmed[key] or not refreshing(receipt.scope.fence.pair_id, receipt.source)
         )):
             self.__reconcile()
 
     def __remove(self, predicate: Callable[[str, FinalPublicationReceipt], bool]) -> bool:
         obsolete = [file_id for file_id, receipt in self.__receipts.items() if predicate(file_id, receipt)]
         for file_id in obsolete:
+            self.__confirmed.pop(file_id, None)
             del self.__receipts[file_id]
         return bool(obsolete)
 

@@ -281,10 +281,17 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
         return events
     process.pop_results = gated_pop
     first_done=threading.Event(); continue_scan=threading.Event(); scan_events=[]
+    second_done, third_started, finish_third = threading.Event(), threading.Event(), threading.Event()
     real_publish=process._ScannerProcess__publish_result
     def capture_result(result):
         real_publish(result)
         scan_events.append((result.generation, result.is_scan_final, result.failed, tuple(result.completed_path_pair_ids)))
+        if case == "source_ordinary":
+            if result.generation == 2 and result.is_scan_final:
+                second_done.set()
+            if result.generation == 3 and not result.is_scan_final and not third_started.is_set():
+                third_started.set()
+                assert finish_third.wait(10)
         if result.is_scan_final and result.generation == 1:
             first_done.set(); assert continue_scan.wait(15)
     process._ScannerProcess__publish_result=capture_result
@@ -696,8 +703,40 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                             assert not builder.has_verified_complete_staging_remote_identity(file_id)
                             assert not builder.has_complete_local_coverage(file_id)
                     if case == "source_ordinary":
+                        from model.file_record import model_file_record
                         assert publication_receipts
                         assert controller._Controller__model.get_file(file_id).state == ModelFile.State.DOWNLOADED
+                        # Drain the first post-move Final and the next manifest
+                        # together. The builder still owns the older Stage.
+                        process.force_scan(pair)
+                        continue_scan.set()
+                        assert second_done.wait(6)
+                        process.force_scan(pair)
+                        assert third_started.wait(6)
+                        try:
+                            updater.update()
+                            assert not accumulator.has_root_move_invalidation(pair, name)
+                            assert builder.get_local_source_root(file_id).is_staging
+                            assert file_id in retained and file_id not in retained.file_ids()
+                            assert pair not in controller.scan_authority.local
+                            for _ in range(2):
+                                row = model_file_record(controller._Controller__model.get_file(file_id))
+                                assert row["view"]["visible_status"] == "downloaded"
+                                assert not row["final_move_pending"] and row["complete_local_coverage"]
+                                builder.request_rebuild()
+                                updater.update()
+                        finally:
+                            finish_third.set()
+                        deadline = time.monotonic() + 6
+                        while time.monotonic() < deadline:
+                            updater.update()
+                            if file_id not in retained and pair in controller.scan_authority.local:
+                                break
+                            time.sleep(.01)
+                        assert file_id not in retained and pair in controller.scan_authority.local
+                        assert not builder.get_local_source_root(file_id).is_staging
+                        assert os.path.samestat((final / name).stat(), before_stat)
+                        assert not (stage / name).exists()
                         return
                     if case in ("source_postmove_config", "source_postmove_lifecycle"):
                         assert publication_receipts and (final/name).read_bytes() == b"0123456789"

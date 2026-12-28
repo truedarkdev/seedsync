@@ -6,6 +6,7 @@ import pytest
 from controller.controller import Controller
 from controller.final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds, FinalPresentationSources
 from controller.placement_completion import FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope
+from controller.scan.contract import LocalNamespace, ScannerResult
 from controller.scan.progressive import _ProgressiveScanAccumulator
 from model import ModelFile
 from system import SystemFile
@@ -96,6 +97,60 @@ def test_final_source_retires_only_on_newer_unprotected_local_pair(final_sources
     assert projected == {own_id: own.source, peer_id: peer.source}
     owner.retire_after_local_scan(PAIR_ID, later, set())
     assert projected == {peer_id: peer.source}
+
+
+@pytest.mark.parametrize("change", [
+    "matching", "missing", "stage", "collision", "checkpoint", "short", "mtime", "created", "peer",
+    "early_stage", "later_stage", "session", "takeover", "complete",
+])
+def test_local_completion_followed_by_next_manifest_only_bridges_matching_final(final_sources, change):
+    owner, record, projected, published, _, _ = final_sources
+    key, _ = record(PAIR_ID)
+    published.add(key)
+
+    def leaf(size=10, *, stage=False, mtime=1, created=STAMP):
+        root = SystemFile(ROOT_NAME, size, is_staging=stage, time_created=created, mtime_ns=mtime)
+        root.path_pair_id = PAIR_ID
+        return root
+
+    def event(generation, files, *, full=False):
+        return ScannerResult(
+            STAMP, files, generation=generation, session_token="local", is_progress=True,
+            is_scan_final=full, is_full_snapshot=full, scanned_path_pair_ids={PAIR_ID},
+            completed_path_pair_ids={PAIR_ID} if full else set(),
+            full_snapshot_path_pair_ids={PAIR_ID} if full else set(),
+            scan_started_at=STAMP + timedelta(seconds=generation),
+        )
+
+    source = leaf()
+    owner.record(key, FinalPublicationReceipt(MovePublicationScope(FENCE, BINDING), source, STAMP))
+    later = STAMP + timedelta(seconds=5)
+    observed = leaf(8 if change == "short" else 10, stage=change == "stage",
+                    mtime=2 if change == "mtime" else 1, created=later if change == "created" else STAMP)
+    observed.has_staging_collision = change == "collision"
+    observed.status_sidecar_ready = change == "checkpoint"
+    if change == "peer":
+        observed.path_pair_id = "other"
+    scans = _ProgressiveScanAccumulator(retain_remote_fingerprints=False)
+    scans.set_session_token("local")
+    final = event(5, [] if change == "missing" else [observed], full=True)
+    successor = event(6, [leaf(stage=True)] if change == "early_stage" else [])
+    scans.apply([final, successor])
+    owner.retire_after_local_scan(PAIR_ID, later, set(), session="local", refreshing=scans.refreshing_final)
+    assert key not in owner.file_ids()
+    assert not owner.post_move_candidates({PAIR_ID: LocalNamespace(6, frozenset(), later)})
+    bridge = change in ("matching", "later_stage", "session", "takeover", "complete")
+    assert (key in projected) is bridge
+    if not bridge:
+        return
+    if change == "later_stage":
+        scans.apply([event(6, [leaf(stage=True)])])
+    if change == "complete":
+        scans.apply([event(6, [leaf()], full=True)])
+    if change == "takeover":
+        owner.transfer_takeover({key}, set())
+    owner.release_confirmed("new" if change == "session" else "local", scans.refreshing_final)
+    assert (key in projected) is (change == "matching")
 
 
 def test_final_source_scoped_takeover_and_lifecycle_discard_keep_peer_sources(final_sources):

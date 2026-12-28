@@ -1666,6 +1666,22 @@ class _ProgressiveScanAccumulator:
                 authority[key] = source.authority[name]
         return visible, authority
 
+    def refreshing_final(self, pair: PairId, expected: SystemFile) -> bool:
+        """A newer manifest displaced a matching Final before pair adoption."""
+        source = self._source(pair)
+        if (self.side != "local" or source.coverage != "partial" or expected.is_dir
+                or type(expected.mtime_ns) is not int or expected.timestamp_created is None
+                or expected.path_pair_id != pair):
+            return False
+        for root in (source.committed.get(expected.name), source.visible(expected.name)):
+            if (root is None or root.path_pair_id != pair or root.name != expected.name
+                    or root.is_dir or root.is_staging or root.has_staging_origin or root.has_staging_collision
+                    or root.status_sidecar_ready or root.scan_incomplete or root.name_lossy
+                    or root.size != expected.size or root.mtime_ns != expected.mtime_ns
+                    or root.timestamp_created != expected.timestamp_created):
+                return False
+        return True
+
     def has_authoritative_presence(self, root: SystemFile | None) -> bool:
         """Check the exact accepted object without asserting a complete pair."""
         return root is not None and not self.has_root_move_invalidation(root.path_pair_id, root.name) and (
