@@ -72,8 +72,15 @@ class LocalRender:
         if (status is not None or local is None or local is not facts.scanned
                 or local.path_pair_id is None or not local.is_dir or not local.has_children
                 or local.is_staging or local.has_staging_origin or local.has_staging_collision
-                or facts.stopped or facts.active or facts.child_owned or facts.unknown
+                or facts.stopped or facts.active or facts.child_owned
                 or key in self._dynamic or local.name in self._dynamic):
+            return None
+        # A pair refresh prevents proving an absence. It cannot change a
+        # present, settled Final row with identical scan and lifecycle inputs.
+        # Only read a previous template here. Paired roots still render their
+        # current coverage and completion independently of the child rows.
+        if facts.unknown and (key not in self._previous or local.scan_incomplete
+                              or facts.published is not None or not self._previous[key].template.local_present):
             return None
         if remote is not None and (
                 not remote.is_dir or remote.path_pair_id != local.path_pair_id
@@ -100,7 +107,7 @@ class LocalRender:
     def remember(self, key: str, inputs: LocalInput, result: RootRenderResult) -> None:
         # Never reuse progress or a placement decision. Lifecycle and coverage
         # of a transfer must still pass through the normal gate on every build.
-        if key in self._current:
+        if key in self._current or inputs.source.path_pair_id in self._lifecycle.unknown_pairs:
             return
         if (result.local_origin != "final" or result.transfer.displayed is not None
                 or result.retain_independent_stage or result.row.is_stoppable
