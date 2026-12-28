@@ -71,7 +71,7 @@ def _running_regular(tmp_path, local_size, last_count, kind):
 
 
 @pytest.mark.parametrize("kind", [LftpJobStatus.Type.GET, LftpJobStatus.Type.PGET])
-@pytest.mark.parametrize("local_size,last_count", [(0, None), (None, 10)])
+@pytest.mark.parametrize("local_size,last_count", [(0, None), (None, 10), (4, 9)])
 def test_retired_file_does_not_return_to_remote_only_while_checking_its_staged_bytes(
         tmp_path, local_size, last_count, kind):
     controller, updater, key = _running_regular(tmp_path, local_size, last_count, kind)
@@ -114,8 +114,9 @@ def test_retired_file_does_not_return_to_remote_only_while_checking_its_staged_b
 
 
 @pytest.mark.parametrize("release", ["timeout", "failed", "absent", "session", "wrong_job", "short"])
-def test_failed_or_missing_first_observation_releases_file_activity(tmp_path, release):
-    controller, updater, key = _running_regular(tmp_path, 0, None, LftpJobStatus.Type.GET)
+@pytest.mark.parametrize("local_size", [0, 4])
+def test_failed_or_missing_first_observation_releases_file_activity(tmp_path, release, local_size):
+    controller, updater, key = _running_regular(tmp_path, local_size, None, LftpJobStatus.Type.GET)
     updater.update()
     model = controller._Controller__model
     assert model.get_file(key).state == ModelFile.State.DOWNLOADING
@@ -142,6 +143,32 @@ def test_failed_or_missing_first_observation_releases_file_activity(tmp_path, re
     with patch("controller.pending_regular.monotonic", return_value=float("inf") if release == "timeout" else 0):
         updater.update()
     assert model.get_file(key).state == ModelFile.State.DEFAULT
+    controller._Controller__move_from_staging.assert_not_called()
+
+
+def test_retired_segmented_counter_does_not_authorize_a_short_probe(tmp_path):
+    controller, updater, key = _running_regular(tmp_path, 4, 9, LftpJobStatus.Type.PGET)
+    updater.update()
+    path = tmp_path / "staging" / "pending.bin"
+    path.write_bytes(b"012345678")
+    os.utime(path, ns=(1, 1))
+    scanner = controller._Controller__active_scanner
+    started = datetime.now()
+    files = scanner.scan()
+    proofs = scanner.pop_pending_regular_proofs()
+    assert proofs[key]["root"].size == 9
+    process = controller._Controller__active_scan_process
+    process.generation = 4
+    process.pop_latest_result.return_value = ScannerResult(
+        datetime.now(), files, session_token="active", generation=4, scan_started_at=started,
+        pending_regular_proofs=proofs, scanned_path_pair_ids={"selected"},
+    )
+    controller._lftp_status.next_poll_at = datetime.min
+    updater.update()
+    row = controller._Controller__model.get_file(key)
+    assert row.downloading_speed is None and row.eta is None
+    assert row.transferred_size == 9 and not row.complete_local_coverage
+    assert not row.final_move_succeeded and not row.final_move_active
     controller._Controller__move_from_staging.assert_not_called()
 
 

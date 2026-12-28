@@ -157,7 +157,8 @@ class StagePublication:
         self.captured_stage = self.manual.captured_stage_placement(self.source, self.final) if self.manual else None
         self.tracker = (self.pending_final.tracker if self.pending_final is not None else
                         _MoveMutationTracker(self.file_id, breadcrumb_trace))
-        self.native_only = getattr(boundary, "native_only", False) is True
+        self.defer_recovery = (getattr(boundary, "native_only", False) is True
+                               or getattr(boundary, "peer_regular", False) is True)
         self._retirement: publication.RetirementBinding | None = None
         self._native_binding: tuple[NativeChildScope, retirement_journal.NativeRenameBinding] | None = None
         self._native_directory: NativeChildPlacement | None = None
@@ -204,7 +205,7 @@ class StagePublication:
             generation = getattr(scanner, "generation", None)
             result = publication.replay_stage_retirement(
                 self.source, self.final, self._retirement, self.tracker, self.boundary,
-                defer=self.native_only, prepare=prepare,
+                defer=self.defer_recovery, prepare=prepare,
             )
             if result is True:
                 self.scan_fence.recovered(self.tracker, self.final, generation)
@@ -215,7 +216,7 @@ class StagePublication:
         # marker must never turn recovery into a fresh move without Stage proof.
         if result is False or getattr(self.boundary, "recovery_only", False) is True:
             return MoveFromStagingResult.DEFERRED
-        if not self.native_only:
+        if not self.defer_recovery:
             cleanup_empty_retired_claims(configuration, os.path.dirname(self.source), self.report.logger, self.breadcrumb_trace)
         return None
 

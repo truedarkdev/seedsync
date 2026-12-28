@@ -331,7 +331,7 @@ class CandidateMoves:
                 self.trace, self.controller, None, file,
                 self.candidate.transfer.observations.correlation,
                 require_pending_regular=require_pending_regular,
-                native_only=route is CompletionRoute.PEER, recovery_only=route is CompletionRoute.JOURNAL,
+                peer_regular=route is CompletionRoute.PEER, recovery_only=route is CompletionRoute.JOURNAL,
             )
             move_result = self.automatic_move(file.name, file.path_pair_id, boundary)
         else:

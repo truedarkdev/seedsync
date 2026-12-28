@@ -55,10 +55,11 @@ def test_strategy_binding_and_fallback(tmp_path, route):
     assert stage.read_bytes() == (b"foreign" if route == "identity" else b"selected")
 
 
-def test_native_only_never_falls_through_to_copy(tmp_path):
+@pytest.mark.parametrize("policy", ["native_only", "peer_regular"])
+def test_scoped_placement_never_falls_through_to_inline_copy(tmp_path, policy):
     stage, final = tmp_path / "stage", tmp_path / "final"
     stage.write_bytes(b"selected")
-    boundary = Mock(spec=["native_only"], native_only=True)
+    boundary = Mock(spec=[policy], **{policy: True})
     copy = Mock()
     strategies = PlacementStrategies(lambda attempt: PublicationFact(attempt, OSError(errno.EXDEV, "unavailable")), copy)
     with pytest.raises(fs.MovePublicationDeferred):

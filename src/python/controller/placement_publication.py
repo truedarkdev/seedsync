@@ -1604,7 +1604,8 @@ def _resume_publication(
     # Late journals must go back to the same entry owner and its authority checks.
     replay = replay_stage_retirement(
         src, dst, retirement, tracker, boundary,
-        defer=retirement.replay_at_entry or getattr(boundary, "native_only", False) is True,
+        defer=(retirement.replay_at_entry or getattr(boundary, "native_only", False) is True
+               or getattr(boundary, "peer_regular", False) is True),
     )
     if replay is False:
         raise OSError(errno.EAGAIN, "source retirement remains pending", src)

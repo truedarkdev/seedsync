@@ -296,7 +296,7 @@ class CompletionCustody:
         # reservations, commands and every descendant in the conflict set.
         busy = self.busy_ids(
             pair_id, ignored_pending_completion_file_id=file.file_id,
-            ignored_deferred_move_file_id=file.file_id if file.is_dir else None,
+            ignored_deferred_move_file_id=file.file_id,
         )
         # A queued command may still carry a relative alias instead of a
         # canonical ID. The pair-specific busy snapshot resolved its scope.

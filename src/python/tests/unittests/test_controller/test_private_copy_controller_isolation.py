@@ -345,6 +345,115 @@ def _collision_command(action, file_id, results):
     return value
 
 
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair,change", [
+    ("pair-a", "none"), ("pair-b", "none"), ("pair-a", "source"), ("pair-a", "conflict"), ("pair-a", "stop"),
+])
+def test_retired_regular_copy_yields_to_peer_and_rechecks_publication(tmp_path, peer_pair, change, monkeypatch):
+    from controller.automatic_placement import _AutomaticMoveBoundary, regular_authority
+
+    controller, scans, roots, *_, peer_id = _collision_controller(tmp_path, peer_pair)
+    stage, remote, final = roots["pair-a"]
+    name, pair = "regular.bin", "pair-a"
+    key = ModelFile.build_file_id(name, pair)
+    source, destination = stage / name, final / name
+    (remote / name).write_bytes(b"selected")
+    entered, release = Event(), Event()
+    copy = placement_publication.copy_regular_file_to_temporary
+    rename = placement_publication.rename_no_replace
+    calls = []
+
+    def hold(*args, **kwargs):
+        calls.append(True)
+        entered.set()
+        assert release.wait(5)
+        return copy(*args, **kwargs)
+
+    def across_devices(src, dst):
+        if src == str(source):
+            raise OSError(errno.EXDEV, "separate volumes")
+        return rename(src, dst)
+
+    def place():
+        boundary = _AutomaticMoveBoundary(controller._Controller__updater.completion_trace, controller, None,
+                                          file, None, require_pending_regular=True, peer_regular=True)
+        assert boundary.pending_regular_proof() is not None
+        return controller.stage_execution.move_automatic(name, pair, boundary)
+
+    try:
+        for scan in scans:
+            scan.run_init()
+            scan.run_loop()
+        controller.runtime_turn.run()
+        assert all(controller.scans.reconciled(k) for k in roots)
+        controller.placement_continuity.synchronize()
+        source.write_bytes(b"selected")
+        os.utime(source, ns=((remote / name).stat().st_mtime_ns,) * 2)
+        file = controller._Controller__model.get_file(key)
+        pending = controller._pending_completions
+        pending.add((name, pair, None))
+        authority = regular_authority(controller, pending)
+        pending.regular.retire(key, name, pair, (17, "get"), authority.binding(key, pair))
+        active = scans[0]
+        pending.regular.schedule(authority, controller._Controller__active_scanner.set_pending_regular_requests,
+                                 active.force_scan)
+        active.run_loop()
+        pending.regular.observe(active.pop_latest_result(), active.generation, authority)
+        proof = pending.regular.current(key, authority)
+        assert proof and controller._Controller__model_builder.has_verified_pending_regular_source(key, proof["root"])
+        monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", hold)
+        monkeypatch.setattr(placement_publication, "rename_no_replace", across_devices)
+        with controller._Controller__work_state_lock, controller._Controller__model_lock:
+            assert place() is Controller.MoveFromStagingResult.DEFERRED
+        assert entered.wait(2)
+        assert place() is Controller.MoveFromStagingResult.DEFERRED
+        if change == "none":
+            results = []
+            controller.queue_command(_collision_command(Controller.Command.Action.QUEUE, peer_id, results))
+            for transferred in (15, 60):
+                controller._Controller__lftp.status.return_value = [_status(2, peer_pair, transferred)]
+                controller._lftp_status.next_poll_at = None
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    controller.runtime_turn.run()
+                    row = controller.get_model_root_updates(peer_pair, [peer_id])["records"][0]
+                    if results and row["transferred_size"] == transferred:
+                        break
+                    time.sleep(0.01)
+                else:
+                    pytest.fail("peer did not progress during held copy")
+            assert [code for code, _ in results] == [200]
+        assert source.read_bytes() == b"selected" and not destination.exists()
+        release.set()
+        deadline = time.monotonic() + 2
+        while not controller.placement_continuity.take_root_ready(pair, key):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        if change == "source":
+            source.write_bytes(b"replaced")
+        elif change == "conflict":
+            destination.write_bytes(b"existing")
+        elif change == "stop":
+            controller.queue_command(Controller.Command(Controller.Command.Action.STOP, key))
+        result = place()
+        assert calls == [True]
+        if change == "none":
+            assert result is Controller.MoveFromStagingResult.COMPLETED
+            assert not source.exists() and destination.read_bytes() == b"selected"
+        else:
+            assert result is not Controller.MoveFromStagingResult.COMPLETED
+            assert source.read_bytes() == (b"replaced" if change == "source" else b"selected")
+            if change == "conflict":
+                assert destination.read_bytes() == b"existing"
+            else:
+                assert not destination.exists()
+    finally:
+        release.set()
+        controller.exit()
+        for scan in scans:
+            scan.close_queues()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")
 @pytest.mark.parametrize(("peer_pair", "case"), [
     ("pair-a", "equal"), ("pair-b", "equal"), ("pair-a", "unequal"), ("pair-b", "unequal"),

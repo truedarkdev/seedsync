@@ -19,13 +19,14 @@ def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
     """A new zero after positive Local bytes is a reset, never a handoff."""
     return (
         previous.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
-        and candidate.state == ModelFile.State.DEFAULT
+        and candidate.state in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING)
         and previous.file_id == candidate.file_id and candidate.parent is None
         and not previous.is_dir and not candidate.is_dir and not candidate.explicitly_stopped
         and not candidate.complete_local_coverage and not candidate.final_move_succeeded
         and candidate.remote_size is not None and candidate.remote_size == previous.remote_size
         and candidate.remote_modified_timestamp == previous.remote_modified_timestamp
-        and candidate.local_size in (0, None) and candidate.local_size == previous.local_size
+        and candidate.local_size == previous.local_size
+        and (candidate.local_size is None or 0 <= candidate.local_size < candidate.remote_size)
     )
 
 
@@ -40,12 +41,21 @@ def project_regular_handoff(
     """
     key = candidate.file_id
     receipt = pending.current(key, authority)
+    if candidate.state == ModelFile.State.DOWNLOADING:
+        # A retained byte floor can outlive a short or missing observation.
+        # It never restores the retired job's rate or its time estimate.
+        record = pending.record(key)
+        if record is None or not authority.current(record) or not authority.permits(record, None):
+            return False
+        candidate.downloading_speed = None
+        candidate.eta = None
     if receipt is not None:
         source = receipt["root"]
         remote = builder.get_remote_source_root(key)
         if (remote is None or not isinstance(source, SystemFile)
                 or builder.has_verified_pending_regular_source(key, source) is not True):
             return False
+        candidate.state = ModelFile.State.DEFAULT
         fill_model_file(candidate, remote, source, None, remote_has_content=candidate.remote_has_transferable_content)
         candidate.complete_local_coverage = True
         projection = settle_root_completion(

@@ -11937,7 +11937,7 @@ class TestController(unittest.TestCase):
         unscoped = LftpJobStatus(4, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, file.name, "/first/stage")
 
         cases = (
-            "clear", "expired", "retry", "inflight", "incomplete", "wrong_epoch", "wrong_snapshot",
+            "clear", "deferred", "expired", "retry", "inflight", "incomplete", "wrong_epoch", "wrong_snapshot",
             "exact_owner", "unscoped_owner", "scheduled_dispatch", "descendant_dispatch", "own_operation",
             "unknown_operation", "scope_refresh", "shared_final", "shared_staging", "outside_peer_staging", "bind_alias",
         )
@@ -11984,8 +11984,10 @@ class TestController(unittest.TestCase):
                         (dev, "/backing/selected", str(first_root)),
                         (dev, "/backing/selected/peer", str(peer_root)),
                     ])
+                if case == "deferred":
+                    controller._root_retries.deferred.add(file.file_id)
                 with controller._Controller__work_state_lock, mount_scope:
-                    self.assertIs(controller._completion_custody().root_ownership_clear(file), case == "clear")
+                    self.assertIs(controller._completion_custody().root_ownership_clear(file), case in {"clear", "deferred"})
 
     def test_pending_completion_row_stop_consumes_without_lftp_kill(self):
         file = ModelFile("pending-recovery", False)

@@ -96,7 +96,9 @@ class CandidateDiff:
 
     def _file_handoff(self, old: ModelFile, new: ModelFile) -> bool:
         key = new.file_id
-        if (not unchanged_stage(old, new) or self.candidate.choice.pair.build is not None
+        if (self.pending.regular.record(key) is None or not unchanged_stage(old, new)
+                or self.candidate.choice.pair.build is not None
+                or key in self.candidate.evidence.poll.active or new.name in self.candidate.evidence.poll.unscoped
                 or key in self.moves.parked or key in self.moves.recovering
                 or key in self.moves.markers.persist.final_move_succeeded_file_names
                 or self.candidate.local_source(key, new)[0] == "final"
@@ -106,6 +108,24 @@ class CandidateDiff:
             old, new, self.pending.regular, regular_authority(self.moves.controller, self.pending),
             self.candidate.model_builder,
         )
+
+    def settle_retained_regular(self) -> None:
+        # A retained PGET reading can render identically to the previous
+        # running row. Join its retirement before computing the diff, or the
+        # first observation and even its placement can bypass the handoff.
+        candidate = self.candidate
+        if candidate.choice.pair.build is not None:
+            return
+        for key in self.pending.snapshot().file_ids:
+            if self.pending.regular.record(key) is None:
+                continue
+            try:
+                new = candidate.new_model.get_file(key)
+                old = candidate.folders.model.get_file(key)
+            except ModelError:
+                continue
+            if new is not old and new.file_id == key and new.state == ModelFile.State.DOWNLOADING:
+                self._file_handoff(old, new)
 
     def prepare(self,
             change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile],
@@ -403,6 +423,8 @@ def publish_candidate(candidate: CandidatePublication, observation: RenderObserv
             diagnostics, DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF,
     ), closing(moves.attempts):
         release_retired(moves, evict_snapshots)
+        changes = CandidateDiff(moves)
+        changes.settle_retained_regular()
         # Diff the new model with old model.
         with _ModelFinalizationBreadcrumbSpan(
                 controller, "diff_construction", transfer.observations.correlation,
@@ -413,7 +435,7 @@ def publish_candidate(candidate: CandidatePublication, observation: RenderObserv
         pending_candidate_file_ids = pending_completions.snapshot().file_ids
         if tracing:
             trace_candidates(candidate, trace, moves.sources, model_diff, pending_candidate_file_ids)
-        CandidateDiff(moves).apply(model_diff, pending_candidate_file_ids, warnings)
+        changes.apply(model_diff, pending_candidate_file_ids, warnings)
         moves.settle_pending()
         if model_diff:
             controller._auto_purge.observe(model_diff, controller._Controller__should_auto_purge_local_file)

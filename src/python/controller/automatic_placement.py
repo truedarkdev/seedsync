@@ -95,21 +95,21 @@ class _AutomaticMoveBoundary:
             self, trace: CompletionTrace, controller: object,
             timed_model_lock: MeasuredLock | None, file: ModelFile,
             poll_correlation: Optional[str], *, require_pending_regular: bool = False,
-            native_only: bool = False, recovery_only: bool = False,
+            peer_regular: bool = False, recovery_only: bool = False,
     ) -> None:
         self.__controller = controller
         self.__file = file
         self.__trace = partial(self.__record, trace, file.file_id, poll_correlation)
-        self.__requires_pending_regular = require_pending_regular
+        self.__requires_pending_regular = require_pending_regular or peer_regular
         self.__merge_namespace: Callable[[], bool] | None = None
-        self.native_only = native_only
+        self.peer_regular = peer_regular
         self.recovery_only = recovery_only
         self.publication_scope: Optional[MovePublicationScope] = None
         self.final_publication: Optional[FinalPublicationReceipt] = None
         pair_id = file.path_pair_id
         self.__publication_binding = move_publication_binding(controller, file.file_id, pair_id)
         provider = (getattr(getattr(controller, "placement_continuity", None), "root_attempt", None) or getattr(controller, "_automatic_root_copy_attempt", None))
-        attempt = provider(pair_id, file.file_id) if callable(provider) and pair_id is not None and not native_only else None
+        attempt = provider(pair_id, file.file_id) if callable(provider) and pair_id is not None else None
         if not isinstance(attempt, MoveCopyAttempt):
             attempt = None
         self.copy_placement = AutomaticCopyPlacement(
