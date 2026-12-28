@@ -87,6 +87,7 @@ class PendingRegular:
         self._proofs: dict[str, dict[str, object]] = {}
         self._checking: dict[str, _FirstObservation] = {}
         self._queued: set[str] = set()
+        self._unsupported_links: set[str] = set()
         self._window = RegularProbeWindow()
         self._session = None
         self._generation = 0
@@ -106,7 +107,17 @@ class PendingRegular:
             return record in self._window.requests
         return None
 
+    def link_candidate(self, file_id: str) -> RegularRetirement | None:
+        return None if file_id in self._unsupported_links else self.record(file_id)
+
+    def defer_link(self, record: RegularRetirement) -> None:
+        # Capability failure blocks only this peer strategy for this job.
+        # Ordinary idle placement still has the full copy fallback.
+        if self.record(record.file_id) is record:
+            self._unsupported_links.add(record.file_id)
+
     def discard(self, file_id: str) -> None:
+        self._unsupported_links.discard(file_id)
         self._queued.discard(file_id)
         self._checking.pop(file_id, None)
         self._records.pop(file_id, None)

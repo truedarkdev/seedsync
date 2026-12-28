@@ -13,9 +13,10 @@ from common import Constants
 from model import ModelError, ModelFile
 
 from . import retirement_journal
+from .automatic_move import AutomaticMoveMarkers
 from .automatic_placement import _AutomaticMoveBoundary, move_publication_binding
 from .placement_commands import PlacementCommandScope
-from .placement_completion import MoveBinding, MoveFromStagingResult, PlacementCompletion, PlacementOperation
+from .placement_completion import MoveBinding, MoveFromStagingResult, PlacementCompletion, PlacementOperation, PlacementOutcome
 from .placement_namespace import file_stamp, is_no_replace_capability_error
 from .placement_observation import LocalMovePublication, _MoveMutationTracker
 from .placement_strategy import MovePublicationDeferred, PublicationAttempt
@@ -23,6 +24,7 @@ from .storage_geometry import retry_root_logical_scopes
 
 if TYPE_CHECKING:
     from .controller import Controller
+    from .pending_regular import RegularRetirement
 
 
 @dataclass
@@ -32,7 +34,7 @@ class _Link:
     scope: PlacementCommandScope
     binding: MoveBinding
     attempt: PublicationAttempt
-    retirement: object
+    retirement: RegularRetirement
     remote: tuple[int, int]
     tracker: _MoveMutationTracker = field(default_factory=_MoveMutationTracker)
     scan: LocalMovePublication | None = None
@@ -119,11 +121,29 @@ class _Link:
 
         return boundary.publish_no_replace(commit)
 
+    def failed(self) -> None:
+        from .stage_publication import request_final_move_scan
+
+        controller = self.controller
+        file = self._current()
+        if file is None or self.cancelled or controller._path_pair_refresh.requested:
+            return
+        markers = AutomaticMoveMarkers(
+            controller._Controller__persist, controller._root_retries, controller._pending_completions,
+            controller._final_moves, controller._Controller__MAX_MOVE_FAILURES, controller._Controller__MOVE_RETRY_DELAYS,
+        )
+        markers.retain(self.key, (file.name, file.path_pair_id, file.path_pair_name), PlacementOutcome.RETRY)
+        controller.final_publication.sync_markers()
+        controller._Controller__model_builder.set_move_failed_files(markers.failed_files())
+        request_final_move_scan(controller.stage_execution.scans.scanner(), file.path_pair_id, controller.logger,
+                                caller="failed_completion_move")
+
     def settle(self) -> MoveFromStagingResult:
         assert self.future is not None and self.future.done()
         rejected = self.future.result()
         if rejected is not None:
             if is_no_replace_capability_error(rejected):
+                self.controller._pending_completions.regular.defer_link(self.retirement)
                 return MoveFromStagingResult.DEFERRED
             raise rejected
         controller = self.controller
@@ -183,7 +203,7 @@ class PeerLinks:
         if (pair is None or file.is_dir or file.parent is not None or key in self._jobs
                 or journal is None or not journal.roots):
             return
-        retirement = controller._pending_completions.regular.record(key)
+        retirement = controller._pending_completions.regular.link_candidate(key)
         remote = controller._Controller__model_builder.get_remote_resume_source_identity(name, pair)
         copies = controller.placement_continuity.copies
         lane = copies.link_attempt(pair, key) if copies is not None else None
@@ -233,6 +253,7 @@ class PeerLinks:
         except MovePublicationDeferred:
             return MoveFromStagingResult.DEFERRED
         except OSError as error:
+            job.failed()
             self._controller.logger.warning("Regular placement interrupted (errno %s)", error.errno)
             return MoveFromStagingResult.FAILED
         finally:

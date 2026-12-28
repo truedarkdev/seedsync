@@ -1064,6 +1064,116 @@ def test_peer_link_restart_waits_only_for_its_previous_worker(retired_regular, p
     assert rebuilt.is_set()
 
 
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EINVAL, errno.ENOTSUP])
+def test_peer_link_rebuilds_do_not_spin_on_persistent_journal_failure(
+        retired_regular, peer_pair, error, monkeypatch):
+    from controller.automatic_move import AutomaticMoveAttempts, AutomaticMoveMarkers
+    from controller.pending_completion_proof import CompletionRoute
+    from controller.placement_completion import PlacementOutcome
+    from controller.placement_cycle import PlacementCycle
+
+    controller, _, key, source, destination, place, _ = retired_regular
+    model = controller._Controller__model
+    persist = controller._Controller__persist
+    retries = controller._root_retries
+    markers = AutomaticMoveMarkers(
+        persist, retries, controller._pending_completions, controller._final_moves,
+        controller._Controller__MAX_MOVE_FAILURES, controller._Controller__MOVE_RETRY_DELAYS,
+    )
+    calls = []
+
+    def reject_rename(*_):
+        raise OSError(errno.EINVAL, "unsupported")
+
+    def reject_link(src, dst, **kwargs):
+        assert os.path.basename(src).startswith(".seedsync-retirement-write-")
+        calls.append(time.monotonic())
+        raise OSError(error, "journal unavailable")
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    monkeypatch.setattr(os, "link", reject_link)
+
+    def rebuild():
+        moves = AutomaticMoveAttempts(None, None, lambda *_: None, model.get_file, lambda *_: False, set())
+        cycle = PlacementCycle(model, markers, moves, set(), lambda _: True, lambda _: True, lambda *_: False)
+        for file, _ in cycle.pending_moves(route=lambda *a, **k: CompletionRoute.PEER,
+                                           discard=lambda _: pytest.fail("lost pending owner"), decision=lambda *_: None):
+            assert file.file_id == key
+            assert place(wait=False) is Controller.MoveFromStagingResult.DEFERRED
+            markers.retain(key, (file.name, file.path_pair_id, file.path_pair_name), PlacementOutcome.DEFER)
+            if controller._peer_links.owns(key):
+                controller._peer_links._jobs[key].future.exception(2)
+                controller._peer_links.harvest()
+
+    for _ in range(12):
+        rebuild()
+    print("journal errno", error, "attempts", len(calls), "counts", persist.move_failure_counts.get(key, 0))
+    assert len(calls) == 1
+    assert key in controller._pending_completions and source.read_bytes() == b"selected" and not destination.exists()
+    assert key not in persist.final_move_succeeded_file_names and key not in persist.downloaded_file_names
+    if error == errno.EACCES:
+        for index, seconds in enumerate(controller._Controller__MOVE_RETRY_DELAYS, 1):
+            assert persist.move_failure_counts[key] == index
+            assert 0 < (retries.due[key] - datetime.now()).total_seconds() <= seconds
+            retries.due[key] = datetime.min
+            rebuild()
+        rebuild()
+        assert len(calls) == controller._Controller__MAX_MOVE_FAILURES and key in markers.failed_files()
+    else:
+        assert key not in persist.move_failure_counts and key not in retries.due
+
+
+@pytest.mark.skipif(not PrivateMoveCopy.supported(), reason="requires descriptor-anchored copies")
+@pytest.mark.parametrize("peer_pair", ["pair-a"])
+@pytest.mark.parametrize("error", [errno.EACCES, errno.ENOTSUP])
+@pytest.mark.parametrize("supersede", [True, False])
+def test_peer_link_failure_is_charged_only_to_the_retired_owner(
+        retired_regular, peer_pair, error, supersede, monkeypatch):
+    from controller.automatic_placement import regular_authority
+
+    controller, _, key, source, destination, place, serve = retired_regular
+    pending = controller._pending_completions
+    regular = pending.regular
+    original = regular.record(key)
+    link = os.link
+
+    def reject_rename(*_):
+        raise OSError(errno.EINVAL, "unsupported")
+
+    def reject_payload(src, dst, **kwargs):
+        if src == str(source):
+            raise OSError(error, "payload unavailable")
+        return link(src, dst, **kwargs)
+
+    def replace_job():
+        regular.retire(key, source.name, peer_pair, (29, "get"), regular_authority(controller, pending).binding(key, peer_pair))
+        assert regular.record(key) is not original
+
+    monkeypatch.setattr(placement_publication, "rename_no_replace", reject_rename)
+    monkeypatch.setattr(os, "link", reject_payload)
+    with controller.decisions.turn():
+        assert place(wait=False) is Controller.MoveFromStagingResult.DEFERRED
+    job = controller._peer_links._jobs[key]
+    deadline = time.monotonic() + 2
+    while not controller.decisions._pending:
+        assert time.monotonic() < deadline
+        time.sleep(.002)
+    serve()
+    assert job.future.result(2).errno == error
+    if supersede:
+        replace_job()
+    controller._peer_links.harvest()
+    counts = controller._Controller__persist.move_failure_counts
+    assert counts.get(key, 0) == int(error == errno.EACCES and not supersede)
+    assert (regular.link_candidate(key) is None) == (error == errno.ENOTSUP and not supersede)
+    if not supersede:
+        replace_job()
+    assert regular.link_candidate(key) is regular.record(key) and regular.record(key).job == (29, "get")
+    assert source.read_bytes() == b"selected" and not destination.exists()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires native collision custody")
 @pytest.mark.parametrize(("peer_pair", "case"), [
     ("pair-a", "equal"), ("pair-b", "equal"), ("pair-a", "unequal"), ("pair-b", "unequal"),
