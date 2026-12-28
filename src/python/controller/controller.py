@@ -754,12 +754,15 @@ class Controller:
         if publication.new_lifecycle:
             # The backend can report this job while its old journal is being
             # reset. Fence the previous job before accepting those reports.
+            previous_epoch = self.__progress_publication_epoch
             publication.begin_lifecycle(
                 operation_sequence, persist=self.__persist, epochs=self.transfer_lifecycle.epochs,
                 visibility=self._final_moves, trace=self.queue_events.trace(), flow=self.events.flow,
                 advance=lambda file: self.transfer_lifecycle.advance(file.file_id, queued_file=file),
                 publish_visibility=self.final_publication.sync_markers,
             )
+            if isinstance(self.__updater, ModelUpdater):
+                self.__updater.carry_queue_checkpoints(publication.file, previous_epoch)
 
         def finish() -> bool:
             if after is not None and after():

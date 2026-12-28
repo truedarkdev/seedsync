@@ -1,15 +1,18 @@
 """Preserve an active file's ownership without trusting a damaged checkpoint."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Callable, Iterable, Mapping, Sequence
 
 from model.transfer import TransferKind, TransferStatus
-from model import ModelFile
+from model import Model, ModelFile
 from system import SystemFile
 
 from .scan import ScannerResult
+from .placement_paths import PlacementPaths
+from .stop_display_progress import queue_transfer_paths
+from .storage_geometry import configured_transfers_overlap
 
 
 _UNHEALTHY = {"cached_unhealthy", "fresh_unhealthy", "error_empty", "unhealthy_empty", "cached_error"}
@@ -105,6 +108,39 @@ class CheckpointOwnership:
         elif self._pending is not None:
             self._committed = self._pending
         self._pending = None
+
+    def carry_queue_peers(self, target: ModelFile, model: Model, roots: PlacementPaths,
+                          scope: CheckpointScope, rows: Sequence[TransferStatus], previous_epoch: int) -> None:
+        """A disjoint Queue retires the poll, not the peer's need for a checkpoint scan."""
+        if (not rows or not (self._committed or self.rechecks) or scope.retry is not False or not scope.current()
+                or scope.epoch != previous_epoch + 1):
+            return
+        destination = queue_transfer_paths(target, roots)
+        if destination is None:
+            return
+        accepted = scope.accepted()
+        counts = Counter(row.file_id for row in rows)
+        for row in rows:
+            key = row.file_id
+            if key not in accepted or counts[key] != 1 or key == target.file_id:
+                continue
+            check = self.rechecks.get(key)
+            prior = check.owner if check is not None else self._committed.get(key)
+            if (prior is None or prior.publication_epoch != previous_epoch
+                    or (owner := scope.owner(row)) is None or replace(prior, publication_epoch=scope.epoch) != owner):
+                continue
+            peer = model.published_file(key)
+            if peer is None or peer.is_dir or peer.state != ModelFile.State.DOWNLOADING:
+                continue
+            source = queue_transfer_paths(peer, roots)
+            if source is None or configured_transfers_overlap(destination, source):
+                continue
+            # Keep the original deadline, job, scanner session and root epoch.
+            # No counters are restored until reconcile sees a newer valid scan.
+            if check is not None:
+                check.owner = owner
+            else:
+                self._committed[key] = owner
 
     def presentation(self, scope: CheckpointScope, rows: Sequence[TransferStatus], filtered: Sequence[TransferStatus],
                      counts: Mapping[str, int], epoch: int, source: str, fresh: bool) -> set[str]:

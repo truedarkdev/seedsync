@@ -288,6 +288,23 @@ class StopDisplayProgress:
         return set()
 
 
+def queue_transfer_paths(root: ModelFile, roots: PlacementPaths) -> tuple[str, str, str] | None:
+    """Resolve the configured transfer namespaces without touching storage."""
+    pair_id = root.path_pair_id
+    pair = roots.pairs.get(pair_id) if pair_id else None
+    if (pair is None and (pair_id is not None or roots.pairs)
+            or pair is not None and not getattr(pair, "enabled", False)):
+        return None
+    try:
+        relative = transfer_relative_path(root)
+    except LftpError:
+        return None
+    return configured_transfer_paths(
+        relative, roots.legacy_remote if pair is None else pair.remote_path, roots.stage(pair_id),
+        roots.legacy_final if pair is None else pair.local_path,
+    )
+
+
 def queue_progress_peers(
         file: ModelFile, model: Model, roots: PlacementPaths, ready: Callable[[ModelFile], bool],
         epoch: Callable[[str], int],
@@ -297,22 +314,7 @@ def queue_progress_peers(
     if not isinstance(overlays, dict) or not overlays:
         return set()
 
-    def paths(root: ModelFile) -> tuple[str, str, str] | None:
-        pair_id = root.path_pair_id
-        pair = roots.pairs.get(pair_id) if pair_id else None
-        if (pair is None and (pair_id is not None or roots.pairs)
-                or pair is not None and not getattr(pair, "enabled", False)):
-            return None
-        try:
-            relative = transfer_relative_path(root)
-        except LftpError:
-            return None
-        return configured_transfer_paths(
-            relative, roots.legacy_remote if pair is None else pair.remote_path, roots.stage(pair_id),
-            roots.legacy_final if pair is None else pair.local_path,
-        )
-
-    target = paths(file)
+    target = queue_transfer_paths(file, roots)
     if target is None:
         return set()
     jobs = model.active_progress_overlay_job_identities_snapshot()
@@ -321,7 +323,7 @@ def queue_progress_peers(
         peer = model.published_file(file_id)
         if peer is None or file_id not in jobs or not ready(peer):
             continue
-        source = paths(peer)
+        source = queue_transfer_paths(peer, roots)
         if source is not None and not configured_transfers_overlap(target, source):
             snapshots[file_id] = (overlay, jobs[file_id])
     continuing = {key for key, (overlay, job) in snapshots.items()

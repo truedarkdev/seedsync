@@ -1376,6 +1376,13 @@ class ModelUpdater:
         )
         return AuxiliaryResults(extraction, latest_validation_statuses)
 
+    def carry_queue_checkpoints(self, target: ModelFile, previous_epoch: int) -> None:
+        controller = self._controller
+        self._checkpoint_ownership.carry_queue_peers(
+            target, controller._Controller__model, controller._placement_paths,
+            _checkpoint_scope(controller), controller._lftp_status.rows or (), previous_epoch,
+        )
+
     def _filter_status(self, scope: PollScope, scan_wave: UpdateScans, membership: PollMembership,
                        previous: set[str], builder: ModelBuilder) -> list[TransferStatus]:
         controller = self._controller
