@@ -23,7 +23,7 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _con
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux descriptor metadata")
 @pytest.mark.parametrize("case", [
-    "closed", "overlay", "sibling", "temp", "held", "positive", "replacement", "new_job",
+    "closed", "overlay", "sibling", "late_sidecar", "later_reset", "temp", "held", "positive", "replacement", "new_job",
     "stopped", "short", "process_changed", "conflict", "same_job", "wrong_time", "stale",
     "fewer_peers", "unknown_owner", "sidecar", "denied", "missing",
 ])
@@ -43,6 +43,7 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
             os.utime(source, (1700000000,) * 2)
         key = b.file_id
         versions = _observe(owner, key)
+        successor = _observe(owner, c.file_id)
         if case == "sibling":
             stack.enter_context(_denied(tmp_path / "final/one/.unreadable"))
         scan()
@@ -72,6 +73,9 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
             child.sendline(b"release")
             child.expect_exact(b"closed")
             assert _no_writer(child, witness)
+        if case == "late_sidecar":
+            checkpoint.write_text("size=100\n0.pos=96\n")
+            owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
         if case != "temp":
             checkpoint.unlink()
             temp.rename(stage)
@@ -107,6 +111,7 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         state = owner._lftp_status
         runtime = owner._Controller__lftp_owner
         versions.clear()
+        successor.clear()
         peers = [a] if case == "fewer_peers" else [a, c]
         if case == "positive":
             peers.append(b)
@@ -126,6 +131,11 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 future = runtime.status_future
                 assert future is not None
                 reply = future.result(timeout=3)
+                if case == "later_reset":
+                    assert reply.staged_display
+                    stage.rename(temp)
+                    checkpoint.write_text("size=100\n0.pos=96\n")
+                    owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
                 if case == "unknown_owner":
                     backend.writer_session.return_value = (child, 3)
                 if case == "process_changed":
@@ -149,10 +159,12 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         row = _record(owner, key)
         assert key not in owner._pending_completions and not owner._Controller__persist.downloaded_file_names
         assert (tmp_path / "final/one" / b.name).exists() is (case == "conflict")
-        if case not in ("closed", "sibling", "overlay"):
+        if case not in ("closed", "sibling", "overlay", "late_sidecar"):
             assert row["view"]["status"] != "moving" and not row["final_move_succeeded"]
             return
         assert state.adopted.unobserved == (b,) and not state.idle_authoritative
+        assert versions[0][2].summary.project().visible_state == "moving"
+        assert versions[0][0] < successor[0][0]
         assert row["view"]["status"] == "moving" and row["view"]["percent"] == 100
         assert row["transferred_size"] == 99 and row["state"] == "downloading"
         assert not row["view"]["actions"] and _record(owner, c.file_id)["view"]["status"] == "downloading"

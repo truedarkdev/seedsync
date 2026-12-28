@@ -81,6 +81,15 @@ def deferred_regular_row(
 
 def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
     """Also recognize a retained reading behind a verified Moving row."""
+    # A final sidecar read can advance the Local checkpoint without
+    # advancing the retired job's last measured byte count.
+    advanced = (
+        previous.state == candidate.state == ModelFile.State.DOWNLOADING
+        and not previous.explicitly_stopped and not previous.final_move_pending and not previous.final_move_succeeded
+        and candidate.resume_checkpoint_present and previous.local_size is not None and candidate.local_size is not None
+        and previous.transferred_size is not None and candidate.transferred_size == previous.transferred_size
+        and 0 <= previous.local_size < candidate.local_size <= previous.transferred_size
+    )
     behind = (
         previous.state == ModelFile.State.DOWNLOADING
         and previous.final_move_pending and previous.complete_local_coverage
@@ -99,7 +108,7 @@ def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
         and not candidate.complete_local_coverage and not candidate.final_move_succeeded
         and candidate.remote_size is not None and candidate.remote_size == previous.remote_size
         and candidate.remote_modified_timestamp == previous.remote_modified_timestamp
-        and (candidate.local_size == previous.local_size or behind)
+        and (candidate.local_size == previous.local_size or behind or advanced)
         and (candidate.local_size is None or 0 <= candidate.local_size < candidate.remote_size)
     )
 

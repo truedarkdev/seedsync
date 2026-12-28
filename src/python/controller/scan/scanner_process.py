@@ -982,6 +982,9 @@ class ScannerProcess:
         with suppress(Exception):
             if _breadcrumb_effectively_enabled(self.__breadcrumb_trace, "scanner_process", "info"):
                 before_enqueue_monotonic_ms = time.monotonic_ns() // 1_000_000
+        if result.producer == "active":
+            with suppress(Exception):
+                result.active_read_finished_ns = time.monotonic_ns()
         was_published = _publish_bounded_result(self.__queue, result)
         # Retain only the bounded probe map, not the scan or its inventory.
         # The producer hands off ownership at publication, and a new scan

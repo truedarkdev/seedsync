@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from common import Constants
 from controller import Controller, candidate_diff
 from controller.scan import multi_path_active_scanner
 from controller.model_query import render_model_records
@@ -489,3 +490,116 @@ def _check_conflicts(owner, previous, candidate, update, authority):
     assert project(binding=authority._replace(session="new-reader")) is None
     with patch.object(update.model_builder, "has_verified_pending_regular_source", return_value=False):
         assert project() is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
+@pytest.mark.parametrize("event", ["renamed", "during_build", "peers", "peers_wait", "resumable", "replacement"])
+def test_last_writer_observation_before_retirement_cannot_release_progress(tmp_path, event):
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        scanner = owner._Controller__active_scanner
+        scanner._MultiPathActiveScanner__use_temp_file = True
+        for reader in scanner._MultiPathActiveScanner__scanners.values():
+            reader.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+        job = _running(1, 97)
+        key = job.file_id
+        remote = tmp_path / "one/remote" / job.name
+        stage = tmp_path / "one/stage" / job.name
+        final = tmp_path / "final/one" / job.name
+        temp = stage.with_name(stage.name + Constants.LFTP_TEMP_FILE_SUFFIX)
+        sidecar = temp.with_name(temp.name + ".lftp-pget-status")
+        remote.write_bytes(b"x" * 100)
+        os.utime(remote, (1700000000,) * 2)
+        peers = [_running(2, 55), _running(3, 4)] if event in ("peers", "peers_wait") else []
+        for peer in peers:
+            shutil.copy2(remote, remote.with_name(peer.name))
+        versions = _observe(owner, key)
+        successor = _observe(owner, peers[-1].file_id) if peers else []
+        scan()
+        queued = _submit(owner, Controller.Command.Action.QUEUE, key)
+        owner.process()
+        assert queued == ["ok"]
+        _turn(owner, job, *peers[:1])
+        shutil.copy2(remote, temp)
+        sidecar.write_text("size=100\n0.pos=90\n")
+        _turn(owner, job, *peers[:1], active=True)
+        assert _record(owner, key)["local_size"] == 90
+        assert _record(owner, key)["transferred_size"] == 97
+        assert owner._Controller__model.published_file_with_job_identity(key)[1] is None
+        versions.clear()
+        successor.clear()
+        sidecar.write_text("size=100\n0.pos=96\n")
+        active = owner._Controller__active_scan_process
+        active._ScannerProcess__run_inline_scan()
+        assert active.has_pending_results()
+        if event in ("renamed", "during_build", "peers", "peers_wait"):
+            sidecar.unlink()
+            temp.rename(stage)
+        owner._Controller__lftp.status.return_value = peers
+        owner._lftp_status.next_poll_at = None
+        builder = owner._Controller__model_builder
+        build = builder.build_model
+
+        def build_then_probe(*args, **kwargs):
+            result = build(*args, **kwargs)
+            if event in ("during_build", "peers"):
+                active._ScannerProcess__run_inline_scan()
+            return result
+
+        with patch.object(builder, "build_model", build_then_probe), ExitStack() as stack:
+            if peers:
+                # The model diff iterates a set. Exercise the order with the
+                # successor first instead of relying on the Python hash seed.
+                diff = candidate_diff.ModelDiffUtil.diff_models
+
+                def successor_first(*args, **kwargs):
+                    return sorted(diff(*args, **kwargs), key=lambda item: item.new_file.file_id == key)
+
+                stack.enter_context(patch.object(candidate_diff.ModelDiffUtil, "diff_models", successor_first))
+            owner.process()
+        pending = owner._pending_completions.regular
+        assert pending.record(key).job == (1, "pget")
+        assert owner._Controller__pending_completion_progress.record(key).publication is None
+        row = _record(owner, key)
+        immediate = event in ("during_build", "peers")
+        assert row["local_size"] == (100 if immediate else 96)
+        assert row["view"]["status"] == ("moving" if immediate else "downloading"), row
+        assert row["transferred_size"] == 97 and not row["view"]["actions"]
+        assert row["downloading_speed"] is None and row["eta"] is None
+        assert row["final_move_pending"] is immediate and not final.exists()
+        if event == "peers":
+            assert all(_record(owner, peer.file_id)["view"]["status"] == "downloading" for peer in peers)
+            assert stage.exists() and not pending.has_proof(key) and active.has_pending_results()
+            assert versions[0][2].summary.project().visible_state == "moving"
+            assert versions[0][0] < successor[0][0]
+        elif event == "peers_wait":
+            assert not pending.has_proof(key) and stage.exists()
+            assert all(_record(owner, peer.file_id)["view"]["status"] == "downloading" for peer in peers)
+            active._ScannerProcess__run_inline_scan()
+            owner._lftp_status.next_poll_at = None
+            owner.process()
+            assert pending.has_proof(key) and _record(owner, key)["view"]["status"] == "moving"
+            assert stage.exists() and not final.exists()
+        elif event == "replacement":
+            replacement = _running(1, 18)
+            replacement.id = 2
+            _turn(owner, replacement, active=True)
+            assert pending.record(key) is None and not final.exists()
+            assert _record(owner, key)["downloading_speed"] == 123
+        elif event == "resumable":
+            active._ScannerProcess__run_inline_scan()
+            owner._lftp_status.next_poll_at = None
+            owner.process()
+            assert _record(owner, key)["state"] == "default"
+            assert not final.exists() and temp.exists()
+        else:
+            with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
+                _turn(owner, active=True)
+            assert stage.exists() and not final.exists()
+            _turn(owner)
+            _drive(owner, lambda: _record(owner, key)["view"]["status"] == "downloaded")
+            records = [entry.record() for _, _, entry in versions]
+            render_model_records({"records": records})
+            assert records and all(x["view"]["status"] in ("downloading", "moving", "downloaded")
+                                   and x["view"]["percent"] >= 97 for x in records)
+            assert not stage.exists() and final.read_bytes() == remote.read_bytes()

@@ -10,7 +10,7 @@ from model import Model, ModelFile
 
 from .active_progress_publication import status_rows_by_file_id
 from .pending_completion import PendingCompletions
-from .pending_completion_floor import PendingCompletionProgress, completion_job_identity
+from .pending_completion_floor import PendingCompletionProgress, completion_job_identity, regular_job_identity
 from .pending_completion_proof import ActiveCheckpoints, LocalScanCohort, has_mirror_checkpoint, pending_completion_subject
 from .scan.progressive import _ProgressiveScanAccumulator
 
@@ -66,12 +66,19 @@ class CheckpointSources:
         for key in pending.snapshot().file_ids:
             provenance = progress.record(key).provenance()
             identity = provenance.identity or retired.get(key)
+            retired_at = provenance.publication.retired_at if provenance.publication is not None else None
+            # A structural row can lack a published progress identity. The
+            # physical retirement still bounds which scans may resume it.
+            record = pending.regular.record(key)
+            if record is not None and retired_at is None and (job := regular_job_identity(record.job)) is not None:
+                if provenance.invalidated or identity not in (None, job):
+                    continue
+                identity, retired_at = job, record.retired_at
             if identity is None:
                 continue
             file = pending_completion_subject(pending, self.model, key)
             if file is None:
                 continue
-            retired_at = provenance.publication.retired_at if provenance.publication is not None else None
             if file.is_dir:
                 # A directory needs its own retired MIRROR identity and accepted source tree.
                 if (provenance.identity is None or identity[1] != "mirror"

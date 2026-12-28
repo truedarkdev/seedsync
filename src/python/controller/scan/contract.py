@@ -159,6 +159,7 @@ class ScannerResult:
         self.producer = producer
         # The builder consumes standing membership. Command and recovery checks use only fresh files.
         self.active_snapshot: tuple[SystemFile, ...] | None = None
+        self.active_read_finished_ns: int | None = None
         self.timestamp = timestamp
         self.files = files
         self.malformed_status_only_file_ids = [] if malformed_status_only_file_ids is None else malformed_status_only_file_ids

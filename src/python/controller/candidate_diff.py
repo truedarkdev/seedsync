@@ -390,6 +390,19 @@ class CandidateDiff:
         completion_progress = controller._Controller__pending_completion_progress
         persist = controller._Controller__persist
         self.moves.placements.restore()
+        if transfer.evictions is not None and self.candidate.evidence.poll.active and len(model_diff) > 1:
+            # Diff order follows set iteration. Let a retiring checkpoint
+            # consume its available Stage proof before publishing a new
+            # running peer. Preparation still rechecks the exact owner.
+            retiring = transfer.evictions.file_ids
+
+            def retiring_checkpoint(diff):
+                file = diff.new_file
+                return (file is not None and file.file_id in retiring and not file.is_dir
+                        and file.state == ModelFile.State.DOWNLOADING and file.resume_checkpoint_present
+                        and pending_completions.regular.record(file.file_id) is not None)
+
+            model_diff = sorted(model_diff, key=retiring_checkpoint, reverse=True)
         # A retained row can be structurally unchanged when another job
         # takes the slot. Offer its verified display before the peer update.
         previews = []

@@ -102,6 +102,7 @@ def _observe(backend, writer: _Writer, rows) -> _Stage | None:
     epoch, generation, final, stage = writer.binding
     request = (writer.key, writer.name, writer.pair, (writer.job, "pget"), datetime.now(),
                epoch, final, stage, generation)
+    observed_ns = time.monotonic_ns()
     proof = _probe_pending_regular(SystemScanner(stage, staging=True), request)
     if not proof or proof["source_identity"][:3] != writer.inode[:3]:
         return None
@@ -113,7 +114,7 @@ def _observe(backend, writer: _Writer, rows) -> _Stage | None:
     if (end.st_nlink != 1 or identity != proof["source_identity"] or _session(backend) != writer.session
             or writer.named is not None and writer.named != identity):
         return None
-    return _Stage(replace(writer, named=identity), leaf, time.monotonic_ns())
+    return _Stage(replace(writer, named=identity), leaf, observed_ns)
 
 
 def _capture(controller, epoch):
@@ -266,10 +267,20 @@ def display_rows(update):
         if active is not None:
             current = [leaf for leaf in active.files
                        if (leaf.path_pair_id, leaf.name) == (writer.pair, writer.name)]
-            if (active.failed or len(current) != 1 or custody[0][1][4] != "named_ctime"
-                    or current[0].status_sidecar_ready or current[0].scan_incomplete
-                    or current[0].timestamp_created != stage.leaf.timestamp_created
-                    or SourceVersion.of(current[0]) != writer.source):
+            if active.failed or len(current) != 1 or current[0].scan_incomplete:
+                continue
+            # A completed read of this temporary inode can arrive after
+            # the worker proved its rename and closure. An overlapping or
+            # later temporary observation still contradicts that proof.
+            earlier_temp = (
+                custody[0][1] == writer.inode and current[0].active_stat_witness == writer.inode
+                and current[0].status_sidecar_ready and 0 < current[0].size < stage.leaf.size
+                and active.session_token == writer.scan_session and active.active_read_finished_ns is not None
+                and active.active_read_finished_ns < stage.observed_ns
+            )
+            if not earlier_temp and (custody[0][1][4] != "named_ctime" or current[0].status_sidecar_ready
+                                     or current[0].timestamp_created != stage.leaf.timestamp_created
+                                     or SourceVersion.of(current[0]) != writer.source):
                 continue
         scans = controller._Controller__progressive_local_scan_state
         survey = scans.partial_inventory(writer.pair)
