@@ -334,3 +334,73 @@ def test_parallel_pget_unaccounted_detail_cannot_certify_absence(lead, rows):
     poll = backend.poll_transfers()
     assert poll.healthy and len(poll.statuses) >= 2
     assert not poll.complete and not poll.positive and not poll.rows
+
+
+FOLDER = '[3] mirror -c /remote/folder /stage/'
+FOLDER_SUMMARY = FOLDER + ' -- 5M/20M (25%) 900.1 KiB/s'
+FOLDER_ROW = FOLDER + '  -- 5M/20M (25%) 900.1 KiB/s\n'
+FOLDER_CHILD = "\\transfer `item.bin'\n`item.bin' at 10 (50%) [Receiving data]\n"
+FILE_SUMMARY = PGET_A + ' -- 2.5 MiB/s'
+FILE_ROW = PGET_A + '  -- 2.5 MiB/s\nsftp://user:@host/remote\n'
+MIXED = f'Now executing: {FILE_SUMMARY}\n-{FOLDER_SUMMARY}\n'
+
+
+def mixed_poll(body):
+    from unittest.mock import MagicMock
+    from tests.unittests.test_lftp.test_lftp import TestLftp
+
+    backend = TestLftp._build_status_poll_test_lftp()
+    backend._Lftp__job_status_parser = LftpJobStatusParser()
+    backend._Lftp__run_command = MagicMock(return_value=PREFIX + body)
+    return backend.poll_transfers()
+
+
+@pytest.mark.parametrize('lead,rows,queue', [
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD, PGET_QUEUE),
+    (f'Now executing: {FOLDER_SUMMARY}\n-{FILE_SUMMARY}\n', FOLDER_ROW + FOLDER_CHILD + FILE_ROW, ''),
+    (PGET_LEAD, PGET_ROWS, 'Commands queued:\n1. mirror -c /remote/folder /stage/\n'),
+    (MIXED.replace('/remote/folder', '"/remote/a folder"'),
+     FILE_ROW + FOLDER_ROW.replace('/remote/folder', '"/remote/a folder"')
+     + FOLDER_CHILD.replace('item.bin', 'nested/sub dir/item.bin', 1), ''),
+])
+def test_mixed_poll_allows_retirement_of_only_the_missing_owner(lead, rows, queue):
+    from controller.completion_retirement import CompletionRetirement
+    from controller.transfer_poll import RunningOwners
+
+    poll = mixed_poll(lead + queue + rows)
+    assert poll.healthy and poll.complete and len(poll.rows) == 2 + bool(queue)
+    missing = ('former', None, None)
+    previous = {missing, ('second', None, None)}
+    owners = RunningOwners.compare(poll.statuses, poll.statuses, previous)
+    retirement = CompletionRetirement(previous, owners.continuing)
+    assert retirement.missing == {missing}
+    assert len(owners.continuing) == 2
+
+
+@pytest.mark.parametrize('lead,rows', [
+    (MIXED, FILE_ROW),
+    (MIXED + '-' + FOLDER_SUMMARY + '\n', FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (MIXED.replace('900.1', '900.2'), FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (MIXED.replace('[3]', '[2]'), FILE_ROW + FOLDER_ROW.replace('[3]', '[2]') + FOLDER_CHILD),
+    (MIXED.replace('/folder', '/second'), FILE_ROW + FOLDER_ROW.replace('/folder', '/second') + FOLDER_CHILD),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD + 'cd /remote [4] pget -c /x -o /stage/\n'),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD.replace('\\transfer', '[4] ignored \\transfer')),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD.replace('Receiving data', '[4] pget -c /x -o /stage/')),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD.replace('item.bin', '../item.bin', 1)),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD.splitlines(keepends=True)[0]),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD + FOLDER_CHILD),
+    (MIXED + PGET_QUEUE.replace('fourth', 'folder'), FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (MIXED + PGET_QUEUE.replace('1.', '2.'), FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (MIXED, FILE_ROW.replace('@host', '@other') + FOLDER_ROW + FOLDER_CHILD),
+    (MIXED + PGET_QUEUE.replace('fourth', 'folder/sub'), FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (MIXED + 'Commands queued:\n1. mirror -x /remote/other /stage/\n', FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (MIXED + 'Commands queued:\n1. mirror -c remote/other /stage/\n', FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (MIXED, FILE_ROW + FOLDER_ROW),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD + '\x1b[?2004h\n'),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD.replace('item.bin', '[4] pget -c /remote/item.bin', 1)),
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD + 'unknown detail\n'),
+])
+def test_mixed_poll_rejects_unaccounted_ownership(lead, rows):
+    poll = mixed_poll(lead + rows)
+    assert not poll.complete and not poll.positive and not poll.rows

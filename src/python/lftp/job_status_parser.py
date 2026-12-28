@@ -36,7 +36,8 @@ class _MembershipParse:
     executing: str | None = None
     repeats: list[str] = field(default_factory=list)
     running_headers: list[str] = field(default_factory=list)
-    queued_pgets: list[str] = field(default_factory=list)
+    queued_headers: list[str] = field(default_factory=list)
+    mirror_children: dict[int, set[str]] = field(default_factory=dict)
     parallel_details: bool = True
     queue_endpoint: str | None = None
 
@@ -515,13 +516,14 @@ class LftpJobStatusParser:
 
     @classmethod
     def __parallel_pget_census(cls, census: _MembershipParse, statuses: list[LftpJobStatus]) -> bool:
-        """Match every parallel pget title to exactly one parsed standalone job."""
+        """Account for every executing and queued title in a parallel pget listing."""
         if (not census.repeats or census.executing is None or census.terminal_controls
                 or not census.parallel_details or census.queue_endpoint is None):
             return False
         summaries = [census.executing, *census.repeats]
         if (len(summaries) != len(census.running_headers)
-                or len(summaries) + len(census.queued_pgets) != len(statuses)):
+                or len(summaries) + len(census.queued_headers) != len(statuses)
+                or not any(cls.__PGET_HEADER_PREFIX_REGEX.match(line) for line in summaries)):
             return False
         expected = []
         for summary in summaries:
@@ -529,7 +531,9 @@ class LftpJobStatusParser:
                 expected.append(summary)
                 continue
             title, separator, rate = summary.rpartition(" --")
-            if not title.endswith("/") or not cls.__PGET_TITLE_RATE_REGEX.fullmatch(rate):
+            suffix = (cls.__MIRROR_PROGRESS_SUFFIX_REGEX if cls.__MIRROR_HEADER_PREFIX_REGEX.match(title)
+                      else cls.__PGET_TITLE_RATE_REGEX)
+            if not title.endswith("/") or not suffix.fullmatch(rate):
                 return False
             expected.append(title + " " + separator + rate)
         if Counter(expected) != Counter(census.running_headers):
@@ -538,14 +542,28 @@ class LftpJobStatusParser:
         # A rate suffix belongs to the title, not the destination. Check
         # uniqueness again without it, including commands still in the queue.
         sources, destinations = set(), set()
-        for row, header in zip(statuses, [*census.queued_pgets, *census.running_headers], strict=True):
-            if (row.type != LftpJobStatus.Type.PGET or row.id <= 0
+        folders = set()
+        for row, header in zip(statuses, [*census.queued_headers, *census.running_headers], strict=True):
+            if (row.type not in (LftpJobStatus.Type.PGET, LftpJobStatus.Type.MIRROR) or row.id <= 0
                     or not posixpath.isabs(row.remote_path) or row.remote_path.startswith("//")
                     or row.remote_path.endswith("/")):
                 return False
             prefix = f"[{row.id}]" if row.state == LftpJobStatus.State.RUNNING else f"{row.id}."
-            command = header.removeprefix(prefix + " pget -c ")
-            remote, separator, local = command.partition(" -o ")
+            if row.type == LftpJobStatus.Type.MIRROR:
+                # Only the ordinary folder command, with the exact source
+                # and destination the job parser identified. Unknown flags
+                # and a title without its file detail cannot retire a peer.
+                if (row.state == LftpJobStatus.State.RUNNING and row.id not in census.mirror_children):
+                    return False
+                title = header.rpartition("  --")[0] if row.state == LftpJobStatus.State.RUNNING else header
+                command = title.removeprefix(prefix + " mirror -c ")
+                remote, separator, suffix_text = command.rpartition(" " + row.local_path)
+                if command == title or suffix_text or " -o " in remote:
+                    return False
+                local = row.local_path
+            else:
+                command = header.removeprefix(prefix + " pget -c ")
+                remote, separator, local = command.partition(" -o ")
             if (command == header or not separator or " -o " in local
                     or remote not in (row.remote_path, f'"{row.remote_path}"', f"'{row.remote_path}'")):
                 return False
@@ -558,8 +576,14 @@ class LftpJobStatusParser:
             destination = posixpath.join(posixpath.normpath(local), row.name)
             if source in sources or destination in destinations:
                 return False
+            if row.type == LftpJobStatus.Type.MIRROR:
+                folders.add((source, destination))
             sources.add(source)
             destinations.add(destination)
+        for folder, target in folders:
+            if (any(path.startswith(folder + "/") for path in sources)
+                    or any(path.startswith(target + "/") for path in destinations)):
+                return False
         return True
 
     @classmethod
@@ -876,14 +900,8 @@ class LftpJobStatusParser:
                 prev_job = status
                 continue
 
-            # The compatibility parser tolerates mirror details and loose
-            # progress lines. They cannot explain a parallel pget census.
-            if census.repeats and census.parallel_details:
-                if (not chunk_header_m.fullmatch(line) or not lines or prev_job is None
-                        or not exact_progress(lines[0], prev_job.remote_path)):
-                    census.parallel_details = False
-
             if known_options_mirror is not None:
+                census.parallel_details = False
                 census.running_headers.append(line)
                 id_, flags, remote_path, local_path, progress, exclusions = known_options_mirror
                 status = LftpJobStatus(job_id=id_,
@@ -931,6 +949,7 @@ class LftpJobStatusParser:
             # Note: this must be after the more restrictive mirror header above
             result = mirror_fl_header_m.search(line)
             if result:
+                census.parallel_details = False
                 census.running_headers.append(line)
                 # There may be a 'Connecting' or 'cd' line ahead, but not always
                 if lines and (
@@ -956,6 +975,24 @@ class LftpJobStatusParser:
                 prev_job = status
                 # Continue the outer loop
                 continue
+
+            # Compatibility parsing below can ignore or partially consume a
+            # detail. A mixed census needs an exact child or segment instead.
+            if census.repeats and census.parallel_details:
+                if prev_job is None or not lines:
+                    census.parallel_details = False
+                elif prev_job.type == LftpJobStatus.Type.MIRROR:
+                    child = filename_m.fullmatch(line)
+                    name = child.group("name") if child else ""
+                    if (not name or any(part in ("", ".", "..") for part in name.split("/"))
+                            or re.search(r"\[\d+\]\s+(?:mirror|pget|get)\s", name)
+                            or name in census.mirror_children.get(prev_job.id, ())
+                            or not exact_progress(lines[0], posixpath.basename(name))):
+                        census.parallel_details = False
+                    else:
+                        census.mirror_children.setdefault(prev_job.id, set()).add(name)
+                elif not chunk_header_m.fullmatch(line) or not exact_progress(lines[0], prev_job.remote_path):
+                    census.parallel_details = False
 
             # Search for filename
             result = filename_m.search(line)
@@ -1212,8 +1249,8 @@ class LftpJobStatusParser:
                             continue
                         result_pget = queue_pget_m.match(line)
                         result_mirror = queue_mirror_m.match(line)
+                        census.queued_headers.append(line)
                         if result_pget:
-                            census.queued_pgets.append(line)
                             type_ = (LftpJobStatus.Type.GET
                                      if result_pget.group("command") == "get"
                                      else LftpJobStatus.Type.PGET)
