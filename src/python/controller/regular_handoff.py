@@ -79,7 +79,15 @@ def deferred_regular_row(
 
 
 def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
-    """A new zero after positive Local bytes is a reset, never a handoff."""
+    """Also recognize a retained reading behind a verified Moving row."""
+    behind = (
+        previous.state == candidate.state == ModelFile.State.DOWNLOADING
+        and previous.final_move_pending and previous.complete_local_coverage
+        and not previous.explicitly_stopped and not previous.final_move_succeeded
+        and previous.local_size == previous.remote_size
+        and candidate.local_size is not None and candidate.local_size > 0
+        and candidate.transferred_size == previous.transferred_size
+    )
     return (
         previous.state in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
         and candidate.state in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADING)
@@ -88,7 +96,7 @@ def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
         and not candidate.complete_local_coverage and not candidate.final_move_succeeded
         and candidate.remote_size is not None and candidate.remote_size == previous.remote_size
         and candidate.remote_modified_timestamp == previous.remote_modified_timestamp
-        and candidate.local_size == previous.local_size
+        and (candidate.local_size == previous.local_size or behind)
         and (candidate.local_size is None or 0 <= candidate.local_size < candidate.remote_size)
     )
 
@@ -127,7 +135,10 @@ def project_regular_handoff(
         )
         projection.mark_pending_placement(candidate, staged=True, independent=False)
         return True
-    if previous.state != ModelFile.State.DOWNLOADING or not pending.hold_for_observation(key, authority):
+    # A lagging Local reading never extends the original Stage proof.
+    # Only the current, verified observation above can renew Moving.
+    if (previous.final_move_pending or previous.state != ModelFile.State.DOWNLOADING
+            or not pending.hold_for_observation(key, authority)):
         return False
     candidate.state = ModelFile.State.DOWNLOADING
     # The committed overlay can be newer than the structural row. Use its

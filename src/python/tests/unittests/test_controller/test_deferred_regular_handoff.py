@@ -37,6 +37,79 @@ def _turn(owner, *rows, active=False):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
+@pytest.mark.parametrize("event", ["verified", "sidecar", "mtime", "new_job"])
+def test_inflight_poll_cannot_revive_a_retired_rate_after_moving(tmp_path, event):
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        job = _running(1, 99)
+        job.total_transfer_state = LftpJobStatus.TransferState(999, 1000, 99, 123, 0)
+        key = job.file_id
+        stage = tmp_path / "one/stage" / job.name
+        remote = tmp_path / "one/remote" / job.name
+        remote.write_bytes(b"x" * 1000)
+        os.utime(remote, (1700000000,) * 2)
+        versions = _observe(owner, key)
+        scan()
+        queued = _submit(owner, Controller.Command.Action.QUEUE, key)
+        owner.process()
+        assert queued == ["ok"]
+        _turn(owner, job)
+        shutil.copy2(remote, stage)
+        sidecar = stage.with_name(stage.name + ".lftp-pget-status")
+        sidecar.write_text("size=1000\n0.pos=870\n")
+        scan()
+        _turn(owner, job, active=True)
+        assert _record(owner, key)["local_size"] == 870
+        assert _record(owner, key)["downloading_speed"] == 123
+        sidecar.unlink()
+        active = owner._Controller__active_scan_process
+        builder = owner._Controller__model_builder
+        build = builder.build_model
+
+        def finish_scan(*args, **kwargs):
+            result = build(*args, **kwargs)
+            active._ScannerProcess__run_inline_scan()
+            return result
+
+        versions.clear()
+        with patch.object(builder, "build_model", finish_scan):
+            _turn(owner)
+        assert _record(owner, key)["view"]["status"] == "moving"
+        if event == "new_job":
+            replacement = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State.RUNNING, job.name, "")
+            replacement.path_pair_id = "one"
+            replacement.total_transfer_state = LftpJobStatus.TransferState(410, 1000, 41, 456, 9)
+            _turn(owner, replacement)
+            row = _record(owner, key)
+            assert row["view"]["status"] == "downloading" and row["downloading_speed"] == 456
+            assert not row["final_move_pending"] and owner._pending_completions.regular.record(key) is None
+            return
+        if event == "sidecar":
+            sidecar.write_text("size=1000\n0.pos=200\n")
+        if event == "mtime":
+            os.utime(stage, (1700000010,) * 2)
+        with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
+            _turn(owner, active=event != "verified")
+        row = _record(owner, key)
+        assert row["downloading_speed"] is None and row["eta"] is None, row
+        assert not row["final_move_succeeded"]
+        assert stage.exists() and not (tmp_path / "final/one" / job.name).exists()
+        if event != "verified":
+            assert not row["final_move_pending"] and row["view"]["status"] != "moving"
+            return
+        assert owner._pending_completions.regular.has_proof(key)
+        assert row["view"]["status"] == "moving" and row["view"]["percent"] == 100
+        assert not row["view"]["actions"]
+        _turn(owner, active=True)
+        _drive(owner, lambda: _record(owner, key)["view"]["status"] == "downloaded")
+        records = [entry.record() for _, _, entry in versions]
+        render_model_records({"records": records})
+        assert all(record["view"]["status"] in ("moving", "downloaded") for record in records)
+        assert all(record["downloading_speed"] is None and record["eta"] is None for record in records)
+        assert not stage.exists() and (tmp_path / "final/one" / job.name).read_bytes() == remote.read_bytes()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
 @pytest.mark.parametrize("event", ["full", "partial", "sidecar", "changed", "superseded"])
 def test_stage_probe_during_build_reaches_first_retired_publication(tmp_path, event):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
