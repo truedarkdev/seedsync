@@ -53,6 +53,7 @@ from .effective_local_source import (
 )
 from .extract import ExtractStatus
 from .queue_staging import QueueStagingLeaf
+from .placement_completion import PreMoveStage
 from .staging_leaf_proof import (
     finalizable_staging_paths, has_staging_ambiguity_descendant,
     queue_staging_leaves, remote_resume_identity, resolve_scan_path,
@@ -184,7 +185,7 @@ class ModelBuilder:
         # Verified current-process final publications, used only for rendering
         # while local scan authority catches up; never used by move proofs.
         self.__transient_final_sources: dict[str, SystemFile] = {}
-        self.__pre_move_stages: dict[str, SystemFile] = {}
+        self.__pre_move_stages: dict[str, PreMoveStage] = {}
         self.__child_handoffs: dict[str, str] = {}
         # This is derived while authoritative local source trees are replaced.
         # It deliberately never participates in model rendering or tree
@@ -744,7 +745,7 @@ class ModelBuilder:
             raise
         if self.__cached_model is not None and any(
                 adoption.previous.get(prior.path_pair_id, {}).get(key) is prior and self.__local_file(key) is not prior
-                for key, prior in self.__pre_move_stages.items()
+                for key, (prior, _) in self.__pre_move_stages.items()
         ):
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES)
         if self.__cached_model is not None and cached_authority is not None:
@@ -1428,7 +1429,7 @@ class ModelBuilder:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXPLICIT, affected_file_ids=affected)
 
     def set_transient_final_sources(
-            self, sources: dict[str, SystemFile], *, pre_move_stages: dict[str, SystemFile] | None = None,
+            self, sources: dict[str, SystemFile], *, pre_move_stages: dict[str, PreMoveStage] | None = None,
     ) -> None:
         stages = pre_move_stages or {}
         if (self.__transient_final_sources == sources and self.__pre_move_stages.keys() == stages.keys()
@@ -1448,7 +1449,7 @@ class ModelBuilder:
             # pre-move observation is valid only for its original object.
             changed = next_local_files != previous_local_files or any(
                 self.__local_file(key) is prior and next_local_files.get(prior.path_pair_id, {}).get(key) is not prior
-                for key, prior in self.__pre_move_stages.items()
+                for key, (prior, _) in self.__pre_move_stages.items()
             )
             if changed:
                 self.__local_sources.replace_snapshot(next_local_files)
@@ -3088,9 +3089,8 @@ class ModelBuilder:
                 )
             )
         for file_id, final_source in self.__transient_final_sources.items():
-            # A temp file without a usable checkpoint scans as zero. After
-            # the pending regular handoff, that same object can outlive the
-            # move. Substitute only for display, after computing scan proof.
+            # The old Stage scan and retained transfer counters can outlive
+            # the move. Substitute only for display, after computing scan proof.
             local = effective_local_files.get(file_id)
             if local is None or self.__superseded_stage(file_id, local, final_source):
                 effective_local_files[file_id] = final_source
@@ -3117,11 +3117,13 @@ class ModelBuilder:
         return model
 
     def __superseded_stage(self, key: str, local: SystemFile, final: SystemFile) -> bool:
-        if (self.__pre_move_stages.get(key) is not local or key not in (self.__lifecycle.downloaded or ())
-                or not local.is_staging or local.is_dir or local.size != 0 or final.size <= 0
-                or local.status_sidecar_ready or local.has_staging_collision or local.scan_incomplete or local.name_lossy
+        prior = self.__pre_move_stages.get(key)
+        if (prior is None or not prior.matches(local, final.size) or key not in (self.__lifecycle.downloaded or ())
                 or key in self.__active_sources.file_ids or key in self.__lftp_statuses
                 or key in self.__ambiguous_lftp_status_file_ids or key in self.__lifecycle.move_failed):
+            return False
+        recent = self.__transfer_retention.recent.get(key)
+        if recent is not None and (recent.lftp_job_id, recent.lftp_job_type) != prior.job:
             return False
         remote = self.__remote_file(key)
         return (remote is not None and remote.name == final.name == local.name

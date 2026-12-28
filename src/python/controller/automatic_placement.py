@@ -17,11 +17,12 @@ from .completion_trace import CompletionTrace
 from .measured_lock import MeasuredLock
 from .pending_completion import PendingCompletions
 from .pending_regular import RegularAuthority
+from .pending_completion_floor import regular_job_identity
 from .scan.progressive import _ProgressiveScanAccumulator
 from .move_copy_ownership import AutomaticCopyPlacement, MoveCopyAttempt
 from .placement_boundary import AutomaticPlacementAuthority, AutomaticPublicationGate
 from .placement_commands import AutomaticPlacementScope
-from .placement_completion import FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope
+from .placement_completion import FinalPublicationReceipt, MoveBinding, MoveFence, MovePublicationScope, PreMoveStage
 from .placement_manifest import TreeManifest
 from .settled_copy_recovery import CopyRecoverySource
 
@@ -185,19 +186,20 @@ class _AutomaticMoveBoundary:
                 MoveFence(self.__file.path_pair_id, root_name, generation, token), self.__publication_binding,
             )
 
-            self.__pre_move_stage: tuple[str, SystemFile] | None = None
+            self.__pre_move_stage: tuple[str, PreMoveStage] | None = None
             # Bind presentation evidence to this attempt before mutation.
             # A later projection (including a retry) must never look up a
             # same-name replacement and label it as the earlier Stage.
-            if self.__requires_pending_regular:
+            if self.__requires_pending_regular and isinstance(self.__pending_regular, dict):
                 try:
                     session = _current_scan_session_token(self.__controller, "local")
                     stage = self.__controller._Controller__model_builder.get_local_source_root(self.__file.file_id)
+                    proof = self.__pending_regular.get("root")
                     if (session and isinstance(stage, SystemFile) and stage.name == root_name
-                            and stage.path_pair_id == pair_id and stage.is_staging and not stage.is_dir
-                            and stage.size == 0 and not stage.status_sidecar_ready
-                            and not (stage.has_staging_collision or stage.scan_incomplete or stage.name_lossy)):
-                        self.__pre_move_stage = session, stage
+                            and stage.path_pair_id == pair_id and isinstance(proof, SystemFile)):
+                        prior = PreMoveStage(stage, regular_job_identity(self.__pending_regular.get("job")))
+                        if prior.matches(stage, proof.size):
+                            self.__pre_move_stage = session, prior
                 except Exception:
                     # Optional presentation must not affect publication.
                     pass

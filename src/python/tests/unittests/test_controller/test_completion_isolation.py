@@ -195,7 +195,7 @@ def test_optional_final_projection_failure_preserves_completed_move(tmp_path, mo
                                   "failed_result", "empty_result", "foreign_result", "old_result", "session_change",
                                   "fence_additional", "fence_committed", "fence_delete",
                                   "fence_wrong_token", "fence_wrong_pair", "fence_wrong_generation", "fence_missing", "fence_removed",
-                                  "source_old_temp", "source_old_checkpoint", "source_recreated_temp",
+                                  "source_old_temp", "source_old_checkpoint", "source_recreated_temp", "source_partial_checkpoint",
                                   "source_native", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
                                   "source_session", "source_session_missing", "source_owner", "source_unscoped_owner", "source_config", "source_lifecycle", "source_conflict",
                                   "source_direct_missing", "source_replaced", "source_delete", "source_confirmed", "source_restart",
@@ -232,22 +232,23 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     if source_case:
         builder.set_local_files([])
         assert not builder._ModelBuilder__local_files_by_pair.get(pair)
-    prior_temp = case in ("source_old_temp", "source_old_checkpoint", "source_recreated_temp")
+    prior_temp = case in ("source_old_temp", "source_old_checkpoint", "source_recreated_temp", "source_partial_checkpoint")
     if prior_temp:
         # Before the status sidecar exists, even a preallocated temp file
         # contributes zero. Keep that real scan across the verified rename.
         temp = stage / (name + ".lftp")
         (stage / name).rename(temp)
         checkpoint = stage / (name + ".lftp.lftp-pget-status")
-        if case == "source_old_checkpoint":
-            checkpoint.write_text("size=10\n0.pos=0\n")
+        credited = 8 if case == "source_partial_checkpoint" else 0
+        if case in ("source_old_checkpoint", "source_partial_checkpoint"):
+            checkpoint.write_text(f"size=10\n0.pos={credited}\n")
         scanner = LocalScanner(str(final), True, staging_path=str(stage), path_pair_id=pair)
         scanned = MultiPathLocalScanner([scanner]).scan()
         prior, = [item for item in scanned if item.name == name]
-        assert prior.size == 0 and prior.is_staging and prior.path_pair_id == pair
-        assert prior.status_sidecar_ready is (case == "source_old_checkpoint")
+        assert prior.size == credited and prior.is_staging and prior.path_pair_id == pair
+        assert prior.status_sidecar_ready is (case in ("source_old_checkpoint", "source_partial_checkpoint"))
         builder.set_local_files(scanned)
-        if case == "source_old_checkpoint":
+        if prior.status_sidecar_ready:
             checkpoint.unlink()
         temp.rename(stage / name)
     remote=[]
@@ -633,7 +634,8 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 # Diff preparation applies the verified regular handoff
                 # after the candidate observer has seen the empty Stage.
                 assert ("DEFAULT", False) in candidates
-                assert controller._Controller__model.get_file(file_id).state == ModelFile.State.DOWNLOADED
+                if case != "source_partial_checkpoint":
+                    assert controller._Controller__model.get_file(file_id).state == ModelFile.State.DOWNLOADED
             else:
                 assert ('DOWNLOADED', True) in candidates, candidates
             rows=[json.loads(line) for path in private_capture_paths(capture)
@@ -673,6 +675,11 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     assert reissue["proofs"] and reissue["proofs"][-1]["pair_id"] == pair
                 before_stat=(final/name).stat()
                 assert before_stat.st_ino and (final/name).read_bytes() == b"0123456789"
+                if case == "source_partial_checkpoint":
+                    # Quiet placement finishes after this turn's diff. Read
+                    # the first subsequent render before allowing Local intake.
+                    assert file_id in retained and intake["hold"] and not intake["events"]
+                    updater.update()
                 before_state=controller._Controller__model.get_file(file_id).state.name
                 if source_case:
                     if case in ("source_metadata_failure", "source_postmove_config", "source_postmove_lifecycle"):
@@ -709,15 +716,16 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                             assert current is prior and retained.get(file_id).pre_move_stage is None
                         else:
                             assert len(recreated) == 1 and current is recreated[0] and current == prior
-                            assert retained.get(file_id).pre_move_stage is prior and current is not prior
+                            assert retained.get(file_id).pre_move_stage.leaf is prior and current is not prior
                         assert (final / name).read_bytes() == b"0123456789"
                         assert file_id in retained and current.is_staging and current.size == 0
                         assert not builder.has_complete_local_coverage(file_id)
                         row = controller._Controller__model.get_file(file_id)
                         assert row.state != ModelFile.State.DOWNLOADED and not row.complete_local_coverage
                         return
-                    if case == "source_old_temp":
-                        assert retained.get(file_id).pre_move_stage is prior
+                    if case in ("source_old_temp", "source_partial_checkpoint"):
+                        assert retained.get(file_id).pre_move_stage.leaf is prior
+                        assert retained.get(file_id).pre_move_stage.job == (1, "pget")
                         from model.file_record import model_file_record
                         for _ in range(3):
                             row = model_file_record(controller._Controller__model.get_file(file_id))

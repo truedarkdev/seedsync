@@ -10,6 +10,7 @@ import stat
 from typing import Callable, NamedTuple, TYPE_CHECKING
 
 from common import Constants
+from model.transfer import TransferKind
 from system import SystemFile
 
 from .placement_manifest import TreeManifest
@@ -40,6 +41,26 @@ class MovePublicationScope:
     binding: MoveBinding
 
 
+class PreMoveStage(NamedTuple):
+    """The specific Local observation superseded by a verified regular move."""
+
+    leaf: SystemFile
+    job: tuple[int, str] | None = None
+
+    def matches(self, local: SystemFile, total: int) -> bool:
+        if (self.leaf is not local or not local.is_staging or local.is_dir or total <= 0
+                or local.has_staging_collision or local.scan_incomplete or local.name_lossy):
+            return False
+        if local.size == 0:
+            return not local.status_sidecar_ready
+        # The pending probe has since verified a complete regular file
+        # without either sidecar. Only its earlier parsed PGET progress
+        # with the same declared total can be superseded here.
+        return (self.job is not None and self.job[1] == TransferKind.SEGMENTED.value
+                and 0 < local.size < total and local.status_sidecar_ready
+                and local.status_sidecar_coverage == (local.size, total))
+
+
 @dataclass(frozen=True, slots=True)
 class FinalPublicationReceipt:
     """Verified Final metadata retained until Local can represent the move."""
@@ -47,14 +68,14 @@ class FinalPublicationReceipt:
     scope: MovePublicationScope
     source: SystemFile
     completed_at: datetime
-    pre_move_stage: SystemFile | None = None
+    pre_move_stage: PreMoveStage | None = None
 
     @classmethod
     def capture(
         cls, scope: MovePublicationScope, published: object, completed_at: datetime,
         scanner_session: str | None, *, directory: bool, pair_name: str | None,
         manifest: TreeManifest | None, require_pending_regular: bool, pending_regular: object,
-        pre_move_stage: SystemFile | None = None,
+        pre_move_stage: PreMoveStage | None = None,
     ) -> FinalPublicationReceipt | None:
         if not isinstance(published, os.stat_result) or not scanner_session:
             return None

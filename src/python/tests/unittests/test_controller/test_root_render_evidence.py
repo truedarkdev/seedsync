@@ -4,6 +4,7 @@ import pytest
 
 from common.breadcrumb_trace import BreadcrumbTraceCollector
 from controller import ModelBuilder
+from controller.placement_completion import PreMoveStage
 from controller.child_source_plan import ChildSourcePlan
 from controller.effective_local_source import effective_local_covers_completion
 from controller.file_state_policy import (
@@ -98,7 +99,7 @@ def test_verified_regular_move_supersedes_only_its_own_empty_stage(change):
     builder.set_remote_files([remote])
     builder.set_local_files([staged])
     builder.set_downloaded_files(set() if change == "unmarked" else {key})
-    bound = {} if change == "unbound" else {key: staged}
+    bound = {} if change == "unbound" else {key: PreMoveStage(staged)}
     builder.set_transient_final_sources({key: final}, pre_move_stages=bound)
     if change == "sidecar":
         staged.status_sidecar_ready = True
@@ -146,6 +147,70 @@ def test_verified_regular_move_supersedes_only_its_own_empty_stage(change):
         pair = builder.build_authoritative_pair_roots("one", [staged], [remote], set())
         assert pair.model.get_file(key).state == ModelFile.State.DOWNLOADED
         assert key not in pair.complete_local_coverage_file_ids
+
+
+@pytest.mark.parametrize("change", [
+    "none", "queued", "running", "new_snapshot", "replacement", "wrong_total", "wrong_kind", "unbound", "stopped",
+])
+def test_completed_pget_does_not_replay_a_retired_job_over_its_final_receipt(change):
+    from lftp import LftpJobStatus
+    from model.file_record import model_file_record
+
+    remote, staged, final = _leaf("item", 100), _leaf("item", 97, staged=True), _leaf("item", 100)
+    for node in (remote, staged, final):
+        node.path_pair_id = "one"
+    staged.status_sidecar_ready = True
+    staged.status_sidecar_coverage = (97, 101 if change == "wrong_total" else 100)
+    key = ModelFile.build_file_id("item", "one")
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+    builder.set_local_files([staged])
+
+    def status(number, state):
+        row = LftpJobStatus(number, LftpJobStatus.Type.PGET, state, "item", "")
+        row.path_pair_id = "one"
+        if state is LftpJobStatus.State.RUNNING:
+            row.total_transfer_state = LftpJobStatus.TransferState(99, 100, 99, 4, 1)
+        return row
+
+    builder.set_lftp_statuses([status(1, LftpJobStatus.State.RUNNING)])
+    assert builder.build_model().get_file(key).transferred_size == 99
+    builder.set_lftp_statuses([])
+    builder.evict_recent_live_transfer_snapshots_for_completed_file_ids(
+        {key}, retired_job_identities={key: (1, "pget")},
+    )
+    builder.set_downloaded_files({key})
+    builder.set_final_move_succeeded_files({key})
+    job = None if change == "unbound" else (1, "get" if change == "wrong_kind" else "pget")
+    builder.set_transient_final_sources({key: final}, pre_move_stages={key: PreMoveStage(staged, job)})
+    if change == "replacement":
+        staged = staged.copy()
+        builder.set_local_files([staged])
+    if change == "stopped":
+        builder.set_stopped_files({key})
+    if change == "queued":
+        builder.set_lftp_statuses([status(2, LftpJobStatus.State.QUEUED)])
+    if change in ("running", "new_snapshot"):
+        builder.set_lftp_statuses([status(2, LftpJobStatus.State.RUNNING)])
+        assert builder.build_model().get_file(key).state == ModelFile.State.DOWNLOADING
+        if change == "new_snapshot":
+            builder.set_lftp_statuses([])
+
+    if change == "none":
+        first = builder.build_progressive_roots([], [remote], {"one"}).get_file(key)
+        assert first.state == ModelFile.State.DOWNLOADED and first.local_size == 100
+        assert builder.recent_live_transfer_snapshot_identities({key}) == {key: (1, "pget")}
+    row = builder.build_model().get_file(key)
+    assert row.final_move_succeeded
+    if change == "none":
+        assert row.state == ModelFile.State.DOWNLOADED and row.transferred_size == row.local_size == 100
+        assert row.downloading_speed is None and row.eta is None
+        assert not builder.recent_live_transfer_snapshot_identities({key})
+    else:
+        assert model_file_record(row)["view"]["visible_status"] != "downloaded"
+        if change == "new_snapshot":
+            assert builder.recent_live_transfer_snapshot_identities({key}) == {key: (2, "pget")}
+    assert not builder.has_complete_local_coverage(key)
 
 
 def test_observation_uses_scan_coverage_and_never_credits_an_active_only_leaf():
