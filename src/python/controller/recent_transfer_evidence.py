@@ -238,6 +238,7 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
             self, file_id: str, root_file_id: str, state: _TransferState, raw: _TransferState | None,
             job_id: int | None, job_type: str | None, revoked: _RevokedJobs, *,
             merge_matching_subset_floor: bool, resolve_root_alias: bool, source: SourceVersion | None = None,
+            stage_checkpoint: tuple[tuple[int, int, int, int, str], int] | None = None,
     ) -> _Snapshot | None:
         if state.size_local is None or _revoked(revoked, (job_id, job_type), root_file_id):
             return None
@@ -257,6 +258,7 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
         snapshot = _Snapshot(
             root_file_id, state.size_local, normalize_download_progress(state.percent_local), state.speed, state.eta,
             job_id, job_type, subset_local, raw.size_remote if raw is not None else None, time.monotonic_ns(), source, raw,
+            stage_checkpoint=stage_checkpoint,
         )
         self[file_id] = snapshot
         return snapshot

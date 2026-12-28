@@ -1,12 +1,15 @@
 """Child rendering through scoped status and the normal ModelBuilder."""
 
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from controller.model_builder import ModelBuilder
+from controller.model_query import capture_model_page, render_model_records
+from controller.scan import MultiPathActiveScanner
 from lftp import LftpJobStatus, LftpJobStatusParser
 from model import ModelFile
 from system import SystemFile
@@ -258,3 +261,90 @@ def test_nested_counters_roll_up_until_exact_directory_owner_across_rebuilds(dia
     assert row_json(scoped.get_file(selected_id)) == row_json(refreshed.get_file(selected_id))
     assert refreshed.get_file(peer_id) is peer_before
     assert published_bytes(refreshed, peer) == (73, 73, 0, 18, 72)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Active scan witnesses")
+@pytest.mark.parametrize("event", [
+    "unchanged", "new_job", "new_inode", "reset", "changed_remote", "changed_stage", "revoked",
+    "queued_root", "growth", "absent", "new_counter",
+])
+def test_mirror_child_counter_during_status_handoff(tmp_path, event):
+    stage = tmp_path / "stage"
+    folder = stage / "split"
+    folder.mkdir(parents=True)
+    payload = folder / "a"
+    payload.write_bytes(b"a" * 1000)
+    (folder / "b").write_bytes(b"b" * 100)
+    sidecar = folder / "a.lftp-pget-status"
+    sidecar.write_text("size=1000\n0.pos=970\n")
+    scanner = MultiPathActiveScanner({"one": str(stage)}, use_temp_file=True)
+    scanner.set_active_files([("split", "one", "one")])
+    builder = ModelBuilder()
+    stamp = 1_700_000_000_000_000_000
+    key = ModelFile.build_file_id("split", "one")
+    child = ModelFile.build_file_id("split/a", "one")
+
+    def source(modified):
+        remote = SystemFile("split", 2000, True)
+        remote.path_pair_id = "one"
+        for name in "ab":
+            remote.add_child(SystemFile(name, 1000, mtime_ns=modified))
+        builder.set_remote_files([remote])
+
+    def render(counter=None, job=1, queued=False):
+        status = LftpJobStatus(job, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.QUEUED if queued else
+                               LftpJobStatus.State.RUNNING, "split", "")
+        status.path_pair_id = "one"
+        if not queued:
+            status.total_transfer_state = LftpJobStatus.TransferState(1200, 2000, 60, 5, 4)
+            status.add_active_file_transfer_state("b", LftpJobStatus.TransferState(210, 1000, 21, 5, 4))
+            if counter is not None:
+                status.add_active_file_transfer_state("a", LftpJobStatus.TransferState(counter, 1000, counter // 10, 5, 1))
+        builder.set_lftp_statuses([status])
+        builder.set_active_files(scanner.scan())
+        builder.request_rebuild()
+        model = builder.build_model()
+        page = render_model_records(capture_model_page(model, "one", 20, None, None, key))
+        return next(c for c in page["records"] if c["file_id"] == child)
+
+    source(stamp + 123)
+    first = render(990)
+    assert first["local_size"] == 970 and first["transferred_size"] == 990
+    if event == "changed_remote":
+        source(stamp + 2_000_000_000)
+    if event == "new_inode":
+        replacement = folder / "replacement"
+        replacement.write_bytes(payload.read_bytes())
+        replacement.replace(payload)
+    if event == "revoked":
+        builder.evict_transfer_progress_for_lifecycle({child})
+    if event == "growth":
+        sidecar.write_text("size=1000\n0.pos=995\n")
+    if event == "reset":
+        sidecar.write_text("size=1000\n0.pos=0\n")
+    if event == "absent":
+        sidecar.unlink()
+        payload.unlink()
+    if event == "new_counter":
+        assert render(994)["transferred_size"] == 994
+        return
+    row = render(job=2 if event == "new_job" else 1, queued=event == "queued_root")
+    assert row["downloading_speed"] is None and row["eta"] is None
+    if event in ("unchanged", "changed_stage"):
+        assert row["transferred_size"] == 990 and row["local_size"] == 970
+        assert row["view"]["transferred"] == 990 and row["view"]["visible_status"] == "queued"
+        sidecar.unlink()
+        os.utime(payload, ns=(stamp if event == "unchanged" else stamp + 4_000_000_000,) * 2)
+        staged = render()
+        assert staged["local_size"] == 1000
+        assert staged["transferred_size"] == (990 if event == "unchanged" else None)
+        assert not staged["final_move_succeeded"]
+        assert staged["view"]["visible_status"] == "queued"
+        assert staged["downloading_speed"] is None and staged["eta"] is None
+    else:
+        expected = {"growth": 995, "reset": 0, "absent": None}.get(event, 970)
+        assert row["transferred_size"] == expected
+        if event in ("growth", "reset", "new_job", "queued_root"):
+            sidecar.unlink()
+            os.utime(payload, ns=(stamp,) * 2)
+            assert render()["transferred_size"] == (995 if event == "growth" else None)

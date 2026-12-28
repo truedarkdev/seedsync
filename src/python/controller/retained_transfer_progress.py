@@ -47,6 +47,10 @@ class _RecentLiveTransferSnapshot:
     # Keep only the immutable counter sample, never the job or its child tree.
     measurement: _TransferState | None = field(default=None, compare=False, repr=False)
     frozen_folder: bool = False
+    # Active scanner identity and parsed coverage at the last measured mirror child.
+    stage_checkpoint: tuple[tuple[int, int, int, int, str], int] | None = field(
+        default=None, compare=False, repr=False,
+    )
 
 
 class LiveTransferObservation(NamedTuple):

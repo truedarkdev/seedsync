@@ -1,9 +1,10 @@
 """Render descendant rows from one selected root and its admitted transfers."""
 
 from collections.abc import Callable, Mapping, Set
+from dataclasses import replace
 from typing import NamedTuple, Optional
 
-from model.transfer import TransferStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ModelFile
 from system import SystemFile
 
@@ -15,6 +16,7 @@ from .directory_transfer_credit import DirectoryTransferRollup
 from .file_state_policy import LeafCompletion, has_authoritative_root_bytes, is_authoritative_local_file
 from .final_leaf_inventory import exact_scan_name, final_mtime_category
 from .input_arbitration_witness import InputArbitrationWitness, RootInputWitness
+from .lftp_status_intake import PendingMeasurement
 from .model_row_projection import _RenderedTransfer, apply_path_pair_metadata, fill_model_file, is_stoppable_model_file
 from .recent_transfer_evidence import RecentTransferReuse, snapshot_root_aliases
 from .retained_transfer_progress import LiveTransferObservation, SourceVersion, _RecentLiveTransferSnapshot, _TransferState
@@ -83,17 +85,60 @@ class ChildTransfers:
             statuses=self.statuses, is_stopped=self.is_stopped, child_root_scope=child_root_scope,
         )
 
+    def mirror_handoff_bytes(
+            self, file_id: str, status: TransferStatus | None, remote: SystemFile | None, local: SystemFile | None,
+    ) -> int | None:
+        """A child can leave a running mirror before Active reads its last checkpoint."""
+        snapshot = self.retention.recent.get(file_id)
+        if snapshot is None or snapshot.stage_checkpoint is None:
+            return None
+        witness, checkpoint = snapshot.stage_checkpoint
+        size = snapshot.size_local
+        if (status is not None and not isinstance(status, PendingMeasurement)
+                and status.type == TransferKind.FOLDER_WORK and status.state == TransferStatus.State.RUNNING
+                and snapshot.root_file_id == status.file_id and snapshot.lftp_job_id == status.id
+                and snapshot.lftp_job_type == status.type.value
+                and not self.retention.revoked_identity(status.file_id, status.id, status.type)
+                and not self.retention.revoked_identity(file_id, status.id, status.type)
+                and remote is not None and local is not None and snapshot.source == SourceVersion.of(remote)
+                and local.active_stat_witness == witness and local.is_staging and not local.has_staging_collision
+                and not local.scan_incomplete and not remote.scan_incomplete and exact_scan_name(local)
+                and exact_scan_name(remote) and remote.name == local.name and not local.is_dir and not remote.is_dir
+                and size is not None and 0 < size < remote.size and 0 < checkpoint <= remote.size
+                and snapshot.measurement is not None and snapshot.measurement.size_local == size
+                and snapshot.measurement.size_remote == remote.size):
+            if local.status_sidecar_ready:
+                if local.status_sidecar_coverage == (local.size, remote.size) and checkpoint <= local.size:
+                    if local.size > checkpoint:
+                        self.retention.recent[file_id] = replace(snapshot, stage_checkpoint=(witness, local.size))
+                    return max(size, local.size)
+            elif local.size == remote.size and final_mtime_category(remote.mtime_ns, local.mtime_ns) in (
+                    "exact", "portable_second_match"):
+                return max(size, checkpoint)
+        # Discard only the display association. Later scans cannot revive
+        # this checkpoint after an explicit reset or a different owner.
+        self.retention.recent[file_id] = replace(snapshot, stage_checkpoint=None)
+        return None
+
     def write_row(
             self, row: ModelFile, remote: SystemFile | None, local: SystemFile | None,
             transfer: _TransferState | None, *, live_observation: LiveTransferObservation | None,
-            file_id: str, remote_has_content: bool,
+            file_id: str, remote_has_content: bool, ancestor_collision: bool = False,
     ) -> _RenderedTransfer:
         if transfer is not None and live_observation is not None:
+            checkpoint = None
+            if (not ancestor_collision and live_observation.status.type == TransferKind.FOLDER_WORK
+                    and local is not None and remote is not None and not local.is_dir and not remote.is_dir
+                    and exact_scan_name(local) and exact_scan_name(remote) and local.name == remote.name
+                    and local.is_staging and local.status_sidecar_ready and local.active_stat_witness is not None
+                    and not local.has_staging_collision and not local.scan_incomplete and not remote.scan_incomplete
+                    and type(remote.mtime_ns) is int and local.status_sidecar_coverage == (local.size, remote.size)):
+                checkpoint = local.active_stat_witness, local.size
             snapshot = self.retention.recent.record(
                 file_id, live_observation.file_id, transfer, live_observation.raw,
                 live_observation.status.id, live_observation.status.type.value,
                 self.retention.revoked, merge_matching_subset_floor=True, resolve_root_alias=False,
-                source=SourceVersion.of(remote) if remote is not None else None,
+                source=SourceVersion.of(remote) if remote is not None else None, stage_checkpoint=checkpoint,
             )
             if snapshot is not None:
                 self.promote_live(file_id, live_observation.file_id, snapshot, live_observation.raw)
@@ -235,7 +280,7 @@ class ChildRenderer:
                 _child_current_transfer_state or _child_recent_transfer_state,
                 live_observation=observation,
                 file_id=_child_file_id,
-                remote_has_content=sources.has_remote_content(_remote_child),
+                remote_has_content=sources.has_remote_content(_remote_child), ancestor_collision=_ancestor_has_staging_collision,
             )
             if transfer.leaf_bytes is not None:
                 reaches_root = directory_rollup.credit_leaf(_directory_index, transfer.leaf_bytes)
@@ -243,6 +288,16 @@ class ChildRenderer:
                     input_credit.descendant(
                         root_file_id, transfer.leaf_bytes, transfer.owns_counter, root_owns_counter,
                     )
+            # Retain only the measured child count, after directory rollup.
+            # A retired counter cannot supply speed, ETA or completion proof.
+            if rendering.source == "queued_by_root_state" and self.transfers.retention.recent:
+                eligible = (root_transfers is not None and _child_status is None
+                            and not _ancestor_has_staging_collision and not finalized)
+                retained = self.transfers.mirror_handoff_bytes(
+                    _child_file_id, status if eligible else None, _remote_child, _local_child,
+                )
+                if retained is not None:
+                    _child_model_file.transferred_size = retained
             # A successful child finalization persists an exact child
             # identity before its staging entry is retired.  The raw
             # child view can subsequently contain only the active
