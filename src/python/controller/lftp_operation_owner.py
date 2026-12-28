@@ -191,9 +191,11 @@ class LftpOperationOwner:
     def operation_count(self) -> int:
         return len(self._operations)
 
-    def take_guarded_handoff(self) -> bool:
-        """Give a new folder guard one turn to reach the owner without starving progress."""
-        self._render_due = self._guard_submitted and not self._render_due
+    def take_guarded_handoff(self, start_peer_poll: Callable[[], bool] | None = None) -> bool:
+        """A folder guard and a peer poll share one turn before a mandatory render."""
+        self._render_due = not self._render_due and (
+            self._guard_submitted or (start_peer_poll is not None and start_peer_poll())
+        )
         self._guard_submitted = False
         return self._render_due
 

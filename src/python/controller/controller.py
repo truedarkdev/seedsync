@@ -995,6 +995,11 @@ class Controller:
             status.status_authority_context, dispatch_count=lambda: len(self.__pending_queues),
         )
         self._get_lftp_status_snapshot = status.poll_snapshot
+        self.__start_peer_poll = lambda: (
+            bool(self._pending_completions) and not self.__pending_queues
+            and self._startup_recovery.complete and not self._path_pair_refresh.requested
+            and status.start_peer_poll(self._pending_completions, self.__is_explicitly_stopped)
+        )
         self._has_current_complete_lftp_membership = status.has_current_complete_membership
         self._has_current_reserved_launches = status.current_launches
 
@@ -1402,7 +1407,7 @@ class Controller:
                 lambda: self.__pending_queues, lambda: self.__model,
                 self.queue_events.lifecycle,
             ),
-            self.__lftp_owner.take_guarded_handoff,
+            partial(self.__lftp_owner.take_guarded_handoff, self.__start_peer_poll),
         )
         return RuntimeTurn(
             self._shutdown,

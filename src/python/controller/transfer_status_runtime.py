@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,7 @@ from .lftp_status_intake import LftpStatusState, StatusReceipt
 from .poll_trace import PollTrace
 
 if TYPE_CHECKING:
+    from .pending_completion import PendingCompletions
     from common import Context
     from lftp import Lftp
     from logging import Logger
@@ -95,6 +97,37 @@ class TransferStatusRuntime:
         with suppress(Exception):
             self._diagnostics.trace().snapshot(context, backend, correlation, statuses, healthy, disposition)
         return statuses, healthy
+
+    def start_peer_poll(self, pending: PendingCompletions, stopped: Callable[[str, str | None], bool]) -> bool:
+        """Start a due asynchronous read before draining scans during regular retirement.
+
+        A submission cannot certify a move. Leave the scan wave intact for the
+        next turn, which always runs even if the worker has not finished.
+        """
+        owner, state = self._transport.owner(), self._state()
+        if (not self._transport.uses_executor() or owner.closing or owner.operation_count()
+                or getattr(self._transport.backend(), "last_status_poll_healthy", True) is not True
+                or owner.status_future is not None or state.retry_active or not state.rows):
+            return False
+        now, epoch = datetime.now(), self._publication.epoch()
+        receipt = state.origin(epoch)
+        if (receipt is None or receipt is not state.latest or not receipt.complete or receipt.unobserved
+                or state.expires_at is None or now >= state.expires_at or state.healthy_lease != (state.expires_at, epoch)
+                or state.next_poll_at is None or now < state.next_poll_at):
+            return False
+        waiting = pending.snapshot()
+        if not waiting.file_ids or None in waiting.by_pair or any(
+                pending.regular.record(key) is None for key in waiting.file_ids):
+            return False
+        seen = set()
+        for row in receipt.statuses:
+            if (not row.path_pair_id or row.type.is_folder or row.state != TransferStatus.State.RUNNING
+                    or not row.name or "/" in row.name or row.file_id in waiting.file_ids or row.file_id in seen
+                    or stopped(row.name, row.path_pair_id)):
+                return False
+            seen.add(row.file_id)
+        self.poll_snapshot()
+        return owner.status_future is not None
 
     def poll_snapshot(self) -> tuple[list[TransferStatus], bool] | None:
         self._publication.consume_change()
