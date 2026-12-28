@@ -195,7 +195,8 @@ def test_optional_final_projection_failure_preserves_completed_move(tmp_path, mo
                                   "failed_result", "empty_result", "foreign_result", "old_result", "session_change",
                                   "fence_additional", "fence_committed", "fence_delete",
                                   "fence_wrong_token", "fence_wrong_pair", "fence_wrong_generation", "fence_missing", "fence_removed",
-                                  "source_native", "source_old_temp", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
+                                  "source_old_temp", "source_old_checkpoint", "source_recreated_temp",
+                                  "source_native", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
                                   "source_session", "source_session_missing", "source_owner", "source_unscoped_owner", "source_config", "source_lifecycle", "source_conflict",
                                   "source_direct_missing", "source_replaced", "source_delete", "source_confirmed", "source_restart",
                                   "source_partial_final", "source_postmove_config", "source_postmove_lifecycle"])
@@ -231,16 +232,23 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     if source_case:
         builder.set_local_files([])
         assert not builder._ModelBuilder__local_files_by_pair.get(pair)
-    if case == "source_old_temp":
+    prior_temp = case in ("source_old_temp", "source_old_checkpoint", "source_recreated_temp")
+    if prior_temp:
         # Before the status sidecar exists, even a preallocated temp file
         # contributes zero. Keep that real scan across the verified rename.
         temp = stage / (name + ".lftp")
         (stage / name).rename(temp)
+        checkpoint = stage / (name + ".lftp.lftp-pget-status")
+        if case == "source_old_checkpoint":
+            checkpoint.write_text("size=10\n0.pos=0\n")
         scanner = LocalScanner(str(final), True, staging_path=str(stage), path_pair_id=pair)
         scanned = MultiPathLocalScanner([scanner]).scan()
         prior, = [item for item in scanned if item.name == name]
         assert prior.size == 0 and prior.is_staging and prior.path_pair_id == pair
+        assert prior.status_sidecar_ready is (case == "source_old_checkpoint")
         builder.set_local_files(scanned)
+        if case == "source_old_checkpoint":
+            checkpoint.unlink()
         temp.rename(stage / name)
     remote=[]
     for item in ('aa-earlier.bin',name,'zz-slow.bin'):
@@ -390,6 +398,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             with patch.object(os, "lstat", side_effect=OSError(errno.EIO, "metadata unavailable")):
                 return original_capture(tracker, path, expected)
         return original_capture(tracker, path, expected)
+    recreated = []
     publication_receipts=[]
     original_record=_AutomaticMoveBoundary.record_final_publication
     def record_publication(boundary, published, completed_at, **kwargs):
@@ -398,6 +407,24 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
         if receipt is not None and receipt.source.name == name and receipt.source.path_pair_id == pair:
             assert ModelFile.build_file_id(receipt.source.name, receipt.source.path_pair_id) == file_id
             publication_receipts.append((receipt, kwargs, published))
+            if case == "source_recreated_temp":
+                # Real rename and verification have completed but the receipt
+                # has not reached FinalPresentationSources. Simulate an early
+                # adoption, with rounded timestamps identical to the old scan.
+                assert file_id not in retained and os.path.samestat((final / name).stat(), published)
+                temp.write_bytes(b"")
+                os.utime(temp, ns=(1, 1))
+                assert temp.stat().st_ino != published.st_ino
+                stage_reader = SystemScanner(str(stage), staging=True)
+                stage_reader.set_lftp_temp_suffix(".lftp")
+                with patch.object(SystemScanner, "_SystemScanner__get_created_time", return_value=prior.timestamp_created):
+                    replacement = stage_reader.scan_single(name)
+                LocalScanner._LocalScanner__mark_staging_file_tree(replacement)
+                replacement.path_pair_id = pair
+                assert replacement == prior and replacement is not prior
+                builder.adopt_local_root_scan_sources({file_id: (replacement, process.session_token, process.generation)})
+                assert builder.get_local_source_root(file_id) is replacement
+                recreated.append(replacement)
             if case == "source_ordinary":
                 assert boundary._AutomaticMoveBoundary__requires_pending_regular is False
                 assert boundary._AutomaticMoveBoundary__pending_regular is None
@@ -470,7 +497,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 active_process._ScannerProcess__run_inline_scan()
                 updater.update()
                 assert builder._ModelBuilder__active_files.get(file_id) is not None
-                if case == "source_old_temp":
+                if prior_temp:
                     assert builder.get_local_source_root(file_id) is prior
                 else:
                     assert not builder._ModelBuilder__local_files_by_pair.get(pair)
@@ -602,7 +629,7 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                            and proof["scan_session"] == active_process.session_token for proof in reissue["proofs"])
                 assert process.is_alive()
             assert candidates, 'candidate not rendered'
-            if case == "source_old_temp":
+            if prior_temp:
                 # Diff preparation applies the verified regular handoff
                 # after the candidate observer has seen the empty Stage.
                 assert ("DEFAULT", False) in candidates
@@ -676,7 +703,21 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     updater.update()
                     assert len(intake["events"]) == 1 and not intake["events"][0].is_scan_final
                     assert not intake["events"][0].files and name in intake["events"][0].root_names
+                    if case in ("source_recreated_temp", "source_old_checkpoint"):
+                        current = builder.get_local_source_root(file_id)
+                        if case == "source_old_checkpoint":
+                            assert current is prior and retained.get(file_id).pre_move_stage is None
+                        else:
+                            assert len(recreated) == 1 and current is recreated[0] and current == prior
+                            assert retained.get(file_id).pre_move_stage is prior and current is not prior
+                        assert (final / name).read_bytes() == b"0123456789"
+                        assert file_id in retained and current.is_staging and current.size == 0
+                        assert not builder.has_complete_local_coverage(file_id)
+                        row = controller._Controller__model.get_file(file_id)
+                        assert row.state != ModelFile.State.DOWNLOADED and not row.complete_local_coverage
+                        return
                     if case == "source_old_temp":
+                        assert retained.get(file_id).pre_move_stage is prior
                         from model.file_record import model_file_record
                         for _ in range(3):
                             row = model_file_record(controller._Controller__model.get_file(file_id))

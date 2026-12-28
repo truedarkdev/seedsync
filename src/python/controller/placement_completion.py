@@ -47,12 +47,14 @@ class FinalPublicationReceipt:
     scope: MovePublicationScope
     source: SystemFile
     completed_at: datetime
+    pre_move_stage: SystemFile | None = None
 
     @classmethod
     def capture(
         cls, scope: MovePublicationScope, published: object, completed_at: datetime,
         scanner_session: str | None, *, directory: bool, pair_name: str | None,
         manifest: TreeManifest | None, require_pending_regular: bool, pending_regular: object,
+        pre_move_stage: SystemFile | None = None,
     ) -> FinalPublicationReceipt | None:
         if not isinstance(published, os.stat_result) or not scanner_session:
             return None
@@ -77,7 +79,7 @@ class FinalPublicationReceipt:
             return None
         source.path_pair_id = scope.fence.pair_id
         source.path_pair_name = pair_name
-        return cls(scope, source, completed_at)
+        return cls(scope, source, completed_at, pre_move_stage if require_pending_regular else None)
 
 
 def _folder_source(name: str, manifest: TreeManifest | None) -> SystemFile | None:

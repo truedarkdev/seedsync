@@ -742,6 +742,11 @@ class ModelBuilder:
             if self.__cached_model is not None and cached_authority is not None:
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES)
             raise
+        if self.__cached_model is not None and any(
+                adoption.previous.get(prior.path_pair_id, {}).get(key) is prior and self.__local_file(key) is not prior
+                for key, prior in self.__pre_move_stages.items()
+        ):
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES)
         if self.__cached_model is not None and cached_authority is not None:
             affected = {
                 file_id
@@ -1422,21 +1427,15 @@ class ModelBuilder:
             self.__child_handoffs = current
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_EXPLICIT, affected_file_ids=affected)
 
-    def set_transient_final_sources(self, sources: dict[str, SystemFile]) -> None:
-        if self.__transient_final_sources == sources:
+    def set_transient_final_sources(
+            self, sources: dict[str, SystemFile], *, pre_move_stages: dict[str, SystemFile] | None = None,
+    ) -> None:
+        stages = pre_move_stages or {}
+        if (self.__transient_final_sources == sources and self.__pre_move_stages.keys() == stages.keys()
+                and all(previous is stages[key] for key, previous in self.__pre_move_stages.items())):
             return
         affected = set(self.__transient_final_sources).union(sources)
-        # Remember only the exact empty Stage observation that preceded a
-        # verified move. Never bind a later scan when another receipt arrives.
-        stages = {}
-        for key, final in sources.items():
-            previous = (self.__pre_move_stages.get(key) if self.__transient_final_sources.get(key) is final
-                        else self.__local_file(key))
-            if (previous is not None and not final.is_dir and final.size > 0
-                    and previous.is_staging and not previous.is_dir and previous.size == 0
-                    and not (previous.has_staging_collision or previous.scan_incomplete or previous.name_lossy)):
-                stages[key] = previous
-        self.__pre_move_stages = stages
+        self.__pre_move_stages = dict(stages)
         self.__transient_final_sources = dict(sources)
         self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=affected)
 
@@ -1445,8 +1444,12 @@ class ModelBuilder:
         try:
             previous_local_files = self.__local_files_by_pair
             next_local_files = self.__bucket_files(local_files)
-            # Invalidate the cache
-            changed = next_local_files != previous_local_files
+            # Equal scan metadata can describe a newly created Stage. The
+            # pre-move observation is valid only for its original object.
+            changed = next_local_files != previous_local_files or any(
+                self.__local_file(key) is prior and next_local_files.get(prior.path_pair_id, {}).get(key) is not prior
+                for key, prior in self.__pre_move_stages.items()
+            )
             if changed:
                 self.__local_sources.replace_snapshot(next_local_files)
                 self.__refresh_source_name_counts()
@@ -3115,6 +3118,8 @@ class ModelBuilder:
 
     def __superseded_stage(self, key: str, local: SystemFile, final: SystemFile) -> bool:
         if (self.__pre_move_stages.get(key) is not local or key not in (self.__lifecycle.downloaded or ())
+                or not local.is_staging or local.is_dir or local.size != 0 or final.size <= 0
+                or local.status_sidecar_ready or local.has_staging_collision or local.scan_incomplete or local.name_lossy
                 or key in self.__active_sources.file_ids or key in self.__lftp_statuses
                 or key in self.__ambiguous_lftp_status_file_ids or key in self.__lifecycle.move_failed):
             return False

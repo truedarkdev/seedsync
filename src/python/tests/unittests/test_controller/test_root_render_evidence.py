@@ -74,6 +74,7 @@ def test_old_stage_does_not_repeat_a_confirmed_file_move(change):
 
 @pytest.mark.parametrize("change", [
     "none", "removed", "collision", "different_pair", "different_time", "different_size",
+    "sidecar", "unbound", "equal_snapshot", "equal_adoption",
     "stopped", "active", "new_stage", "replacement", "failed", "unmarked", "queued", "running",
 ])
 def test_verified_regular_move_supersedes_only_its_own_empty_stage(change):
@@ -97,7 +98,20 @@ def test_verified_regular_move_supersedes_only_its_own_empty_stage(change):
     builder.set_remote_files([remote])
     builder.set_local_files([staged])
     builder.set_downloaded_files(set() if change == "unmarked" else {key})
-    builder.set_transient_final_sources({key: final})
+    bound = {} if change == "unbound" else {key: staged}
+    builder.set_transient_final_sources({key: final}, pre_move_stages=bound)
+    if change == "sidecar":
+        staged.status_sidecar_ready = True
+    if change in ("equal_snapshot", "equal_adoption"):
+        assert builder.build_model().get_file(key).state == ModelFile.State.DOWNLOADED
+        replacement = _leaf("item", 0, staged=True)
+        replacement.path_pair_id = "one"
+        assert replacement == staged and replacement is not staged
+        if change == "equal_snapshot":
+            builder.set_local_files([replacement])
+        else:
+            builder.adopt_local_root_scan_sources({key: (replacement, "session", 2)})
+        staged = replacement
     if change == "removed":
         builder.set_transient_final_sources({})
     if change == "stopped":
@@ -116,7 +130,7 @@ def test_verified_regular_move_supersedes_only_its_own_empty_stage(change):
         staged.path_pair_id = "one"
         builder.set_local_files([staged])
         # Another publication must never rebind the first receipt.
-        builder.set_transient_final_sources({key: final, "peer": _leaf("peer")})
+        builder.set_transient_final_sources({key: final, "peer": _leaf("peer")}, pre_move_stages=bound)
 
     full = builder.build_model().get_file(key)
     progressive = builder.build_progressive_roots([staged], [remote], {"one"}).get_file(key)

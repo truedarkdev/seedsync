@@ -186,7 +186,9 @@ class FinalMovePublication:
 
     def _publish_sources(self, sources: dict[str, SystemFile]) -> None:
         if (builder := self._builder()) is not None:
-            builder.set_transient_final_sources(sources)
+            stages = {key: receipt.pre_move_stage for key in sources
+                      if (receipt := self.transient.get(key)) is not None and receipt.pre_move_stage is not None}
+            builder.set_transient_final_sources(sources, pre_move_stages=stages)
 
     def record(self, file_id: str) -> None:
         visibility = self._visibility()

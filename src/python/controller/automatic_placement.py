@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Callable, Optional
 
 from model import ModelFile
+from system import SystemFile
 
 from .transfer_lifecycle import read_lifecycle_epochs
 from .final_folder_presentation import FinalMovePublication
@@ -184,6 +185,23 @@ class _AutomaticMoveBoundary:
                 MoveFence(self.__file.path_pair_id, root_name, generation, token), self.__publication_binding,
             )
 
+            self.__pre_move_stage: tuple[str, SystemFile] | None = None
+            # Bind presentation evidence to this attempt before mutation.
+            # A later projection (including a retry) must never look up a
+            # same-name replacement and label it as the earlier Stage.
+            if self.__requires_pending_regular:
+                try:
+                    session = _current_scan_session_token(self.__controller, "local")
+                    stage = self.__controller._Controller__model_builder.get_local_source_root(self.__file.file_id)
+                    if (session and isinstance(stage, SystemFile) and stage.name == root_name
+                            and stage.path_pair_id == pair_id and stage.is_staging and not stage.is_dir
+                            and stage.size == 0 and not stage.status_sidecar_ready
+                            and not (stage.has_staging_collision or stage.scan_incomplete or stage.name_lossy)):
+                        self.__pre_move_stage = session, stage
+                except Exception:
+                    # Optional presentation must not affect publication.
+                    pass
+
     def record_final_publication(
         self, published: object, completed_at: datetime, *, recovered: bool = False,
         directory_manifest: Optional[TreeManifest] = None,
@@ -194,8 +212,11 @@ class _AutomaticMoveBoundary:
         if scope is None or not isinstance(accumulator, _ProgressiveScanAccumulator) or \
                 not accumulator.awaits_post_move_scan(*scope.fence, completed_at):
             return
+        session = _current_scan_session_token(self.__controller, "local")
+        prior = self.__pre_move_stage
         receipt = FinalPublicationReceipt.capture(
-            scope, published, completed_at, _current_scan_session_token(self.__controller, "local"),
+            scope, published, completed_at, session,
+            pre_move_stage=prior[1] if prior is not None and prior[0] == session else None,
             directory=self.__file.is_dir, pair_name=self.__file.path_pair_name, manifest=directory_manifest,
             require_pending_regular=self.__requires_pending_regular and not recovered,
             pending_regular=self.__pending_regular.get("root") if isinstance(self.__pending_regular, dict) else None,
