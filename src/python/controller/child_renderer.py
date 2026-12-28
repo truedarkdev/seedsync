@@ -97,10 +97,11 @@ class ChildTransfers:
         snapshot = self.retention.recent.get(file_id)
         if snapshot is None or snapshot.stage_checkpoint is None:
             return None
-        witness, checkpoint, prior_selected, disputed = snapshot.stage_checkpoint
-        if disputed:
+        stage = snapshot.stage_checkpoint
+        witness, checkpoint, prior_selected = stage.witness, stage.active_bytes, stage.selected_bytes
+        if stage.disputed:
             return None
-        selected_bytes = selected.size if selected is not None and selected.status_sidecar_ready else None
+        selected_bytes = MirrorCheckpoint.selected_count(selected)
         size = snapshot.size_local
         current = local.active_stat_witness if local is not None else None
         if (status is not None and not isinstance(status, PendingMeasurement)
@@ -110,8 +111,8 @@ class ChildTransfers:
                 and not self.retention.revoked_identity(status.file_id, status.id, status.type)
                 and not self.retention.revoked_identity(file_id, status.id, status.type)
                 and remote is not None and local is not None and snapshot.source == SourceVersion.of(remote)
-                and (selected_bytes is None or prior_selected is not None and selected_bytes >= prior_selected)
-                and snapshot.stage_checkpoint.owns(local) and local.is_staging and not local.has_staging_collision
+                and stage.accepts_selection(selected)
+                and stage.owns(local) and local.is_staging and not local.has_staging_collision
                 and not local.scan_incomplete and not remote.scan_incomplete and exact_scan_name(local)
                 and exact_scan_name(remote) and remote.name == local.name and not local.is_dir and not remote.is_dir
                 and size is not None and 0 < size < remote.size and 0 < checkpoint <= remote.size
@@ -121,14 +122,14 @@ class ChildTransfers:
                 if local.status_sidecar_coverage == (local.size, remote.size) and checkpoint <= local.size:
                     if local.size > checkpoint or selected_bytes != prior_selected:
                         self.retention.recent[file_id] = replace(
-                            snapshot, stage_checkpoint=MirrorCheckpoint(witness, local.size, selected_bytes),
+                            snapshot, stage_checkpoint=MirrorCheckpoint.bind(witness, local.size, selected),
                         )
                     return max(size, local.size)
             elif local.size == remote.size and final_mtime_category(remote.mtime_ns, local.mtime_ns) in (
                     "exact", "portable_second_match"):
                 if current != witness or selected_bytes != prior_selected:
                     self.retention.recent[file_id] = replace(
-                        snapshot, stage_checkpoint=MirrorCheckpoint(current, checkpoint, selected_bytes),
+                        snapshot, stage_checkpoint=MirrorCheckpoint.bind(current, checkpoint, selected),
                     )
                 return max(size, checkpoint)
         # Keep the rejection until a fresh measurement can bind both
@@ -173,11 +174,11 @@ class ChildTransfers:
                     checkpoint = prior.stage_checkpoint._replace(disputed=True)
             if mirror_stage is not None and remote is not None and type(remote.mtime_ns) is int:
                 if mirror_stage.status_sidecar_ready:
-                    selected = local.size if local is not None and local.status_sidecar_ready else None
+                    selected = MirrorCheckpoint.selected_count(local)
                     if not reset_checkpoint or self._rebinds_checkpoint(
                             mirror_stage, selected, live_observation.raw, prior, remote.size,
                     ):
-                        checkpoint = MirrorCheckpoint(mirror_stage.active_stat_witness, mirror_stage.size, selected)
+                        checkpoint = MirrorCheckpoint.bind(mirror_stage.active_stat_witness, mirror_stage.size, local)
                 elif (transfer.size_local and self.mirror_handoff_bytes(
                         file_id, live_observation.status, remote, mirror_stage, local,
                 ) is not None):

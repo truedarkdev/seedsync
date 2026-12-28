@@ -101,9 +101,14 @@ class CandidateDiff:
         controller = self.moves.controller
         terminal = (new.state == ModelFile.State.DOWNLOADED and new.final_move_pending
                     and new.complete_local_coverage and new.local_size == new.remote_size)
+        # A first Local visit can see the directory before any leaf checkpoint.
+        # Only a later, independently verified tree can supersede that zero.
+        initial = (old.local_present and new.local_present and old.local_size == new.local_size == 0
+                   and old.local_modified_timestamp == new.local_modified_timestamp
+                   and old.local_created_timestamp == new.local_created_timestamp)
         waiting = (new.state == ModelFile.State.DOWNLOADING and not new.complete_local_coverage
                    and new.local_size is not None and new.remote_size is not None
-                   and 0 < new.local_size < new.remote_size)
+                   and (initial or 0 < new.local_size < new.remote_size))
         if (retired is None or pair is None or not old.is_dir or old.file_id != key
                 or old.state != ModelFile.State.DOWNLOADING or old.explicitly_stopped
                 or old.final_move_pending or old.final_move_active or old.final_move_succeeded
@@ -132,15 +137,21 @@ class CandidateDiff:
                 staged = process.published_local_directory(pair, new.name, retired.baseline)
                 verified = (staged is not None and staged.size == new.remote_size
                             and verified_complete_transfer_tree(remote, staged) is not None)
+        if initial and not verified:
+            return None
         if not (verified or published.is_stoppable or published.downloading_speed is not None
                 or published.eta is not None):
             return None
-        # Preserve the committed children and the last measured bytes. Neither
-        # child completion nor a folder move is admitted by this presentation.
-        row = old.detached_snapshot()
+        # The current census excludes any overlapping owner. Descendants
+        # can still inherit Stop from the running parent in the old snapshot.
+        row = (new if initial else old).detached_snapshot()
         row.transferred_size, row.download_progress = published.transferred_size, published.download_progress
-        row.downloading_speed = row.eta = None
-        row.is_stoppable = False
+        pending = [row]
+        while pending:
+            item = pending.pop()
+            item.downloading_speed = item.eta = None
+            item.is_stoppable = False
+            pending.extend(item.iter_children())
         if verified:
             row.local_size = new.remote_size
             row.local_present = True

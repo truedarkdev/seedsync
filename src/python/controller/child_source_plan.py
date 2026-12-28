@@ -98,10 +98,10 @@ class ChildSourcePlan:
                 or not exact_scan_name(selected) or not exact_scan_name(remote) or remote.scan_incomplete):
             return None
         if selected.status_sidecar_ready:
-            if not (0 < selected.size <= remote.size and selected.status_sidecar_coverage == (selected.size, remote.size)):
+            if not (0 <= selected.size <= remote.size and selected.status_sidecar_coverage == (selected.size, remote.size)):
                 return None
-        elif (selected.size != remote.size or final_mtime_category(remote.mtime_ns, selected.mtime_ns)
-              not in ("exact", "portable_second_match")):
+        elif selected.size != 0 and (selected.size != remote.size or final_mtime_category(
+                remote.mtime_ns, selected.mtime_ns) not in ("exact", "portable_second_match")):
             return None
 
         root = ModelFile.build_file_id(self._root_path, self._pair_id)
@@ -125,6 +125,11 @@ class ChildSourcePlan:
             return None
         if active.status_sidecar_ready and (not 0 < active.size <= remote.size
                                             or active.status_sidecar_coverage != (active.size, remote.size)):
+            return None
+        # An initial Local zero is not evidence of progress. Only Active's
+        # positive checkpoint, or its checked rename, can own a measurement.
+        if selected.size == 0 and (selected.active_stat_witness is not None or not active.size
+                                   or (active.status_sidecar_ready and active.active_stat_witness[4] != "temporary_ctime")):
             return None
         return active
 

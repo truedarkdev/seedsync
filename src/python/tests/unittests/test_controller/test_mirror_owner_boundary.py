@@ -86,3 +86,86 @@ def test_mirror_measurement_stays_with_its_staged_inode(tmp_path, event):
             assert render(550, job=8) == 550
             assert render(verifying=True, job=8) == 550
             assert render(job=8) == 550
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Active inode observations")
+@pytest.mark.parametrize("event", [
+    "rename", "replaced", "absent", "reset", "changed", "new_job", "zero_sidecar", "selected_reset", "fresh_zero",
+])
+def test_mirror_active_checkpoint_while_local_still_reports_zero(tmp_path, event):
+    final, stage = tmp_path / "final", tmp_path / "stage"
+    folder = stage / "folder"
+    final.mkdir()
+    folder.mkdir(parents=True)
+    name = folder / "leaf"
+    payload = folder / "leaf.lftp"
+    payload.write_bytes(b"a" * 1000)
+    sidecar = folder / "leaf.lftp.lftp-pget-status"
+    if event == "selected_reset":
+        sidecar.write_text("size=1000\n0.pos=870\n")
+    if event == "zero_sidecar":
+        sidecar.write_text("size=1000\n0.pos=0\n")
+    stamp = 1_700_000_000_000_000_000
+    remote = SystemFile("folder", 1200, True)
+    remote.path_pair_id = "one"
+    remote.add_child(SystemFile("leaf", 1000, mtime_ns=stamp + 123))
+    remote.add_child(SystemFile("sibling", 200, mtime_ns=stamp + 123))
+    active = MultiPathActiveScanner({"one": str(stage)}, use_temp_file=True)
+    active.set_active_files([("folder", "one", "one")])
+    local = MultiPathLocalScanner([LocalScanner(str(final), True, staging_path=str(stage), path_pair_id="one")])
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+    builder.set_local_files(local.scan())
+    key = ModelFile.build_file_id("folder", "one")
+
+    def render(count=None, *, job=7, missing=False, refresh=True):
+        status = LftpJobStatus(job, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")
+        status.path_pair_id = "one"
+        status.total_transfer_state = LftpJobStatus.TransferState(1050, 1200, 87, 5, 1)
+        if count is not None:
+            status.add_active_file_transfer_state("leaf", LftpJobStatus.TransferState(
+                count, 1000, count // 10, 5, 1,
+            ))
+        builder.set_lftp_statuses([status])
+        if refresh:
+            builder.set_active_files([] if missing else active.scan(), check_layout=True)
+        builder.request_rebuild()
+        model = builder.build_model()
+        rows = render_model_records(capture_model_page(model, "one", 10, None, None, key))["records"]
+        return next(row for row in rows if row["name"] == "leaf")
+
+    sidecar.write_text("size=1000\n0.pos=870\n")
+    first = render(980)
+    assert first["transferred_size"] == 980
+    if event == "selected_reset":
+        assert first["local_size"] == 870
+        sidecar.unlink()
+        builder.set_local_files(local.scan())
+        reset = render(refresh=False)
+        assert reset["local_size"] == 0 and reset["view"]["transferred"] is None
+        return
+    assert first["local_size"] == 0
+    if event == "fresh_zero":
+        sidecar.unlink()
+        replacement = folder / "replacement"
+        replacement.write_bytes(b"b" * 1000)
+        replacement.replace(payload)
+        builder.set_local_files(local.scan())
+        reset = render(refresh=False)
+        assert reset["local_size"] == 0 and reset["view"]["transferred"] is None
+        return
+    if event == "reset":
+        sidecar.write_text("size=1000\n0.pos=0\n")
+    else:
+        sidecar.unlink()
+        if event == "replaced":
+            name.write_bytes(b"b" * 1000)
+            payload.unlink()
+        else:
+            payload.rename(name)
+        os.utime(name, ns=(stamp + 2_000_000_000 if event == "changed" else stamp,) * 2)
+    row = render(job=8 if event == "new_job" else 7, missing=event == "absent")
+    assert row["state"] == "queued" and row["local_size"] == 0
+    assert not row["final_move_succeeded"] and not row["complete_local_coverage"]
+    assert row["downloading_speed"] is None and row["eta"] is None
+    assert row["view"]["transferred"] == (980 if event in ("rename", "zero_sidecar") else None)

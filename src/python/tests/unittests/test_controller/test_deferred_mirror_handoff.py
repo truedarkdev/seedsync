@@ -18,9 +18,11 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _dur
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
 @pytest.mark.parametrize("event", [
-    "verified", "not_ready", "wrong_mtime", "sidecar", "missing", "superseded", "invalidated",
+    "verified", "held_peer", "not_ready", "wrong_mtime", "sidecar", "missing", "superseded", "invalidated",
+    "empty_replacement", "zero_replacement", "refreshing", "different_directory",
 ])
-def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, event):
+@pytest.mark.parametrize("initial", [0, 33])
+def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, event, initial):
     with _controller(tmp_path, tmp_path / "final", pair_ids=("one",)) as (owner, scan):
         owner._Controller__explicit_staging_path_configured = True
         stage, remote = tmp_path / "one/stage", tmp_path / "one/remote"
@@ -36,20 +38,28 @@ def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, e
         key = ModelFile.build_file_id(folder, "one")
         versions = _observe(owner, key)
         with _denied(tmp_path / "final/one/other"):
-            _queue(owner, scan, key, folder, 300, 240)
+            _queue(owner, scan, key, folder, 300, 240 if initial else 276)
         (stage / folder).mkdir()
-        (stage / folder / "0").write_bytes(b"x" * 33)
+        if initial:
+            (stage / folder / "0").write_bytes(b"x" * initial)
+        else:
+            # Local can see every leaf before any transfer checkpoint exists.
+            for index in range(3):
+                (stage / folder / str(index)).touch()
         mirror = owner._Controller__lftp.status.return_value[0]
         owner._Controller__lftp.status.return_value = [mirror, peers[0]]
         owner._lftp_status.next_poll_at = None
         scan()
         _turn(owner, mirror, peers[0], active=True)
+        percent, measured = (92, 276) if not initial else (89, 267)
+        verified = event in ("verified", "held_peer")
         assert owner._Controller__model.publish_active_lftp_root_counters(
-            {key: ActiveProgressOverlay(89, 267, 123, 1)}, {key: (1, "mirror")},
+            {key: ActiveProgressOverlay(percent, measured, 123, 1)}, {key: (1, "mirror")},
             lambda _: True, owner.transfer_lifecycle.epoch,
         )[1] == "accepted"
         previous = _record(owner, key)
-        assert previous["local_size"] == 33 and previous["view"]["percent"] == 89
+        assert previous["local_present"] and previous["local_size"] == initial
+        assert previous["view"]["percent"] == percent
         assert previous["downloading_speed"] == 123 and previous["view"]["actions"] == ["stop"]
         for index in range(3):
             shutil.copy2(remote / folder / str(index), stage / folder / str(index))
@@ -61,6 +71,10 @@ def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, e
         def finish_scan(*args, **kwargs):
             model = build(*args, **kwargs)
             assert owner._pending_completions.folders.mirror(key)
+            if event == "held_peer":
+                (stage / "z-peer").write_bytes(b"later")
+                readers.enter_context(_during_local_scan(local, "z-peer"))
+                return model
             if event == "not_ready":
                 readers.enter_context(_during_local_scan(local, folder))
                 return model
@@ -70,7 +84,22 @@ def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, e
                 (stage / folder / "1.lftp-pget-status").write_text("size=100\n0.pos=88\n")
             if event == "missing":
                 (stage / folder / "2").unlink()
+            if event == "different_directory":
+                (stage / folder).rename(stage / "different")
+                (stage / folder).mkdir()
             local._ScannerProcess__run_inline_scan()
+            if event in ("empty_replacement", "zero_replacement", "refreshing"):
+                # The earlier complete tree is still queued. A replacement
+                # or a later unfinished visit must fence it immediately.
+                (stage / folder).rename(stage / "other-folder")
+                (stage / folder).mkdir()
+                if event == "zero_replacement":
+                    for index in range(3):
+                        (stage / folder / str(index)).touch()
+                if event == "refreshing":
+                    readers.enter_context(_during_local_scan(local, folder))
+                else:
+                    local._ScannerProcess__run_inline_scan()
             if event == "invalidated":
                 owner._Controller__progressive_local_scan_state.begin_root_invalidation(
                     "one", folder, local.generation,
@@ -84,6 +113,9 @@ def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, e
         with ExitStack() as readers:
             with patch.object(builder, "build_model", finish_scan):
                 _turn(owner, *peers)
+            if event == "held_peer" and not initial:
+                page = owner.get_model_page("one", 10, parent_file_id=key)["records"]
+                assert len(page) == 3 and all("stop" not in child["view"]["actions"] for child in page)
             if event == "not_ready":
                 with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
                     _turn(owner, *peers)
@@ -98,14 +130,14 @@ def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, e
         records = [entry.record() for _, _, entry in versions]
         render_model_records({"records": records})
         for row in records:
-            assert row["state"] == "downloading" and row["transferred_size"] == 267
+            assert row["state"] == "downloading" and row["transferred_size"] == measured
             assert row["downloading_speed"] is None and row["eta"] is None
             assert not row["view"]["actions"] and not row["final_move_succeeded"]
-            if event == "verified":
+            if verified:
                 assert row["view"]["status"] == "moving" and row["view"]["percent"] == 100
             else:
-                assert row["view"]["status"] == "downloading" and row["view"]["percent"] == 89
-        if event == "verified":
+                assert row["view"]["status"] == "downloading" and row["view"]["percent"] == percent
+        if verified:
             assert local.has_pending_results()
             _turn(owner, *peers)
             assert builder.get_local_source_root(key) is not prior

@@ -37,6 +37,28 @@ class MirrorCheckpoint(NamedTuple):
     active_bytes: int
     selected_bytes: int | None
     disputed: bool = False
+    # Retain only the initial zero leaf for identity, never a parent tree.
+    # A new Local zero could be a reset even at the same path and timestamp.
+    initial_leaf: SystemFile | None = None
+
+    @classmethod
+    def bind(cls, witness: tuple[int, int, int, int, str], active_bytes: int,
+             selected: SystemFile | None) -> MirrorCheckpoint:
+        count = cls.selected_count(selected)
+        return cls(witness, active_bytes, count, initial_leaf=selected if count == 0 else None)
+
+    def accepts_selection(self, selected: SystemFile | None) -> bool:
+        count = self.selected_count(selected)
+        if count == 0:
+            return self.initial_leaf is selected
+        return count is None or self.selected_bytes is not None and count >= self.selected_bytes
+
+    @staticmethod
+    def selected_count(selected: SystemFile | None) -> int | None:
+        # Preserve an initial zero, and distinguish it from a later reset.
+        if selected is not None and (selected.status_sidecar_ready or selected.size == 0):
+            return selected.size
+        return None
 
     def owns(self, active: SystemFile) -> bool:
         current = active.active_stat_witness
@@ -48,8 +70,7 @@ class MirrorCheckpoint(NamedTuple):
     def regressed(self, active: SystemFile | None, selected: SystemFile | None) -> bool:
         return (self.disputed or active is None or selected is None or not self.owns(active)
                 or (active.status_sidecar_ready and active.size < self.active_bytes)
-                or (selected.status_sidecar_ready and
-                    (self.selected_bytes is None or selected.size < self.selected_bytes)))
+                or not self.accepts_selection(selected))
 
 
 @dataclass(frozen=True)
