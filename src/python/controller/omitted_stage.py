@@ -1,4 +1,4 @@
-"""Display verified PGET renames during incomplete polls. Never retire an owner."""
+"""Display verified PGET renames before the next Active scan. Never retire an owner."""
 
 from __future__ import annotations
 
@@ -130,7 +130,19 @@ def _capture(controller, epoch):
         return ()
     pending = controller._pending_completions
     builder = controller._Controller__model_builder
-    prior = {item.writer.key: item.writer for item in receipt.staged_display if item.writer.session == session}
+    prior = {}
+    for item in receipt.staged_display:
+        writer = item.writer
+        if writer.session != session:
+            continue
+        if receipt.complete:
+            # Stop probing a retired writer once the scanner takes over
+            # or its exact job no longer owns this pending handoff.
+            record = pending.regular.record(writer.key)
+            if (record is None or record.job != (writer.job, TransferKind.SEGMENTED.value)
+                    or pending.regular.has_proof(writer.key)):
+                continue
+        prior[writer.key] = writer
     for status in (*receipt.statuses, *receipt.unobserved):
         key, pair = status.file_id, status.path_pair_id
         if (not pair or status.type is not TransferKind.SEGMENTED or status.state is not TransferStatus.State.RUNNING
@@ -163,7 +175,7 @@ def bind_stage_observation(controller, poll, epoch):
 
     def run():
         result = poll()
-        if not result.healthy or result.complete:
+        if not result.healthy or not result.statuses:
             return result
         try:
             checked = tuple(stage for writer in writers if (stage := _observe(backend, writer, result.statuses)))
@@ -174,24 +186,30 @@ def bind_stage_observation(controller, poll, epoch):
     return run
 
 
-def _display_allowed(controller, writer: _Writer, previous: ModelFile) -> bool:
+def _display_allowed(controller, writer: _Writer, previous: ModelFile, *, retired: bool) -> bool:
     key, pair, name = writer.key, writer.pair, writer.name
     pending = controller._pending_completions
     authority = regular_authority(controller, pending)
     if (not isinstance(controller._Controller__lftp, Lftp)
             or authority.session != writer.scan_session or authority.refreshing
             or authority.binding(key, pair) != writer.binding or not isinstance(authority.fences, dict)
-            or authority.fences.get((pair, name)) or key in pending
+            or authority.fences.get((pair, name)) or (key in pending) != retired
             or controller._Controller__is_explicitly_stopped(name, pair)
             or controller._pair_work.reserved(pair)
             or _session(controller._Controller__lftp) != writer.session):
         return False
-    # Ignore the retained transfer row only. Commands, workers, pending
-    # dispatches and overlapping paths still preclude a display handoff.
+    if retired:
+        record = pending.regular.record(key)
+        if (record is None or record.job != (writer.job, TransferKind.SEGMENTED.value)
+                or not authority.current(record) or pending.regular.has_proof(key)):
+            return False
+    # Ignore only this transfer and its own retirement. A real Active
+    # proof belongs to the normal placement path, never this preview.
     activity = replace(controller.pair_activity, running=lambda: (controller._Controller__active_extracting_file_names, ()))
     conflict = ScopedOwnerOverlap(pair, (name,), include_unscoped=True)
     custody = controller._completion_custody()
-    if (any(map(conflict, activity.busy_ids(pair))) or any(map(conflict, custody.intents))
+    busy = activity.busy_ids(pair, ignored_pending_completion_file_id=key if retired else None)
+    if (any(map(conflict, busy)) or any(map(conflict, custody.intents))
             or any(map(conflict, custody.children))
             or any(not item or conflict(item) for item in custody.lftp.non_status_file_ids())):
         return False
@@ -218,7 +236,7 @@ def display_rows(update):
     if not isinstance(state, LftpStatusState) or state.adopted is None or not state.adopted.staged_display:
         return
     receipt = state.origin(rows.epoch)
-    if (receipt is None or receipt.complete or not receipt.unobserved or update.choice.pair.build is not None
+    if (receipt is None or update.choice.pair.build is not None
             or rows.epoch != controller._Controller__progress_publication_epoch
             or state.retry_active or state.expires_at is None or datetime.now() >= state.expires_at):
         return
@@ -235,19 +253,27 @@ def display_rows(update):
     for stage in receipt.staged_display:
         writer = stage.writer
         key = writer.key
-        omitted = [row for row in receipt.unobserved if row.file_id == key]
         if (stage.observed_ns > receipt.accepted_ns
                 or time.monotonic_ns() - stage.observed_ns > state.max_age_seconds * 1_000_000_000
-                or len(omitted) != 1 or omitted[0].id != writer.job or omitted[0].type is not TransferKind.SEGMENTED
-                or omitted[0].state is not TransferStatus.State.RUNNING or key in rows.raw_index
-                or builder.get_lftp_status(key) is not omitted[0]
-                or not any(row is omitted[0] for row in rows.consumed)
-                or not _occupied(writer, rows.filtered) or not update.allows(key)):
+                or key in rows.raw_index or not _occupied(writer, rows.filtered) or not update.allows(key)):
             continue
+        if not receipt.complete:
+            omitted = [row for row in receipt.unobserved if row.file_id == key]
+            if (len(omitted) != 1 or omitted[0].id != writer.job or omitted[0].type is not TransferKind.SEGMENTED
+                    or omitted[0].state is not TransferStatus.State.RUNNING
+                    or builder.get_lftp_status(key) is not omitted[0]
+                    or not any(row is omitted[0] for row in rows.consumed)):
+                continue
         model, candidate = update.folders.model, update.new_model
         if not model.has_root_file(key) or not candidate.has_root_file(key):
             continue
         old, new = model.get_file(key), candidate.get_file(key)
+        if receipt.complete:
+            # Require actual retirement by a current native census. A
+            # cached turn may maintain an existing view but never start it.
+            if (builder.get_lftp_status(key) is not None
+                    or fresh and update.retired_publication(new, (writer.job, TransferKind.SEGMENTED.value)) is None):
+                continue
         remote, local = update.source_roots(new)
         if (not fresh and not old.final_move_pending
                 or new.state is not ModelFile.State.DOWNLOADING or new.is_dir or new.explicitly_stopped
@@ -258,7 +284,7 @@ def display_rows(update):
                 or local is not None and (local.has_staging_collision or local.scan_incomplete or not local.is_staging)
                 or update.local_source(key, new)[0] == "final"
                 or not builder.has_verified_pending_regular_source(key, stage.leaf)
-                or not _display_allowed(controller, writer, old)):
+                or not _display_allowed(controller, writer, old, retired=receipt.complete)):
             continue
         custody = builder.active_staging_custody(key)
         if not custody or len(custody) != 1 or custody[0][1][:4] != writer.inode[:4]:

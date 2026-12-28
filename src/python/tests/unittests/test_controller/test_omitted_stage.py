@@ -1,6 +1,6 @@
 """A native poll can keep an omitted owner while its staged inode has closed."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import os
 import shutil
 import sys
@@ -26,8 +26,13 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _con
     "closed", "overlay", "sibling", "late_sidecar", "later_reset", "temp", "held", "positive", "replacement", "new_job",
     "stopped", "short", "process_changed", "conflict", "same_job", "wrong_time", "stale",
     "fewer_peers", "unknown_owner", "sidecar", "denied", "missing",
+    "complete_closed", "complete_late_sidecar", "complete_held", "complete_replacement",
+    "complete_after_omission", "complete_later_reset", "complete_overlay", "complete_sibling",
+    "complete_then_partial", "complete_process_changed", "complete_stale", "complete_invalid_census",
 ])
 def test_native_omission_needs_verified_closed_stage(tmp_path, case):
+    complete_poll = case.startswith("complete_")
+    case = case.removeprefix("complete_")
     with _controller(tmp_path, tmp_path / "final") as (owner, scan), ExitStack() as stack:
         owner._Controller__explicit_staging_path_configured = True
         active = owner._Controller__active_scanner
@@ -125,8 +130,17 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         def publish(rows, complete, *, active_scan):
             # Submit to the real serial worker, then harvest on the normal
             # controller turn. Only the transport response is synthetic.
-            result = TransferPoll(rows, True, complete)
-            with patch.object(Lftp, "poll_transfers", return_value=result):
+            if complete_poll:
+                for peer in rows:
+                    peer.remote_path = str(tmp_path / "one/remote" / peer.name)
+                    peer.local_path = str(tmp_path / "one/stage" / peer.name)
+                backend._status_with_private_census.return_value = (rows, True, complete)
+                transport = nullcontext()
+                if case == "invalid_census":
+                    transport = patch.object(Lftp, "poll_transfers", return_value=TransferPoll(rows, True, True))
+            else:
+                transport = patch.object(Lftp, "poll_transfers", return_value=TransferPoll(rows, True, complete))
+            with transport:
                 assert owner._get_lftp_status_snapshot() is None
                 future = runtime.status_future
                 assert future is not None
@@ -147,6 +161,64 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 state.next_poll_at = None
                 owner.process()
             assert state.adopted is not None and state.adopted.complete == complete
+            return reply
+
+        if complete_poll:
+            if case == "after_omission":
+                publish(peers, False, active_scan=False)
+                assert key not in owner._pending_completions and _record(owner, key)["view"]["status"] == "moving"
+            if case == "stale":
+                clock = stack.enter_context(patch("controller.omitted_stage.time"))
+                clock.monotonic_ns.side_effect = [1, 10**18]
+            reply = publish(peers, True, active_scan=False)
+            assert reply.complete and reply.healthy
+            if case == "invalid_census":
+                assert reply.staged_display and not owner._completion_custody().census_current()
+                assert _record(owner, key)["view"]["status"] != "moving"
+                return
+            assert len(reply.rows) == 2
+            assert state.adopted.statuses is reply.statuses and not state.adopted.unobserved
+            assert list(state.adopted.membership_states(reply.statuses, state.adopted.epoch)) == [
+                a.State.RUNNING, c.State.RUNNING,
+            ]
+            assert all(_record(owner, peer.file_id)["view"]["status"] == "downloading" for peer in peers)
+            pending = owner._pending_completions.regular
+            assert pending.record(key).job == (b.id, "pget") and not pending.has_proof(key)
+            assert not (tmp_path / "final/one" / b.name).exists()
+            row = _record(owner, key)
+            if case in ("process_changed", "stale"):
+                assert reply.staged_display and row["view"]["status"] != "moving"
+                return
+            if case == "later_reset":
+                assert temp.exists() and row["view"]["status"] != "moving"
+                return
+            assert stage.exists()
+            if case in ("held", "replacement"):
+                assert not reply.staged_display and row["view"]["status"] != "moving"
+                return
+            assert row["view"]["status"] == "moving", (row["transferred_size"], row["downloading_speed"])
+            assert versions[0][2].summary.project().visible_state == "moving"
+            assert versions[0][0] < successor[0][0]
+            assert not row["view"]["actions"] and row["transferred_size"] == 99 and row["view"]["percent"] == 100
+            with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
+                state.begin_poll(asynchronous=True)
+                _turn(owner)
+            assert _record(owner, key)["view"]["status"] == "moving"
+            if case == "then_partial":
+                publish(peers, False, active_scan=False)
+                assert _record(owner, key)["view"]["status"] == "moving"
+            publish(peers, True, active_scan=False)
+            assert not pending.has_proof(key) and _record(owner, key)["view"]["status"] == "moving"
+            publish(peers, True, active_scan=True)
+            # Only the independent post-retirement probe can admit placement.
+            assert key not in owner._pending_completions and not stage.exists()
+            assert (tmp_path / "final/one" / b.name).read_bytes() == source.read_bytes()
+            records = [entry.record() for _, _, entry in versions]
+            render_model_records({"records": records})
+            assert records[-1]["view"]["status"] == "downloaded"
+            assert all(r["view"]["status"] == "moving" and not r["view"]["actions"]
+                       and r["downloading_speed"] is None and r["eta"] is None for r in records[:-1])
+            return
 
         if case == "denied":
             stack.enter_context(patch("controller.omitted_stage.scandir", side_effect=PermissionError))
