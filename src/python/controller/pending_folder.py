@@ -6,14 +6,15 @@ import os
 import stat
 from enum import Enum, auto
 from time import monotonic
-from typing import Callable, Protocol
+from typing import Callable, NamedTuple, Protocol
 
 from model import ModelError, ModelFile
-from model.transfer import FOLDER_KINDS
+from model.transfer import FOLDER_KINDS, TransferKind
 from system import SystemFile
 
 from .final_leaf_inventory import children_by_identity, exact_scan_name, matches_portable_final_identity
 from .pending_completion_floor import completion_job_identity
+from .placement_completion import MoveBinding
 from .scan.authority import ScanToken, read_scan_token
 from .staging_leaf_proof import matches_staging_leaf_metadata
 
@@ -26,17 +27,28 @@ class FolderScans(Protocol):
     def completed_pair_token(self, pair_id: str | None) -> ScanToken | None: ...
 
 
+class MirrorRetirement(NamedTuple):
+    identity: tuple[int, str]
+    baseline: ScanToken
+    binding: MoveBinding
+
+
 class FolderHandoffs:
     """Bridge the last running poll to Local verification, never to placement."""
 
     def __init__(self) -> None:
         self._waiting: dict[str, tuple[str, str | None, ScanToken, float]] = {}
+        self._mirrors: dict[str, MirrorRetirement] = {}
+
+    def mirror(self, file_id: str) -> MirrorRetirement | None:
+        return self._mirrors.get(file_id)
 
     def __contains__(self, file_id: str) -> bool:
         return file_id in self._waiting
 
     def discard(self, file_id: str) -> None:
         self._waiting.pop(file_id, None)
+        self._mirrors.pop(file_id, None)
 
     def awaits_scan(
             self, file_id: str, origin: str, *, prior_final: Callable[[str, int], bool] | None = None,
@@ -60,7 +72,9 @@ class FolderHandoffs:
                 and type(previous.local_size) is int and type(current.local_size) is int
                 and 0 < previous.local_size <= current.local_size)
 
-    def retire(self, file_id: str, name: str, pair: str | None, job: object, scanner: object) -> None:
+    def retire(self, file_id: str, name: str, pair: str | None, job: object, scanner: object,
+               binding: MoveBinding | None = None) -> None:
+        self._mirrors.pop(file_id, None)
         identity = completion_job_identity(job)
         if identity is None or identity[1] not in {kind.value for kind in FOLDER_KINDS}:
             return
@@ -68,6 +82,8 @@ class FolderHandoffs:
                                 bounded=True)
         if token is not None:
             self._waiting[file_id] = (name, pair, token, monotonic() + 60)
+            if identity[1] == TransferKind.FOLDER_WORK.value and binding is not None:
+                self._mirrors[file_id] = MirrorRetirement(identity, token, binding)
 
     def reconcile(
             self, session: object, generation: object, scans: FolderScans | None,
@@ -90,7 +106,9 @@ class FolderHandoffs:
                 # settle_sources adopts it. The intervening row is still old.
                 if adopted(key) is not (root[0] if root is not None else None):
                     continue
-            self.discard(key)
+            # The wake is consumed once. Keep the original scanner floor
+            # until retirement is revoked, replaced or settled.
+            self._waiting.pop(key)
             changed = True
         return changed
 

@@ -18,7 +18,8 @@ from common.performance_diagnostics import (
 )
 from model import Model, ModelDiff, ModelDiffUtil, ModelError, ModelFile
 
-from .automatic_placement import regular_authority
+from .automatic_placement import move_publication_binding, regular_authority
+from .staging_leaf_proof import verified_complete_transfer_tree
 from .final_folder_presentation import final_projection
 from .archive_trace import ArchiveTrace
 from .completion_trace import CompletionTrace
@@ -93,6 +94,45 @@ class CandidateDiff:
                 and builder.has_split_staging_leaves(key)
                 and (proof := self.moves.controller.scans.proof(file, allow_reconciled=True)) is not None
                 and proof[0] is local)
+
+    def _deferred_mirror(self, old: ModelFile, new: ModelFile) -> ModelFile | None:
+        key, pair = new.file_id, new.path_pair_id
+        retired = self.pending.folders.mirror(key)
+        controller = self.moves.controller
+        if (retired is None or pair is None or not old.is_dir or old.file_id != key
+                or old.state != ModelFile.State.DOWNLOADING or old.explicitly_stopped
+                or old.final_move_pending or old.final_move_active or old.final_move_succeeded
+                or new.state != ModelFile.State.DOWNLOADED or not new.final_move_pending
+                or not new.complete_local_coverage or not new.remote_present or new.current_child_active
+                or new.remote_size != old.remote_size or new.remote_modified_timestamp != old.remote_modified_timestamp
+                or not new.remote_size or new.local_size != new.remote_size
+                or self.candidate.choice.pair.build is not None or self.candidate.local_source(key, new)[0] != "staging"
+                or controller._path_pair_refresh.requested or not self.pending.contains_scope(new.name, pair)
+                or retired.binding != move_publication_binding(controller, key, pair)
+                or retired.baseline[0] != controller._Controller__local_scan_process.session_token):
+            return None
+        published = self.candidate.retired_publication(new, retired.identity)
+        if published is None:
+            return None
+        proof = controller.scans.proof(new, allow_reconciled=True)
+        remote, local = self.candidate.source_roots(new)
+        verified = (proof is not None and proof[0] is local and proof[1] == retired.baseline[0]
+                    and proof[2] > retired.baseline[1] and verified_complete_transfer_tree(remote, local) is not None)
+        if not (verified or published.is_stoppable or published.downloading_speed is not None
+                or published.eta is not None):
+            return None
+        # Preserve the committed children and the last measured bytes. Neither
+        # child completion nor a folder move is admitted by this presentation.
+        row = old.detached_snapshot()
+        row.transferred_size, row.download_progress = published.transferred_size, published.download_progress
+        row.downloading_speed = row.eta = None
+        row.is_stoppable = False
+        if verified:
+            row.local_size = new.local_size
+            row.local_present = True
+            row.complete_local_coverage = row.final_move_pending = True
+            row.display_size_total = row.display_transferred_size = new.remote_size
+        return row
 
     def _file_handoff(self, old: ModelFile, new: ModelFile) -> bool:
         key = new.file_id
@@ -184,10 +224,11 @@ class CandidateDiff:
                          or self.candidate.folders.moving_child(new_file.file_id, include_copy=True) is not None)):
                 return PreparedDiff(floor_disposition, floor_reset, False, presentation_only=new_file)
             if (reason == "completion_authority_missing" and change == ModelDiff.Change.UPDATED
-                    and old_file is not None and new_file is not None and not new_file.is_dir
+                    and old_file is not None and new_file is not None
                     and new_file.file_id not in self.moves.parked and new_file.file_id not in self.moves.recovering):
-                row = deferred_regular_row(old_file, new_file, self.candidate,
-                                           regular_authority(self.moves.controller, pending))
+                row = self._deferred_mirror(old_file, new_file) if new_file.is_dir else deferred_regular_row(
+                    old_file, new_file, self.candidate, regular_authority(self.moves.controller, pending),
+                )
                 if row is not None:
                     return PreparedDiff(floor_disposition, floor_reset, False, presentation_only=row)
             return None

@@ -11,7 +11,6 @@ from .file_state_policy import LeafCompletion, settle_root_completion
 from .model_row_projection import fill_model_file
 from .pending_completion_floor import PendingCompletionRecord, regular_job_identity
 from .pending_regular import PendingRegular, RegularAuthority
-from .placement_commands import retry_paths_overlap
 
 if TYPE_CHECKING:
     from .candidate_publication import CandidatePublication
@@ -40,22 +39,8 @@ def deferred_regular_row(
             or not authority.current(retired) or not authority.permits(retired, None)):
         return None
 
-    rows = update.transfer.rows
-    state = controller._lftp_status
-    census = state.origin(rows.epoch)
-    if (rows.epoch != controller._Controller__progress_publication_epoch or not rows.intake.accepted_snapshot
-            or census is None or not census.complete or census is not state.latest
-            or census.statuses is not rows.intake.rows or census.unobserved
-            or not controller._completion_custody().census_current()
-            or key in rows.raw_index or key in update.evidence.poll.active
-            or candidate.name in update.evidence.poll.unscoped
-            or any(row.path_pair_id in (None, retired.pair_id) and retry_paths_overlap(row.name, retired.name)
-                   for row in census.statuses)):
-        return None
-
-    published, job = update.folders.model.published_file_with_job_identity(key)
-    if (published is None or published.state != ModelFile.State.DOWNLOADING
-            or published.explicitly_stopped or (job is not None and job != retired.job)):
+    published = update.retired_publication(candidate, retired.job)
+    if published is None:
         return None
     proof = pending.current(key, authority)
     if proof is not None and update.model_builder.has_verified_pending_regular_source(key, proof["root"]) is True:

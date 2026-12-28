@@ -29,6 +29,7 @@ from .build_route import BuildRoute
 from .retirement_history import RetirementHistory
 from .command_completion import clear_owned_floor
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
+from .placement_commands import retry_paths_overlap
 
 from . import update_timing
 from .update_timing import _ModelFinalizationBreadcrumbSpan
@@ -239,6 +240,27 @@ class CandidatePublication:
 
     def annotate_move(self, file: ModelFile, previous: ModelFile | None = None) -> None:
         self.folders.annotate(self.scan_wave, file, previous)
+
+    def retired_publication(self, file: ModelFile, identity: tuple[int, str]) -> ModelFile | None:
+        """Only an intact, current poll can detach a previously published writer."""
+        key, rows = file.file_id, self.transfer.rows
+        controller = self.folders.controller
+        state = controller._lftp_status
+        census = state.origin(rows.epoch)
+        if (rows.epoch != controller._Controller__progress_publication_epoch or not rows.intake.accepted_snapshot
+                or census is None or not census.complete or census is not state.latest
+                or census.statuses is not rows.intake.rows or census.unobserved
+                or not controller._completion_custody().census_current()
+                or key in rows.raw_index or key in self.evidence.poll.active
+                or file.name in self.evidence.poll.unscoped
+                or any(row.path_pair_id in (None, file.path_pair_id) and retry_paths_overlap(row.name, file.name)
+                       for row in census.statuses)):
+            return None
+        published, job = self.folders.model.published_file_with_job_identity(key)
+        if (published is None or published.state != ModelFile.State.DOWNLOADING
+                or published.explicitly_stopped or (job is not None and job != identity)):
+            return None
+        return published
 
     def record_applied_token(self, token: object, file_id: str) -> None:
         """Only consume invalidations accounted for by this exact row."""

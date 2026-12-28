@@ -1078,12 +1078,12 @@ class ModelUpdater:
             # or overlay happened to be available at this transition.
             if poll_authoritative and poll_snapshot_fresh and poll_healthy and poll_source == "fresh_healthy":
                 for (name, pair_id, _), file_id in pending.items():
+                    binding = move_publication_binding(controller, file_id, pair_id)
                     completions.folders.retire(
-                        file_id, name, pair_id, retired_jobs.get(file_id), local_process,
+                        file_id, name, pair_id, retired_jobs.get(file_id), local_process, binding,
                     )
                     completions.regular.retire(
-                        file_id, name, pair_id, retired_jobs.get(file_id),
-                        move_publication_binding(controller, file_id, pair_id),
+                        file_id, name, pair_id, retired_jobs.get(file_id), binding,
                     )
             live_model = getattr(controller, "_Controller__model", None)
             overlay_snapshot_reader = getattr(live_model, "active_progress_overlays_snapshot", None)
