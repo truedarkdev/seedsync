@@ -1,14 +1,19 @@
 from copy import copy
+from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest.mock import Mock
 
+import pytest
+
 from controller.active_progress_publication import status_rows_by_file_id
-from controller.lftp_status_intake import LftpStatusIntake, LftpStatusObservation, LftpStatusState
+from controller.lftp_status_intake import LftpStatusIntake, LftpStatusObservation, LftpStatusState, StatusReceipt
+from controller.model_builder import ModelBuilder
 from controller.pending_completion import PendingCompletions
 from controller.pending_completion_floor import PendingCompletionProgress
 from controller.transfer_progress_publication import ProgressAuthority, ProgressPoll, ProgressPublication
 from lftp import LftpJobStatus
 from model import ActiveProgressOverlay, Model, ModelFile
+from system import SystemFile
 
 
 def _file(*, folder=False):
@@ -55,6 +60,173 @@ def _project(row, extra=None):
     builder.build_read_only_lftp_root_counter_overlays.side_effect = project
     builder.record_read_only_lftp_root_counter_overlays.return_value = True
     return builder
+
+
+def _peer_scan(source="cached_retry", *, stopped=False, change="bytes", nested=False):
+    model = Model()
+    folder = change == "topology" or nested
+    model.add_file(_file(folder=folder))
+    kind = LftpJobStatus.Type.MIRROR if folder else LftpJobStatus.Type.PGET
+    row = _status(2, 20, kind)
+    rows = [row]
+    expiry = datetime.now() + timedelta(seconds=5)
+    state = LftpStatusState(rows=rows, expires_at=expiry, healthy_lease=(expiry, 4),
+                            adopted=StatusReceipt(rows, 4, "poll"))
+    publication = _turn(model, row, state=state, poll_source=source, stopped=lambda *_: stopped)
+    builder = ModelBuilder()
+    remote = SystemFile("root", 100, is_dir=folder)
+    remote.path_pair_id = "selected"
+    if folder:
+        remote.add_child(SystemFile("leaf", 100))
+    builder.set_remote_files([remote])
+    builder.set_lftp_statuses(rows)
+    def evidence(root, before):
+        size = (80 if before else 0) if change == "reset" else (10 if before else 20)
+        if nested:
+            leaf = SystemFile("leaf", size)
+            root.add_child(leaf)
+        else:
+            leaf = root
+        if change == "coverage":
+            leaf.status_sidecar_coverage = (80 if before else 0, 100)
+        if change in {"inode", "device", "progress"}:
+            leaf.active_stat_witness = (2 if change == "device" and not before else 1,
+                                        4 if change == "inode" and not before else 3, 5, 1, "temporary_ctime")
+
+    if change != "added":
+        prior = SystemFile("root", 10, is_dir=folder, mtime_ns=10)
+        prior.path_pair_id = "selected"
+        evidence(prior, True)
+        builder.set_active_files([prior])
+    builder.build_model()
+    if source == "fresh_healthy":
+        row = _status(2, 45, kind)
+        state.rows = [row]
+        state.adopted = StatusReceipt(state.rows, 4, "next")
+        publication = _turn(model, row, state=state)
+        builder.set_lftp_statuses(state.rows)
+    active = SystemFile("root", 0 if change == "reset" and not nested else 20,
+                        is_dir=folder or change == "type", mtime_ns=20)
+    active.path_pair_id = "selected"
+    evidence(active, False)
+    if change == "topology":
+        active.add_child(SystemFile("leaf", 20))
+    elif change == "sidecar":
+        active.status_sidecar_ready = True
+    elif change == "collision":
+        active.has_staging_collision = True
+    builder.set_active_files([active], check_layout=True)
+    return publication, builder
+
+
+@pytest.mark.parametrize("source", ["cached_retry", "fresh_healthy"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("change", ["reset", "coverage", "inode", "device", "progress"])
+def test_scan_batch_requires_continuing_measurements(source, nested, change):
+    publication, builder = _peer_scan(source, change=change, nested=nested)
+    publication._pending.add(("other", "selected", None))
+    assert builder.has_only_live_progress_with_active_scan()
+    assert publication.can_batch_peer_scan(builder) is (change == "progress")
+
+
+@pytest.mark.parametrize("source", ["cached_retry", "fresh_healthy"])
+@pytest.mark.parametrize("change", ["added", "type", "sidecar", "collision", "topology"])
+def test_structural_active_scan_cannot_be_batched_with_a_peer_poll(source, change):
+    publication, builder = _peer_scan(source, change=change)
+    publication._pending.add(("other", "selected", None))
+    assert not publication.can_batch_peer_scan(builder)
+    assert builder.has_changes()
+
+
+def test_later_progress_cannot_hide_a_pending_structural_scan():
+    publication, builder = _peer_scan(change="added")
+    publication._pending.add(("other", "selected", None))
+    later = SystemFile("root", 30)
+    later.path_pair_id = "selected"
+    builder.set_active_files([later], check_layout=True)
+    assert not publication.can_batch_peer_scan(builder)
+
+
+@pytest.mark.parametrize("source", ["cached_retry", "cached_inflight"])
+@pytest.mark.parametrize("peer", [("other", "selected"), ("root", "other")])
+def test_disjoint_pending_root_can_wait_one_poll_without_consuming_the_scan(monkeypatch, source, peer):
+    publication, builder = _peer_scan(source)
+    publication._pending.add((*peer, None))
+    start = publication._poll.state.adopted.accepted_ns
+    clock = Mock(return_value=start + 100_000_000)
+    monkeypatch.setattr("controller.transfer_progress_publication.monotonic_ns", clock)
+    assert publication.can_batch_peer_scan(builder)
+    assert builder.has_changes() and builder.has_pending_active_transfer_delta()
+    assert publication._model.get_file(_file().file_id).transferred_size == 10
+    state = publication._poll.state
+    state.adopted = replace(state.adopted, complete=False)
+    state.healthy_lease = None
+    assert publication.can_batch_peer_scan(builder)
+    assert not state.can_observe_absence(publication._poll.intake, 4)
+    publication._pending.add(("root", "selected", None))
+    assert not publication.can_batch_peer_scan(builder)
+    publication._pending.discard(_file().file_id)
+    clock.return_value = start + 250_000_001
+    assert not publication.can_batch_peer_scan(builder)
+    assert builder.has_changes()
+
+
+def test_fresh_poll_reconciles_the_deferred_scan_without_leaving_dirty_overlays():
+    publication, builder = _peer_scan()
+    publication._pending.add(("other", "selected", None))
+    assert publication.can_batch_peer_scan(builder)
+    row = _status(2, 45)
+    state = publication._poll.state
+    state.rows = [row]
+    state.adopted = StatusReceipt(state.rows, 4, "next", complete=False)
+    state.healthy_lease = None
+    fresh = _turn(publication._model, row, state=state)
+    fresh._pending.add(("other", "selected", None))
+    builder.set_lftp_statuses(state.rows)
+    assert fresh.can_batch_peer_scan(builder)
+    fresh.publish_direct(builder, state.rows, 1, set())
+    assert not fresh.direct.accepted
+    result = fresh.reconcile_delta(builder, scoped_candidate=False, annotate=lambda *_: None,
+                                   trace=False, lineage=lambda *_: None)
+    assert result.adopted and result.applied
+    assert publication._model.get_file(row.file_id).transferred_size == 45
+    assert not builder.has_changes() and not publication._model.active_progress_overlays_snapshot()
+
+
+@pytest.mark.parametrize("case", [
+    "retry", "unhealthy", "error", "expired", "epoch", "omitted", "duplicate",
+    "missing", "legacy", "child", "stopped", "removed", "explicit", "changed",
+])
+def test_scan_wait_falls_back_on_lost_authority_or_overlapping_work(case):
+    source = {"unhealthy": "cached_unhealthy", "error": "cached_error"}
+    publication, builder = _peer_scan(source.get(case, "cached_retry"), stopped=case == "stopped")
+    publication._pending.add(("other", "selected", None))
+    state = publication._poll.state
+    if case == "retry":
+        state.retry_active = True
+    elif case == "expired":
+        state.expires_at = datetime.now() - timedelta(seconds=1)
+    elif case == "epoch":
+        state.adopted = replace(state.adopted, epoch=5)
+    elif case == "omitted":
+        prior = state.rows[0]
+        state.rows = []
+        state.adopted = replace(state.adopted, statuses=state.rows, complete=False, unobserved=(prior,))
+    elif case == "duplicate":
+        state.rows.append(_status(3, 10))
+    elif case == "missing":
+        state.adopted = None
+    elif case == "legacy":
+        publication._pending.add(("root", None, None))
+    elif case == "child":
+        publication._pending.add(("root/leaf", "selected", None))
+    elif case == "removed":
+        builder.set_active_files([])
+    elif case == "explicit":
+        builder.request_rebuild()
+    elif case == "changed":
+        builder.set_lftp_statuses([_status(3, 25)])
+    assert not publication.can_batch_peer_scan(builder)
 
 
 def test_direct_and_structural_publication_keep_one_attempt_monotonic_and_clear_on_replacement_or_stop():

@@ -221,6 +221,7 @@ class ModelBuilder:
         # been applied.  This deliberately fails closed: a new setter must be
         # explicitly classified before it can participate in a partial build.
         self.__invalidations = RenderInvalidations()
+        self.__repaint_scan_token: int | None = None
         self.__current_child_ownership: set[str] = set()
         self.__current_child_directories: set[str] = set()
         # A same-tick active scan may advance only the root byte counter while
@@ -1202,11 +1203,15 @@ class ModelBuilder:
         """Capture the active identity index while the caller owns the model state lock."""
         return snapshot_container("builder_active_file_ids", self.__active_sources.file_ids)
 
-    def set_active_files(self, active_files: List[SystemFile]) -> None:
+    def set_active_files(self, active_files: List[SystemFile], *, check_layout: bool = False) -> None:
         started_at = begin_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_ACTIVE_FILES)
         try:
             previous = self.__active_sources.roots
-            change = self.__active_sources.adopt(active_files, self.__lftp_statuses, self.__invalidations.status_touched)
+            change = self.__active_sources.adopt(
+                active_files, self.__lftp_statuses, self.__invalidations.status_touched, check_layout=check_layout,
+            )
+            if not self.__active_sources.same_layout:
+                self.__repaint_scan_token = None
             if change is not None:
                 for file_id in change.touched:
                     self.__update_active_only_name_count(file_id)
@@ -1218,7 +1223,13 @@ class ModelBuilder:
                     self.__invalidations.strict_progress = set(change.touched)
                 else:
                     self.__invalidations.strict_progress.clear()
-                    self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, touched_active_root_file_ids=change.touched)
+                    token = self.__invalidate_cache(
+                        MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, touched_active_root_file_ids=change.touched,
+                    )
+                    # The counter overlay's root_set rejection also covers
+                    # scans that arrived before their poll. Check the actual
+                    # scan layout independently for scheduling only.
+                    self.__repaint_scan_token = token if self.__active_sources.same_layout else None
                 self.__invalidations.direct_failure = change.direct_failure
                 if change.direct_failure is None:
                     self.__invalidations.direct_progress = set(change.touched)
@@ -1963,6 +1974,19 @@ class ModelBuilder:
 
     def has_only_live_progress_with_active_scan(self) -> bool:
         return self.__invalidations.only_live_progress_with_active_scan()
+
+    def active_scan_repaint_roots(self, *, fresh: bool) -> frozenset[str]:
+        """Identify a scan and its next poll without consuming invalidations."""
+        changes = self.__invalidations
+        keys = changes.active_touched | changes.status_touched
+        if (not changes.only_live_progress_with_active_scan() or not changes.active_touched
+                or changes.status_regressed or (changes.status_touched and not fresh)
+                or changes.structural_blocked_active.intersection(keys)
+                or any(token != self.__repaint_scan_token for token, (reason, _) in changes.tokens.items()
+                       if reason == MODEL_BUILDER_INVALIDATION_ACTIVE_FILES)
+                or not self.__active_transfer_delta_global_state_is_safe(keys)):
+            return frozenset()
+        return frozenset(keys)
 
     def can_publish_during_rebuild(self, key: str) -> bool:
         """A requested refresh is still due, but neither scan nor lifecycle inputs changed."""

@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
+from time import monotonic_ns
 from typing import TYPE_CHECKING
 
 from model.transfer import TransferStatus
@@ -140,6 +141,14 @@ class ProgressPublication:
 
     def publish_direct(self, builder: ModelBuilder, rows: Sequence[TransferStatus], raw_count: int, malformed: Set[str]) -> None:
         counter_poll = CounterPoll(self._poll.intake.fresh_healthy, rows, self._poll.raw, raw_count, malformed)
+        # A counter overlay leaves the scan dirty. Reconcile both inputs in
+        # the ordinary scoped delta now, before another cached turn sees them.
+        if (counter_poll.fresh and self._pending and not malformed
+                and len(rows) == len(counter_poll.raw) == raw_count
+                and builder.has_only_live_progress_with_active_scan() is True
+                and not self._model.active_progress_overlays_snapshot()
+                and self.can_batch_peer_scan(builder)):
+            return
         early = self._before_rebuild(builder, counter_poll)
         self.direct.publish(self._model, builder, early or counter_poll, known=self._contains,
                             stopped=self._authority.stopped, current=self._current, lifecycle=self._authority.root_epoch,
@@ -438,6 +447,44 @@ class ProgressPublication:
             eligible=not direct.accepted and not scoped_candidate, blocked=blocked,
             diagnostics_only=blocked and self._poll.intake.source == "cached_retry" and trace, trace=trace, lineage=lineage,
         )
+
+    def can_batch_peer_scan(self, builder: ModelBuilder) -> bool:
+        """Let the next native poll reconcile an unrelated active scan.
+
+        A cached poll cannot publish a delta. Keep the scan dirty for a fresh
+        poll, bounded by the last accepted receipt, never by successive wakes.
+        No cached observation supplies completion or publication authority.
+        """
+        poll = self._poll
+        state = poll.state
+        if (poll.intake.source not in {"cached_retry", "cached_inflight", "fresh_healthy"} or state.retry_active
+                or not self._current() or state.expires_at is None or datetime.now() > state.expires_at):
+            return False
+        # A healthy poll may report measurements without proving absence of
+        # other jobs. Only its observed rows may wait. Never use carried rows.
+        receipt = state.origin(poll.epoch)
+        if (receipt is None or receipt.exits
+                or not 0 <= monotonic_ns() - receipt.accepted_ns <= 250_000_000):
+            return False
+        keys = builder.active_scan_repaint_roots(fresh=poll.intake.fresh_healthy)
+        if not keys:
+            return False
+        rows = unique_status_rows(poll.raw, receipt.statuses)
+        pending = self._pending.snapshot()
+        active: dict[str | None, set[str]] = {}
+        for key in keys:
+            row = rows.get(key)
+            if (row is None or row is not poll.raw[key][0] or row is not builder.get_lftp_status(key)
+                    or row.state != TransferStatus.State.RUNNING or row.path_pair_id is None
+                    or key in pending.file_ids or not self._contains(key)
+                    or self._authority.stopped(row.name, row.path_pair_id)):
+                return False
+            active.setdefault(row.path_pair_id, set()).add(row.name)
+            active.setdefault(None, set()).add(row.name)
+        for pair, names in active.items():
+            if any(path.split("/", 1)[0] in names for path in pending.by_pair.get(pair, ())):
+                return False
+        return True
 
     def select_build(self, inputs: BuildInputs, delta: DeltaResult, *, candidate: bool, retired: bool,
                      progressive: bool, has_pending: Callable[[], object]) -> BuildRoute:

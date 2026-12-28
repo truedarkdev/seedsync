@@ -107,10 +107,40 @@ def _tree_difference(
             return difference
     return None
 
-def _mark_staging(system_file: SystemFile) -> None:
-    system_file.is_staging = True
-    for child in system_file.iter_children():
-        _mark_staging(child)
+def _mark_staging(current: SystemFile, previous: SystemFile | None = None) -> bool:
+    """Mark every node and check whether just the scan repaint can wait.
+
+    Payload writes can change size, ctime and mtime. A changed identity,
+    layout or loss of measured progress must follow ordinary reconciliation.
+    This check never replaces the stricter direct publication comparator.
+    """
+    current.is_staging = True
+    if previous is None:
+        for child in current.iter_children():
+            _mark_staging(child)
+        return False
+    same = (
+        previous.is_staging
+        and previous.name == current.name and previous.name_lossy == current.name_lossy
+        and previous.path_pair_id == current.path_pair_id and previous.path_pair_name == current.path_pair_name
+        and previous.is_dir == current.is_dir and previous.size <= current.size
+        and previous.active_stat_witness == current.active_stat_witness
+        and previous.has_staging_origin == current.has_staging_origin
+        and not (previous.scan_incomplete or current.scan_incomplete
+                 or previous.has_staging_collision or current.has_staging_collision)
+        and _same_sidecar(previous, current)
+        and (previous.status_sidecar_coverage is None or (
+            current.status_sidecar_coverage is not None
+            and current.status_sidecar_coverage[0] >= previous.status_sidecar_coverage[0]))
+    )
+    if not current.has_children:
+        return same and not previous.has_children
+    prior = previous.iter_children() if same else iter(())
+    for child in current.iter_children():
+        if not _mark_staging(child, next(prior, None) if same else None):
+            same = False
+    return same and next(prior, None) is None
+
 
 def collect_active_file_ids(system_file: SystemFile,
                               file_ids: set[str],
@@ -133,20 +163,25 @@ class ActiveScanSources:
     def __init__(self) -> None:
         self.roots: dict[str, SystemFile] = {}
         self.file_ids: set[str] = set()
+        self.same_layout = False
 
     def adopt(self, files: Iterable[SystemFile], statuses: Mapping[str, TransferStatus],
-              status_changes: Set[str]) -> ActiveScanChange | None:
+              status_changes: Set[str], *, check_layout: bool = False) -> ActiveScanChange | None:
         roots: dict[str, SystemFile] = {}
         file_ids: set[str] = set()
+        same_layout = check_layout
         for file in files:
             if file.path_pair_id is None:
                 matching_pairs = {status.path_pair_id for status in statuses.values()
                                   if status.name == file.name and status.path_pair_id is not None}
                 if len(matching_pairs) == 1:
                     file.path_pair_id = next(iter(matching_pairs))
-            _mark_staging(file)
+            key = ModelFile.build_file_id(file.name, file.path_pair_id)
+            if not _mark_staging(file, self.roots.get(key) if same_layout else None) or key in roots:
+                same_layout = False
             collect_active_file_ids(file, file_ids)
-            roots[ModelFile.build_file_id(file.name, file.path_pair_id)] = file
+            roots[key] = file
+        self.same_layout = same_layout and len(roots) == len(self.roots)
         previous = self.roots
         if roots == previous:
             return None

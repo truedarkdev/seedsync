@@ -1718,8 +1718,11 @@ class ModelUpdater:
                     current_process_final_file_ids=controller._final_moves.published,
                 )
 
+            set_active = model_builder.set_active_files
+            if pending_completions and type(model_builder) is ModelBuilder:
+                set_active = partial(set_active, check_layout=True)
             adopt_active_scan(
-                scan_wave.drain.active, controller._final_moves, model_builder.set_active_files,
+                scan_wave.drain.active, controller._final_moves, set_active,
                 observe=record_active_scan_setter_outcome if transfer.observations.active_scan else None,
             )
             accept_display_scan = getattr(getattr(controller, "stop_display", None), "accept_scan", None)

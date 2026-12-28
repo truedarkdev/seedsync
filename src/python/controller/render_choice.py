@@ -451,6 +451,9 @@ def select_render(
     build_route = transfer.progress.select_build(
         build_inputs, delta, candidate=pair.candidate is not None, retired=bool(transfer.retired_folders),
         progressive=roots.eligible,
-        has_pending=lambda: pending_completions or _pending_queue_attempts(controller),
+        has_pending=lambda: _pending_queue_attempts(controller) or (
+            pending_completions and (not delta.blocked or transfer.rows.intake.fresh_healthy
+                                     or transfer.progress.can_batch_peer_scan(model_builder) is not True)
+        ),
     )
     return RenderChoice(build_route, delta, roots, pair, retired_counter)
