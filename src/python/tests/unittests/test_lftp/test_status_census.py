@@ -277,6 +277,15 @@ def test_pget_slot_handoff_reports_complete_native_poll(queue, connecting):
     assert len(poll.rows) == len(poll.statuses)
 
 
+def test_parallel_pget_matches_segment_details_with_bracketed_filename():
+    parser = LftpJobStatusParser()
+    frame = (PREFIX + PGET_LEAD + PGET_ROWS +
+             "`/remote/third file', got 10 of 20 (50%) 1K/s eta:1s\n"
+             "\\chunk 0-19\n`/remote/third file' at 10 (50%) [Receiving data]\n")
+    assert len(parser.parse(frame.replace('third file', '[123] third file'))) == 2
+    assert parser.last_census_complete
+
+
 @pytest.mark.parametrize('lead,queue,rows', [
     (PGET_LEAD, '', PGET_ROWS.split(PGET_B)[0]),
     (PGET_LEAD.replace('900.1', '900.2'), '', PGET_ROWS),
@@ -303,3 +312,25 @@ def test_ambiguous_pget_handoff_cannot_retire_missing_jobs(lead, queue, rows):
     parser.parse(PREFIX + lead + queue + rows)
     assert parser.last_census_complete is False
     assert parser.last_running_row_provenance is LftpRunningRowProvenance.UNAVAILABLE
+
+
+@pytest.mark.parametrize('lead,rows', [
+    (PGET_LEAD, PGET_ROWS + 'cd /remote [4] pget -c /remote/fourth -o /stage/\n'),
+    (PGET_LEAD, PGET_ROWS + 'Getting file list [4] pget -c /remote/fourth -o /stage/\n'),
+    (PGET_LEAD + PGET_QUEUE + 'cd /remote [4] pget -c /remote/fourth -o /stage/\n', PGET_ROWS),
+    (PGET_LEAD, PGET_ROWS.replace('@host/', '@other/', 1)),
+    (PGET_LEAD, PGET_ROWS + "\\chunk 0-22\n`unrelated' at 0 [Connecting...]\n"),
+    (PGET_LEAD, PGET_ROWS + "`/remote/third file', got 10 of 20 (50%) [4] pget -c /remote/a -o /stage/\n"),
+    (PGET_LEAD.replace(PGET_B, '[3] pget -c //remote/second -o /other/'),
+     PGET_ROWS.replace(PGET_B, '[3] pget -c //remote/second -o /other/')),
+])
+def test_parallel_pget_unaccounted_detail_cannot_certify_absence(lead, rows):
+    from unittest.mock import MagicMock
+    from tests.unittests.test_lftp.test_lftp import TestLftp
+
+    backend = TestLftp._build_status_poll_test_lftp()
+    backend._Lftp__job_status_parser = LftpJobStatusParser()
+    backend._Lftp__run_command = MagicMock(return_value=PREFIX + lead + rows)
+    poll = backend.poll_transfers()
+    assert poll.healthy and len(poll.statuses) >= 2
+    assert not poll.complete and not poll.positive and not poll.rows

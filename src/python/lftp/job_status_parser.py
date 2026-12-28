@@ -37,6 +37,8 @@ class _MembershipParse:
     repeats: list[str] = field(default_factory=list)
     running_headers: list[str] = field(default_factory=list)
     queued_pgets: list[str] = field(default_factory=list)
+    parallel_details: bool = True
+    queue_endpoint: str | None = None
 
     def reject(self) -> None:
         self.complete = False
@@ -514,7 +516,8 @@ class LftpJobStatusParser:
     @classmethod
     def __parallel_pget_census(cls, census: _MembershipParse, statuses: list[LftpJobStatus]) -> bool:
         """Match every parallel pget title to exactly one parsed standalone job."""
-        if not census.repeats or census.executing is None or census.terminal_controls:
+        if (not census.repeats or census.executing is None or census.terminal_controls
+                or not census.parallel_details or census.queue_endpoint is None):
             return False
         summaries = [census.executing, *census.repeats]
         if (len(summaries) != len(census.running_headers)
@@ -537,7 +540,8 @@ class LftpJobStatusParser:
         sources, destinations = set(), set()
         for row, header in zip(statuses, [*census.queued_pgets, *census.running_headers], strict=True):
             if (row.type != LftpJobStatus.Type.PGET or row.id <= 0
-                    or not posixpath.isabs(row.remote_path) or row.remote_path.endswith("/")):
+                    or not posixpath.isabs(row.remote_path) or row.remote_path.startswith("//")
+                    or row.remote_path.endswith("/")):
                 return False
             prefix = f"[{row.id}]" if row.state == LftpJobStatus.State.RUNNING else f"{row.id}."
             command = header.removeprefix(prefix + " pget -c ")
@@ -547,7 +551,7 @@ class LftpJobStatusParser:
                 return False
             if row.state == LftpJobStatus.State.RUNNING and not local.endswith("/"):
                 local = local.rpartition("  --")[0]
-            if (not posixpath.isabs(local) or not local.endswith("/")
+            if (not posixpath.isabs(local) or local.startswith("//") or not local.endswith("/")
                     or " --" in local or any(c in header for c in "\t\x1b\x00")):
                 return False
             source = posixpath.normpath(row.remote_path)
@@ -747,6 +751,12 @@ class LftpJobStatusParser:
         chunk_wrap_m = re.compile(chunk_wrap_pattern)
 
         prev_job = None
+
+        def exact_progress(detail: str, remote: str) -> bool:
+            match = chunk_at_m.fullmatch(detail) or chunk_got_m.fullmatch(detail) or chunk_at2_m.fullmatch(detail)
+            return bool(match and match.group("name") == remote
+                        and not re.search(r"\[\d+\]\s", detail[match.end("name"):]))
+
         while lines:
             line = lines.popleft()
             known_options_mirror = LftpJobStatusParser.__parse_known_options_mirror_header(
@@ -781,6 +791,8 @@ class LftpJobStatusParser:
                     raise ValueError("Missing the 'sftp' line for pget header '{}'".format(line))
                 if re.fullmatch(r"sftp://\S+@\S+", lines[0]) is None:
                     census.reject()
+                if census.repeats and lines[0].split("/", 3)[:3] != (census.queue_endpoint or "").split("/"):
+                    census.parallel_details = False
                 lines.popleft()  # pop the 'sftp' line
 
                 # Data line may not exist. Peek before consuming so a following
@@ -797,6 +809,8 @@ class LftpJobStatusParser:
                     result_at = chunk_at_m.search(line)
                     result_at2 = chunk_at2_m.search(line)
                     result_got = chunk_got_m.search(line)
+                    if census.repeats and not exact_progress(line, result.group("remote")):
+                        census.parallel_details = False
 
                 id_ = int(result.group("id"))
                 name = os.path.basename(os.path.normpath(result.group("remote")))
@@ -861,6 +875,13 @@ class LftpJobStatusParser:
                 jobs.append(status)
                 prev_job = status
                 continue
+
+            # The compatibility parser tolerates mirror details and loose
+            # progress lines. They cannot explain a parallel pget census.
+            if census.repeats and census.parallel_details:
+                if (not chunk_header_m.fullmatch(line) or not lines or prev_job is None
+                        or not exact_progress(lines[0], prev_job.remote_path)):
+                    census.parallel_details = False
 
             if known_options_mirror is not None:
                 census.running_headers.append(line)
@@ -1109,9 +1130,12 @@ class LftpJobStatusParser:
             line = lines.popleft()
             if not re.match(header1_pattern, line):
                 raise ValueError("Missing queue header line 1: {}".format(line))
+            endpoint = re.match(r"^\[\d+\] queue \((sftp://[^/\s]+)\)", line)
             line = lines.popleft()
             if not re.match(header2_pattern, line):
                 raise ValueError("Missing queue header line 2: {}".format(line))
+            if endpoint and re.fullmatch(re.escape(endpoint[1]) + r"(?:/\S*)?", line):
+                census.queue_endpoint = endpoint[1]
             if not lines:
                 raise ValueError("Missing queue status")
 
@@ -1223,6 +1247,7 @@ class LftpJobStatusParser:
                         queue.append(status)
                     elif re.match(r"^cd\s.*$", line):
                         # 'cd' line after pget, ignore
+                        census.parallel_details = False
                         lines.popleft()
                     else:
                         # no match, exit loop
