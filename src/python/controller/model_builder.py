@@ -4,7 +4,7 @@ import os
 import logging
 from datetime import datetime, timezone
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 import json
@@ -2467,8 +2467,16 @@ class ModelBuilder:
             if identity is not None:
                 expected.add(identity)
 
-        removed = False
+        changed = False
         for file_id, snapshot in list(self.__transfer_retention.recent.items()):
+            # A committed overlay protects measured bytes, not the retired
+            # mirror's rate. A later rebuild can still read this snapshot.
+            if (snapshot.root_file_id in preserved_file_ids
+                    and snapshot.lftp_job_type == TransferKind.FOLDER_WORK.value
+                    and handoffs.get(snapshot.root_file_id) == (snapshot.lftp_job_id, snapshot.lftp_job_type)
+                    and (snapshot.speed is not None or snapshot.eta is not None)):
+                self.__transfer_retention.recent[file_id] = replace(snapshot, speed=None, eta=None)
+                changed = True
             expected = retired_identities_by_root.get(snapshot.root_file_id)
             if expected is None or (expected and (snapshot.lftp_job_id, snapshot.lftp_job_type) not in expected):
                 continue
@@ -2479,8 +2487,8 @@ class ModelBuilder:
                 # or a reset. Status retirement only starts physical completion.
                 continue
             self.__transfer_retention.recent.pop(file_id, None)
-            removed = True
-        if removed:
+            changed = True
+        if changed:
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES)
 
     def recent_live_transfer_snapshot_identities(

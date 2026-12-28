@@ -3,14 +3,107 @@
 import os
 import shutil
 import sys
+from contextlib import ExitStack
+from unittest.mock import patch
 
 import pytest
 
 from controller import candidate_diff
 from controller.model_query import render_model_records
-from model import ModelFile
+from model import ActiveProgressOverlay, ModelFile
 from tests.unittests.test_controller.test_deferred_regular_handoff import _running, _turn
 from tests.unittests.test_controller.test_mixed_folder_handoff import _controller, _denied, _observe, _queue, _record
+from tests.unittests.test_controller.test_scan.test_partial_coverage import _during_local_scan
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
+@pytest.mark.parametrize("event", ["verified", "not_ready", "wrong_mtime", "sidecar", "missing", "superseded"])
+def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, event):
+    with _controller(tmp_path, tmp_path / "final", pair_ids=("one",)) as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        stage, remote = tmp_path / "one/stage", tmp_path / "one/remote"
+        folder = "folder"
+        (remote / folder).mkdir()
+        for index in range(3):
+            leaf = remote / folder / str(index)
+            leaf.write_bytes(bytes([index]) * 100)
+            os.utime(leaf, (1700000000,) * 2)
+        peers = [_running(2, 60), _running(3, 5)]
+        for job in peers:
+            (remote / job.name).write_bytes(b"z" * 100)
+        key = ModelFile.build_file_id(folder, "one")
+        versions = _observe(owner, key)
+        with _denied(tmp_path / "final/one/other"):
+            _queue(owner, scan, key, folder, 300, 240)
+        (stage / folder).mkdir()
+        (stage / folder / "0").write_bytes(b"x" * 33)
+        mirror = owner._Controller__lftp.status.return_value[0]
+        owner._Controller__lftp.status.return_value = [mirror, peers[0]]
+        owner._lftp_status.next_poll_at = None
+        scan()
+        _turn(owner, mirror, peers[0], active=True)
+        assert owner._Controller__model.publish_active_lftp_root_counters(
+            {key: ActiveProgressOverlay(89, 267, 123, 1)}, {key: (1, "mirror")},
+            lambda _: True, owner.transfer_lifecycle.epoch,
+        )[1] == "accepted"
+        previous = _record(owner, key)
+        assert previous["local_size"] == 33 and previous["view"]["percent"] == 89
+        assert previous["downloading_speed"] == 123 and previous["view"]["actions"] == ["stop"]
+        for index in range(3):
+            shutil.copy2(remote / folder / str(index), stage / folder / str(index))
+        builder = owner._Controller__model_builder
+        local = owner._Controller__local_scan_process
+        prior = builder.get_local_source_root(key)
+        build = builder.build_model
+
+        def finish_scan(*args, **kwargs):
+            model = build(*args, **kwargs)
+            assert owner._pending_completions.folders.mirror(key)
+            if event == "not_ready":
+                readers.enter_context(_during_local_scan(local, folder))
+                return model
+            if event == "wrong_mtime":
+                os.utime(stage / folder / "1", (1700000010,) * 2)
+            if event == "sidecar":
+                (stage / folder / "1.lftp-pget-status").write_text("size=100\n0.pos=88\n")
+            if event == "missing":
+                (stage / folder / "2").unlink()
+            local._ScannerProcess__run_inline_scan()
+            if event == "superseded":
+                (stage / folder / "1").unlink()
+                local._ScannerProcess__run_inline_scan()
+            return model
+
+        versions.clear()
+        with ExitStack() as readers:
+            with patch.object(builder, "build_model", finish_scan):
+                _turn(owner, *peers)
+            if event == "not_ready":
+                with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
+                    _turn(owner, *peers)
+                _turn(owner, _running(2, 73), _running(3, 17))
+                assert _record(owner, peers[0].file_id)["view"]["percent"] == 73
+                assert _record(owner, key)["downloading_speed"] is None
+        assert versions and builder.get_local_source_root(key) is prior
+        assert key in owner._pending_completions
+        assert not (tmp_path / "final/one/folder").exists()
+        assert not owner._Controller__persist.downloaded_file_names
+        assert all(_record(owner, job.file_id)["view"]["status"] == "downloading" for job in peers)
+        records = [entry.record() for _, _, entry in versions]
+        render_model_records({"records": records})
+        for row in records:
+            assert row["state"] == "downloading" and row["transferred_size"] == 267
+            assert row["downloading_speed"] is None and row["eta"] is None
+            assert not row["view"]["actions"] and not row["final_move_succeeded"]
+            if event == "verified":
+                assert row["view"]["status"] == "moving" and row["view"]["percent"] == 100
+            else:
+                assert row["view"]["status"] == "downloading" and row["view"]["percent"] == 89
+        if event == "verified":
+            assert local.has_pending_results()
+            _turn(owner, *peers)
+            assert builder.get_local_source_root(key) is not prior
+            assert _record(owner, key)["view"]["status"] == "moving"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")

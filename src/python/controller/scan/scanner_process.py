@@ -23,6 +23,7 @@ from common.breadcrumb_trace import (
 )
 from common.performance_diagnostics import FixedDurationRecorder, PerformanceDiagnosticsCollector
 from ..process_wake import queue_busy
+from system import SystemFile
 
 
 from .contract import IScanner, ScannerError as ScannerError, ScannerResult, ScanProgressCallback as ScanProgressCallback
@@ -917,6 +918,37 @@ class ScannerProcess:
         for metric, aggregate in aggregates.items():
             if isinstance(metric, str):
                 diagnostics.observe_duration_aggregate(metric, aggregate, expected_generation=token[2])
+
+    def published_local_directory(self, pair: str, name: str, baseline: tuple[str, int]) -> SystemFile | None:
+        """Read a newer complete Local root for display without consuming any scan event."""
+        results = self.__queue
+        generation = self.__scan_generation
+        if (baseline[0] != self.__session_token or generation <= baseline[1] or self.__terminate_event.is_set()
+                or not isinstance(results, queue.Queue) or not results.mutex.acquire(blocking=False)):
+            return None
+        try:
+            # Only snapshot the bounded queue references here. The ordinary
+            # scan intake still owns every result and its reconciliation.
+            events = tuple(results.queue)
+        finally:
+            results.mutex.release()
+        for result in reversed(events):
+            if (not isinstance(result, ScannerResult) or result.generation != generation
+                    or pair not in result.scanned_path_pair_ids):
+                continue
+            if (result.failed or pair in result.unknown_path_pair_ids or result.producer != "local"
+                    or result.session_token != baseline[0]):
+                return None
+            outcomes = result.root_scan_outcomes_by_pair.get(pair, {})
+            if name not in outcomes and not result.is_scan_final:
+                continue
+            if outcomes.get(name) != (True, True):
+                return None
+            matches = [root for root in result.files if root.path_pair_id == pair and root.name == name]
+            if len(matches) == 1 and matches[0].is_dir and generation == self.__scan_generation:
+                return matches[0]
+            return None
+        return None
 
     def published_regular_probe(self, file_id: str, session: str) -> tuple[int, dict[str, object]] | None:
         """Peek at the latest completed Active probe without draining the normal scan queue."""

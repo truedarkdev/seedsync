@@ -34,7 +34,7 @@ from .pending_completion_proof import (
     CompletionRoute,
 )
 from .checkpoint_release import CheckpointSources
-from .scan.scanner_process import force_scan_with_caller
+from .scan.scanner_process import ScannerProcess, force_scan_with_caller
 from .completion_history import CompletionHistory, completed_scopes
 
 from .update_timing import _ModelFinalizationBreadcrumbSpan
@@ -99,13 +99,18 @@ class CandidateDiff:
         key, pair = new.file_id, new.path_pair_id
         retired = self.pending.folders.mirror(key)
         controller = self.moves.controller
+        terminal = (new.state == ModelFile.State.DOWNLOADED and new.final_move_pending
+                    and new.complete_local_coverage and new.local_size == new.remote_size)
+        waiting = (new.state == ModelFile.State.DOWNLOADING and not new.complete_local_coverage
+                   and new.local_size is not None and new.remote_size is not None
+                   and 0 < new.local_size < new.remote_size)
         if (retired is None or pair is None or not old.is_dir or old.file_id != key
                 or old.state != ModelFile.State.DOWNLOADING or old.explicitly_stopped
                 or old.final_move_pending or old.final_move_active or old.final_move_succeeded
-                or new.state != ModelFile.State.DOWNLOADED or not new.final_move_pending
-                or not new.complete_local_coverage or not new.remote_present or new.current_child_active
+                or not (terminal or waiting) or new.explicitly_stopped or new.final_move_succeeded
+                or not new.remote_present or new.current_child_active or not new.remote_size
                 or new.remote_size != old.remote_size or new.remote_modified_timestamp != old.remote_modified_timestamp
-                or not new.remote_size or new.local_size != new.remote_size
+                or self.moves.placements.stopped(new.full_path, pair)
                 or self.candidate.choice.pair.build is not None or self.candidate.local_source(key, new)[0] != "staging"
                 or controller._path_pair_refresh.requested or not self.pending.contains_scope(new.name, pair)
                 or retired.binding != move_publication_binding(controller, key, pair)
@@ -116,8 +121,17 @@ class CandidateDiff:
             return None
         proof = controller.scans.proof(new, allow_reconciled=True)
         remote, local = self.candidate.source_roots(new)
-        verified = (proof is not None and proof[0] is local and proof[1] == retired.baseline[0]
+        verified = (terminal and proof is not None and proof[0] is local and proof[1] == retired.baseline[0]
                     and proof[2] > retired.baseline[1] and verified_complete_transfer_tree(remote, local) is not None)
+        if not verified:
+            process = controller._Controller__local_scan_process
+            scans = self.candidate.folders.local_scans()
+            if (isinstance(process, ScannerProcess) and scans is not None
+                    and not scans.has_root_move_invalidation(pair, new.name)
+                    and (pair in self.candidate.evidence.remote_pairs or controller.scans.remote_covered(new))):
+                staged = process.published_local_directory(pair, new.name, retired.baseline)
+                verified = (staged is not None and staged.size == new.remote_size
+                            and verified_complete_transfer_tree(remote, staged) is not None)
         if not (verified or published.is_stoppable or published.downloading_speed is not None
                 or published.eta is not None):
             return None
@@ -128,7 +142,7 @@ class CandidateDiff:
         row.downloading_speed = row.eta = None
         row.is_stoppable = False
         if verified:
-            row.local_size = new.local_size
+            row.local_size = new.remote_size
             row.local_present = True
             row.complete_local_coverage = row.final_move_pending = True
             row.display_size_total = row.display_transferred_size = new.remote_size
@@ -214,11 +228,13 @@ class CandidateDiff:
             route=partial(self.moves.route, trace_pending_decision=self.moves.tracing),
         )
         if (reason is None and change == ModelDiff.Change.UPDATED and old_file is not None
-                and new_file is not None and not new_file.is_dir and new_file.state == ModelFile.State.DOWNLOADING
+                and new_file is not None and new_file.state == ModelFile.State.DOWNLOADING
                 and self.candidate.transfer.evictions is not None
                 and new_file.file_id in self.candidate.transfer.evictions.file_ids
                 and new_file.file_id not in self.moves.parked and new_file.file_id not in self.moves.recovering):
-            row = deferred_regular_row(old_file, new_file, self.candidate, regular_authority(self.moves.controller, pending))
+            row = self._deferred_mirror(old_file, new_file) if new_file.is_dir else deferred_regular_row(
+                old_file, new_file, self.candidate, regular_authority(self.moves.controller, pending),
+            )
             if row is not None:
                 return PreparedDiff(floor_disposition, floor_reset, False, presentation_only=row)
         if reason is not None:
