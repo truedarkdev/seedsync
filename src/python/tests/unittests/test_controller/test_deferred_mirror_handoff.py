@@ -16,12 +16,17 @@ from tests.unittests.test_controller.test_mixed_folder_handoff import _controlle
 from tests.unittests.test_controller.test_scan.test_partial_coverage import _during_local_scan
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
-@pytest.mark.parametrize("event", [
+_MIRROR_EVENTS = (
     "verified", "held_peer", "not_ready", "wrong_mtime", "sidecar", "missing", "superseded", "invalidated",
     "empty_replacement", "zero_replacement", "refreshing", "different_directory",
+)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
+@pytest.mark.parametrize("event,initial", [
+    pytest.param(event, initial, id=event if initial == 33 else f"0-{event}")
+    for initial in (0, 33) for event in _MIRROR_EVENTS
 ])
-@pytest.mark.parametrize("initial", [0, 33])
 def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, event, initial):
     with _controller(tmp_path, tmp_path / "final", pair_ids=("one",)) as (owner, scan):
         owner._Controller__explicit_staging_path_configured = True
