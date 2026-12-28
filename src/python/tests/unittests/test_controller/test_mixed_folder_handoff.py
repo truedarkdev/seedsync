@@ -369,9 +369,11 @@ def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path, rem
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires descriptor-anchored placement")
-@pytest.mark.parametrize("already_final", [False, True])
-def test_moving_folder_rebuild_counts_confirmed_leaves_after_checkpoint_release(tmp_path, monkeypatch, already_final):
+@pytest.mark.parametrize("already_final,protected", [(False, False), (True, False), (True, True)])
+def test_moving_folder_rebuild_counts_confirmed_leaves_after_checkpoint_release(
+        tmp_path, monkeypatch, already_final, protected):
     import errno
+    from contextlib import ExitStack
     from threading import Event
 
     from controller import placement_publication
@@ -403,13 +405,18 @@ def test_moving_folder_rebuild_counts_confirmed_leaves_after_checkpoint_release(
         monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", hold)
         monkeypatch.setattr(placement_publication, "strict_placement_rename",
                             lambda *_: OSError(errno.EXDEV, "copy required"))
-        with _denied(final.parent / "unrelated"):
+        with ExitStack() as denial:
+            denial.enter_context(_denied(final.parent / "unrelated"))
             _queue(owner, scan, key, "series", 65536, 65376)
+            if protected:
+                # The subsequent complete pair scan commits the partial tree.
+                denial.close()
             for name in ("bc" if already_final else "abc"):
                 shutil.copy2(remote / name, stage / name)
-            (stage / "d").write_bytes(b"d" * 7000)
+            partial = 26772 if protected else 7000
+            (stage / "d").write_bytes(b"d" * partial)
             sidecar = stage / "d.lftp-pget-status"
-            sidecar.write_text("size=28672\n0.pos=7000\n0.limit=28672\n")
+            sidecar.write_text(f"size=28672\n0.pos={partial}\n0.limit=28672\n")
             try:
                 scan()
                 model = owner._Controller__model
@@ -427,6 +434,39 @@ def test_moving_folder_rebuild_counts_confirmed_leaves_after_checkpoint_release(
                 floor = owner._Controller__pending_completion_progress
                 assert floor.record(key).counters == (100, 65376)
                 versions.clear()
+
+                if protected:
+                    # An in-flight move fences the old partial inventory. The
+                    # scan after retirement reads a complete last leaf, never
+                    # the checkpoint retained in the pre-move inventory.
+                    updater = owner._Controller__updater
+                    local = owner._Controller__local_scan_process
+                    token = updater.begin_final_move_local_root_invalidation("series", "one", local.generation)
+                    assert token is not None
+                    before = owner._Controller__model_builder.get_local_source_root(key)
+                    assert before.size == 63636
+                    sidecar.unlink()
+                    shutil.copy2(remote / "d", stage / "d")
+                    local.run_loop()
+                    try:
+                        for _ in range(4):
+                            owner._Controller__model_builder.request_rebuild()
+                            owner.process()
+                        assert owner._Controller__model_builder.get_local_source_root(key) is before
+                    finally:
+                        updater.finish_final_move_local_root_invalidation("series", "one", token, False)
+                    owner._Controller__model_builder.request_rebuild()
+                    owner.process()
+                    rows = [entry.record() for _, _, entry in versions]
+                    render_model_records({"records": rows})
+                    assert rows
+                    for row in rows:
+                        assert row["view"]["status"] == "moving"
+                        assert row["view"]["percent"] == 100
+                        assert row["transferred_size"] == row["view"]["transferred"] == 65376
+                        assert not row["complete_local_coverage"] and not row["final_move_succeeded"]
+                    assert floor.record(key).counters == (100, 65376)
+                    return
 
                 # The last leaf finishes after Local reads the valid short
                 # checkpoint. Neither rounded progress nor disk size can

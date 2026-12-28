@@ -154,6 +154,57 @@ def test_active_checkpoint_receipt_is_exact_pair_and_fresh():
     assert accepted.covers(selected_id, earlier)
 
 
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("committed", [False, True])
+def test_protected_mirror_never_borrows_a_new_scan_time(full, committed):
+    pair, name, session = "one", "folder", "scan"
+    key = ModelFile.build_file_id(name, pair)
+    accumulator = _ProgressiveScanAccumulator(retain_remote_fingerprints=False)
+    builder = ModelBuilder()
+    retired = datetime(2026, 1, 1)
+
+    def root(size, sidecar=False):
+        folder = SystemFile(name, size, True, is_staging=sidecar)
+        folder.path_pair_id = pair
+        leaf = SystemFile("part", size, is_staging=sidecar)
+        leaf.status_sidecar_ready = sidecar
+        folder.add_child(leaf)
+        return folder
+
+    def observe(file, generation, started, *, complete=True):
+        accumulator.apply([ScannerResult(
+            started, [file], scanned_path_pair_ids={pair}, generation=generation,
+            session_token=session, is_progress=True, is_scan_final=complete, is_full_snapshot=complete,
+            completed_path_pair_ids={pair} if complete else set(),
+            full_snapshot_path_pair_ids={pair} if complete else set(),
+            root_scan_outcomes_by_pair={pair: {name: (True, True)}}, scan_started_at=started,
+        )], {pair})
+        admitted = accumulator.current_root_scan_sources()
+        builder.adopt_local_root_scan_sources(admitted)
+        return admitted[key][0]
+
+    builder.set_remote_files([root(100)])
+    partial = root(97, sidecar=True)
+    assert observe(partial, 1, retired - timedelta(seconds=1)) is partial
+    token = accumulator.begin_root_invalidation(pair, name, 1)
+    assert token is not None
+    newer = retired + timedelta(seconds=1)
+    assert observe(root(100), 2, newer, complete=full) is partial
+    row = builder.build_model().get_file(key)
+    cohort = LocalScanCohort(session, 2)
+    assert builder.has_current_local_root_scan_proof(key, *cohort, expected_source=partial)
+    assert not has_mirror_checkpoint(row, key, retired, cohort, builder, accumulator)
+    accumulator.finish_root_invalidation(pair, name, token, committed, completed_at=newer)
+    assert accumulator.current_root_scan_source_with_started_at(pair, name, *cohort) is None
+    assert not has_mirror_checkpoint(row, key, retired, cohort, builder, accumulator)
+
+    # A real post-retirement partial observation can still revoke the estimate.
+    partial = root(45, sidecar=True)
+    assert observe(partial, 3, newer + timedelta(seconds=1)) is partial
+    assert has_mirror_checkpoint(builder.build_model().get_file(key), key, retired,
+                                 LocalScanCohort(session, 3), builder, accumulator)
+
+
 def test_mirror_checkpoint_requires_fresh_exact_local_object_and_remote_leaf():
     pair, name = "pair-a", "folder"
     cohort = LocalScanCohort("local-session", 4)

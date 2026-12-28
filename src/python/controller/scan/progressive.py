@@ -1072,7 +1072,7 @@ class _ProgressiveScanAccumulator:
             self.__session_has_progressive_evidence = True
         with suppress(Exception):
             self._observe_outcomes(observation, ids, drain, root_shape_trace is not None)
-        self._admit_outcomes(observation)
+        self._admit_outcomes(observation, protected)
         if event.failed:
             self._fail_pair(observation, ids, drain, source, scan, protected)
         else:
@@ -1105,7 +1105,7 @@ class _ProgressiveScanAccumulator:
                     getattr(event, "session_token", None) == self.__session_token:
                 drain.failure_origin_candidates.append((pair_id, generation, dict(origin)))
 
-    def _admit_outcomes(self, observation: _Observation) -> None:
+    def _admit_outcomes(self, observation: _Observation, protected: set[str]) -> None:
         event, pair_id = observation.event, observation.pair
         generation = event.generation
         pair_outcomes = event.root_scan_outcomes_by_pair.get(pair_id)
@@ -1122,7 +1122,12 @@ class _ProgressiveScanAccumulator:
                     continue
                 scan_started_at = getattr(event, "scan_started_at", None)
                 refresh = scan.refreshes.get(root_name) if scan is not None else None
-                if refresh is not None and event_roots[root_name] is refresh.current:
+                # A move fence keeps the earlier inventory in place. Keep
+                # traversal coverage, but never date those retained bytes
+                # with a scan whose root will be skipped by _admit_roots.
+                if root_name in protected:
+                    scan_started_at = None
+                elif refresh is not None and event_roots[root_name] is refresh.current:
                     scan_started_at = refresh.started
                 current_outcomes[root_name] = (
                     role_outcomes, scan_started_at if isinstance(scan_started_at, datetime) else None,
