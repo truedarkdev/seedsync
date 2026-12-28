@@ -1,6 +1,7 @@
 """Adopt active scan inputs and classify exact progress-only replacements."""
 
 from collections.abc import Iterable, Mapping, Set
+from itertools import zip_longest
 from typing import NamedTuple, Optional
 import os
 
@@ -15,6 +16,21 @@ def _same_sidecar(previous: SystemFile, current: SystemFile) -> bool:
         return False
     before, after = previous.status_sidecar_coverage, current.status_sidecar_coverage
     return before is after or (before is not None and after is not None and before[1] == after[1])
+
+
+def _same_active_observation(previous: SystemFile | None, current: SystemFile | None) -> bool:
+    """Active identity changes matter even when ordinary scan metadata compares equal."""
+    if previous is current:
+        return True
+    if (previous is None or current is None or previous.active_stat_witness != current.active_stat_witness
+            or not previous.same_entry_metadata(current)):
+        return False
+    if not previous.has_children:
+        return not current.has_children
+    for before, after in zip_longest(previous.iter_children(), current.iter_children()):
+        if not _same_active_observation(before, after):
+            return False
+    return True
 
 
 def _strict_root_match(
@@ -40,6 +56,7 @@ def _same_tree_structure(
         previous: SystemFile, current: SystemFile,
 ) -> bool:
     if not (
+        previous.active_stat_witness == current.active_stat_witness and
         previous.name == current.name and
         previous.name_lossy == current.name_lossy and
         previous.is_dir == current.is_dir and
@@ -95,7 +112,8 @@ def _tree_difference(
         return "sidecar"
     if previous.has_staging_collision != current.has_staging_collision:
         return "collision"
-    if previous.timestamp_created != current.timestamp_created:
+    if (previous.timestamp_created != current.timestamp_created
+            or previous.active_stat_witness != current.active_stat_witness):
         return "metadata"
     previous_children = tuple(previous.iter_children())
     current_children = tuple(current.iter_children())
@@ -183,11 +201,12 @@ class ActiveScanSources:
             roots[key] = file
         self.same_layout = same_layout and len(roots) == len(self.roots)
         previous = self.roots
-        if roots == previous:
+        touched = {key for key in previous.keys() | roots.keys()
+                   if not _same_active_observation(previous.get(key), roots.get(key))}
+        if not touched:
             return None
         self.roots, self.file_ids = roots, file_ids
-        touched = {file_id for file_id in previous.keys() | roots.keys() if previous.get(file_id) != roots.get(file_id)}
-        if not touched or not touched.issubset(status_changes):
+        if not touched.issubset(status_changes):
             return ActiveScanChange(touched, False, set(), "root_set")
         strict = touched == status_changes
         deferred = set()

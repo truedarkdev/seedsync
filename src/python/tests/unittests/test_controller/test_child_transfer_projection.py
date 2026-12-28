@@ -348,3 +348,112 @@ def test_mirror_child_counter_during_status_handoff(tmp_path, event):
             sidecar.unlink()
             os.utime(payload, ns=(stamp,) * 2)
             assert render()["transferred_size"] == (995 if event == "growth" else None)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Active scan witnesses")
+@pytest.mark.parametrize("root_counter", [None, 1320])
+@pytest.mark.parametrize("folder_counter", [None, 701])
+def test_retired_mirror_child_rolls_up_once_until_a_counter_barrier(tmp_path, root_counter, folder_counter):
+    stage = tmp_path / "stage"
+    folder = stage / "bundle" / "nested"
+    (folder / "inner").mkdir(parents=True)
+    payload = folder / "inner" / "a"
+    payload.write_bytes(b"a" * 1000)
+    (folder / "b").write_bytes(b"b" * 210)
+    sidecar = folder / "inner" / "a.lftp-pget-status"
+    sidecar.write_text("size=1000\n0.pos=970\n")
+    scanner = MultiPathActiveScanner({"one": str(stage)}, use_temp_file=True)
+    scanner.set_active_files([("bundle", "one", "one")])
+    stamp = 1_700_000_000_000_000_000
+    root = SystemFile("bundle", 2000, True)
+    root.path_pair_id = "one"
+    nested = SystemFile("nested", 2000, True)
+    inner = SystemFile("inner", 1000, True)
+    root.add_child(nested)
+    nested.add_child(inner)
+    inner.add_child(SystemFile("a", 1000, mtime_ns=stamp + 123))
+    nested.add_child(SystemFile("b", 1000, mtime_ns=stamp + 123))
+    builder = ModelBuilder()
+    builder.set_remote_files([root])
+    key = file_id("one", "bundle")
+
+    def render(measured=False):
+        rows = [("nested/b", leaf_status(210, 1000))]
+        if measured:
+            rows.append(("nested/inner/a", leaf_status(990, 1000)))
+        if folder_counter is not None:
+            rows.append(("nested/inner", leaf_status(folder_counter, 1000)))
+        mirror = CountingMirror("one", 7, rows)
+        mirror.total_transfer_state = (leaf_status(root_counter, 2000) if root_counter is not None else
+                                       LftpJobStatus.TransferState(None, None, None, None, None))
+        builder.set_lftp_statuses([mirror])
+        builder.set_active_files(scanner.scan())
+        builder.request_rebuild()
+        return builder.build_model()
+
+    def totals(model):
+        row = model.get_file(key)
+        directory, = row.iter_children()
+        files = {f.name: f for f in directory.iter_children()}
+        child, = files["inner"].iter_children()
+        return tuple(f.transferred_size for f in (row, directory, files["inner"], child, files["b"]))
+
+    initial = totals(render(measured=True))
+    held = totals(render())
+    sidecar.unlink()
+    os.utime(payload, ns=(stamp,) * 2)
+    staged = totals(render())
+    delta = totals(builder.build_active_transfer_roots({key}).model)
+    subtotal = 210 if folder_counter is not None else 1200
+    expected = (root_counter if root_counter is not None else subtotal, subtotal,
+                folder_counter if folder_counter is not None else 990, 990, 210)
+    assert initial == held == staged == delta == expected
+
+
+@pytest.mark.parametrize("layout", [False, True])
+@pytest.mark.parametrize("change", ["unchanged", "inode", "device", "lost"])
+def test_child_checkpoint_replacement_with_equal_scan_metadata(layout, change):
+    from datetime import datetime
+
+    builder = ModelBuilder()
+    pair = "one"
+    key = file_id(pair, "bundle")
+    stamp = datetime(2026, 1, 1)
+    remote = SystemFile("bundle", 1000, True)
+    remote.path_pair_id = pair
+    remote.add_child(SystemFile("a", 1000, mtime_ns=1))
+    builder.set_remote_files([remote])
+
+    def files(event):
+        root = SystemFile("bundle", 970, True, time_created=stamp, time_modified=stamp, mtime_ns=1)
+        root.path_pair_id = pair
+        leaf = SystemFile("a", 970, time_created=stamp, time_modified=stamp, mtime_ns=1)
+        leaf.status_sidecar_ready = True
+        leaf.status_sidecar_coverage = (970, 1000)
+        if event != "lost":
+            leaf.active_stat_witness = (2 if event == "device" else 1, 4 if event == "inode" else 3,
+                                        0o100644, 1, "named_ctime")
+        root.add_child(leaf)
+        return root
+
+    def row():
+        model = builder.build_model()
+        leaf, = model.get_file(key).iter_children()
+        return leaf.transferred_size
+
+    before = files("unchanged")
+    builder.set_lftp_statuses([CountingMirror(pair, 7, [("a", leaf_status(990, 1000))])])
+    builder.set_active_files([before], check_layout=layout)
+    assert row() == 990
+    builder.set_lftp_statuses([CountingMirror(pair, 7, [])])
+    builder.request_rebuild()
+    assert row() == 990
+    after = files(change)
+    builder.set_active_files([after], check_layout=layout)
+    assert before == after  # SystemFile deliberately omits the native witness.
+    assert row() == (990 if change == "unchanged" else 970)
+    seen, = builder._ModelBuilder__active_files[key].iter_children()
+    assert seen.active_stat_witness == next(after.iter_children()).active_stat_witness
+    builder.set_active_files([files(change)], check_layout=layout)
+    assert not builder.has_changes()
+    assert row() == (990 if change == "unchanged" else 970)

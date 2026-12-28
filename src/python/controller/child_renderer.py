@@ -282,13 +282,7 @@ class ChildRenderer:
                 file_id=_child_file_id,
                 remote_has_content=sources.has_remote_content(_remote_child), ancestor_collision=_ancestor_has_staging_collision,
             )
-            if transfer.leaf_bytes is not None:
-                reaches_root = directory_rollup.credit_leaf(_directory_index, transfer.leaf_bytes)
-                if input_credit is not None and reaches_root:
-                    input_credit.descendant(
-                        root_file_id, transfer.leaf_bytes, transfer.owns_counter, root_owns_counter,
-                    )
-            # Retain only the measured child count, after directory rollup.
+            # Select one display count before the existing directory barriers.
             # A retired counter cannot supply speed, ETA or completion proof.
             if rendering.source == "queued_by_root_state" and self.transfers.retention.recent:
                 eligible = (root_transfers is not None and _child_status is None
@@ -298,6 +292,13 @@ class ChildRenderer:
                 )
                 if retained is not None:
                     _child_model_file.transferred_size = retained
+                    transfer = _RenderedTransfer(False, retained)
+            if transfer.leaf_bytes is not None:
+                reaches_root = directory_rollup.credit_leaf(_directory_index, transfer.leaf_bytes)
+                if input_credit is not None and reaches_root:
+                    input_credit.descendant(
+                        root_file_id, transfer.leaf_bytes, transfer.owns_counter, root_owns_counter,
+                    )
             # A successful child finalization persists an exact child
             # identity before its staging entry is retired.  The raw
             # child view can subsequently contain only the active
