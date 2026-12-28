@@ -184,6 +184,7 @@ class ModelBuilder:
         # Verified current-process final publications, used only for rendering
         # while local scan authority catches up; never used by move proofs.
         self.__transient_final_sources: dict[str, SystemFile] = {}
+        self.__pre_move_stages: dict[str, SystemFile] = {}
         self.__child_handoffs: dict[str, str] = {}
         # This is derived while authoritative local source trees are replaced.
         # It deliberately never participates in model rendering or tree
@@ -1425,6 +1426,17 @@ class ModelBuilder:
         if self.__transient_final_sources == sources:
             return
         affected = set(self.__transient_final_sources).union(sources)
+        # Remember only the exact empty Stage observation that preceded a
+        # verified move. Never bind a later scan when another receipt arrives.
+        stages = {}
+        for key, final in sources.items():
+            previous = (self.__pre_move_stages.get(key) if self.__transient_final_sources.get(key) is final
+                        else self.__local_file(key))
+            if (previous is not None and not final.is_dir and final.size > 0
+                    and previous.is_staging and not previous.is_dir and previous.size == 0
+                    and not (previous.has_staging_collision or previous.scan_incomplete or previous.name_lossy)):
+                stages[key] = previous
+        self.__pre_move_stages = stages
         self.__transient_final_sources = dict(sources)
         self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=affected)
 
@@ -1518,6 +1530,7 @@ class ModelBuilder:
         partial.__current_child_ownership = set(self.__current_child_ownership)
         partial.__current_child_directories = set(self.__current_child_directories)
         partial.__child_handoffs = self.__child_handoffs
+        partial.__pre_move_stages = self.__pre_move_stages
         partial.logger = self.logger
         partial.__archive_trace.logger = self.__archive_trace.logger
         partial.__render_trace = self.__render_trace.fork(partial.logger)
@@ -2737,6 +2750,7 @@ class ModelBuilder:
         self.__local_sources.clear()
         self.__rendered_unknown_pairs = frozenset()
         self.__transient_final_sources.clear()
+        self.__pre_move_stages = {}
         self.__child_handoffs = {}
         self.__local_inventory.clear()
         self.__active_sources.roots.clear()
@@ -3071,7 +3085,12 @@ class ModelBuilder:
                 )
             )
         for file_id, final_source in self.__transient_final_sources.items():
-            effective_local_files.setdefault(file_id, final_source)
+            # A temp file without a usable checkpoint scans as zero. After
+            # the pending regular handoff, that same object can outlive the
+            # move. Substitute only for display, after computing scan proof.
+            local = effective_local_files.get(file_id)
+            if local is None or self.__superseded_stage(file_id, local, final_source):
+                effective_local_files[file_id] = final_source
         roots = self.__render_model_roots(
             root_plan, effective_local_files, input_witness, root_trace, local_scan_authority,
             private_selection, private_selected_callback, model_publication_trace_enabled,
@@ -3093,6 +3112,18 @@ class ModelBuilder:
         if input_witness is not None:
             input_witness.finish()
         return model
+
+    def __superseded_stage(self, key: str, local: SystemFile, final: SystemFile) -> bool:
+        if (self.__pre_move_stages.get(key) is not local or key not in (self.__lifecycle.downloaded or ())
+                or key in self.__active_sources.file_ids or key in self.__lftp_statuses
+                or key in self.__ambiguous_lftp_status_file_ids or key in self.__lifecycle.move_failed):
+            return False
+        remote = self.__remote_file(key)
+        return (remote is not None and remote.name == final.name == local.name
+                and remote.path_pair_id == final.path_pair_id == local.path_pair_id
+                and not (remote.name_lossy or remote.scan_incomplete or final.status_sidecar_ready)
+                and not self.__is_stopped_file(key, remote, local)
+                and matches_portable_final_identity(remote, final))
 
     def __render_model_roots(
             self, plan: RootRenderPlan, local_files: Mapping[str, SystemFile],

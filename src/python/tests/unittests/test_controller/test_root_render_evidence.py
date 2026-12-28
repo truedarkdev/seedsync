@@ -72,6 +72,68 @@ def test_old_stage_does_not_repeat_a_confirmed_file_move(change):
     assert builder.get_local_source_root(key) is staged
 
 
+@pytest.mark.parametrize("change", [
+    "none", "removed", "collision", "different_pair", "different_time", "different_size",
+    "stopped", "active", "new_stage", "replacement", "failed", "unmarked", "queued", "running",
+])
+def test_verified_regular_move_supersedes_only_its_own_empty_stage(change):
+    from lftp import LftpJobStatus
+    from model.file_record import model_file_record
+
+    remote, staged, final = _leaf("item"), _leaf("item", 0, staged=True), _leaf("item")
+    if change == "different_time":
+        remote = SystemFile("item", 6, mtime_ns=3_000_000_000)
+    if change == "different_size":
+        remote = _leaf("item", 7)
+    for node in (remote, staged, final):
+        node.path_pair_id = "one"
+    if change == "collision":
+        staged.has_staging_collision = True
+    if change == "different_pair":
+        final.path_pair_id = "other"
+
+    key = ModelFile.build_file_id("item", "one")
+    builder = ModelBuilder()
+    builder.set_remote_files([remote])
+    builder.set_local_files([staged])
+    builder.set_downloaded_files(set() if change == "unmarked" else {key})
+    builder.set_transient_final_sources({key: final})
+    if change == "removed":
+        builder.set_transient_final_sources({})
+    if change == "stopped":
+        builder.set_stopped_files({key})
+    if change == "failed":
+        builder.set_move_failed_files({key})
+    if change == "active":
+        builder.set_active_files([staged])
+    if change in ("queued", "running"):
+        status = LftpJobStatus(2, LftpJobStatus.Type.PGET, LftpJobStatus.State[change.upper()], "item", "")
+        status.path_pair_id = "one"
+        builder.set_lftp_statuses([status])
+    if change in ("new_stage", "replacement"):
+        staged = SystemFile("item", 0 if change == "new_stage" else 2,
+                            is_staging=change == "new_stage", mtime_ns=4_000_000_000)
+        staged.path_pair_id = "one"
+        builder.set_local_files([staged])
+        # Another publication must never rebind the first receipt.
+        builder.set_transient_final_sources({key: final, "peer": _leaf("peer")})
+
+    full = builder.build_model().get_file(key)
+    progressive = builder.build_progressive_roots([staged], [remote], {"one"}).get_file(key)
+    for row in (full, progressive):
+        view = model_file_record(row)["view"]
+        assert row.complete_local_coverage is (change == "none")
+        assert (view["visible_status"] == "downloaded") is (change == "none")
+        if change in ("queued", "running"):
+            assert view["visible_status"] == ("queued" if change == "queued" else "downloading")
+    assert builder.get_local_source_root(key) is staged
+    assert not builder.has_complete_local_coverage(key)
+    if change == "none":
+        pair = builder.build_authoritative_pair_roots("one", [staged], [remote], set())
+        assert pair.model.get_file(key).state == ModelFile.State.DOWNLOADED
+        assert key not in pair.complete_local_coverage_file_ids
+
+
 def test_observation_uses_scan_coverage_and_never_credits_an_active_only_leaf():
     nested = _directory("nested", (_leaf("complete"),))
     remote = _directory("release", (nested,))

@@ -20,6 +20,7 @@ from controller.placement_completion import MoveBinding
 from controller.move_copy_ownership import AutomaticCopyPlacement
 import controller.scan.multi_path_active_scanner as active_module
 from controller.scan.local_scanner import LocalScanner
+from controller.scan.multi_path_scanner import MultiPathLocalScanner
 from controller.scan.scanner_process import ScannerProcess, ScannerResult
 from model import Model, ModelFile
 from model.diff import ModelDiffUtil
@@ -194,7 +195,7 @@ def test_optional_final_projection_failure_preserves_completed_move(tmp_path, mo
                                   "failed_result", "empty_result", "foreign_result", "old_result", "session_change",
                                   "fence_additional", "fence_committed", "fence_delete",
                                   "fence_wrong_token", "fence_wrong_pair", "fence_wrong_generation", "fence_missing", "fence_removed",
-                                  "source_native", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
+                                  "source_native", "source_old_temp", "source_ordinary", "source_exdev", "source_link", "source_recovery", "source_recovery_metadata_failure", "source_metadata_failure",
                                   "source_session", "source_session_missing", "source_owner", "source_unscoped_owner", "source_config", "source_lifecycle", "source_conflict",
                                   "source_direct_missing", "source_replaced", "source_delete", "source_confirmed", "source_restart",
                                   "source_partial_final", "source_postmove_config", "source_postmove_lifecycle"])
@@ -230,6 +231,17 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
     if source_case:
         builder.set_local_files([])
         assert not builder._ModelBuilder__local_files_by_pair.get(pair)
+    if case == "source_old_temp":
+        # Before the status sidecar exists, even a preallocated temp file
+        # contributes zero. Keep that real scan across the verified rename.
+        temp = stage / (name + ".lftp")
+        (stage / name).rename(temp)
+        scanner = LocalScanner(str(final), True, staging_path=str(stage), path_pair_id=pair)
+        scanned = MultiPathLocalScanner([scanner]).scan()
+        prior, = [item for item in scanned if item.name == name]
+        assert prior.size == 0 and prior.is_staging and prior.path_pair_id == pair
+        builder.set_local_files(scanned)
+        temp.rename(stage / name)
     remote=[]
     for item in ('aa-earlier.bin',name,'zz-slow.bin'):
         f=SystemFile(item,10,False,mtime_ns=1); f.path_pair_id=pair; remote.append(f)
@@ -458,7 +470,10 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                 active_process._ScannerProcess__run_inline_scan()
                 updater.update()
                 assert builder._ModelBuilder__active_files.get(file_id) is not None
-                assert not builder._ModelBuilder__local_files_by_pair.get(pair)
+                if case == "source_old_temp":
+                    assert builder.get_local_source_root(file_id) is prior
+                else:
+                    assert not builder._ModelBuilder__local_files_by_pair.get(pair)
                 if case == "source_ordinary":
                     intake["hold"] = False
                     release.set(); release_early.set(); assert first_done.wait(10)
@@ -587,7 +602,13 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                            and proof["scan_session"] == active_process.session_token for proof in reissue["proofs"])
                 assert process.is_alive()
             assert candidates, 'candidate not rendered'
-            assert ('DOWNLOADED', True) in candidates, candidates
+            if case == "source_old_temp":
+                # Diff preparation applies the verified regular handoff
+                # after the candidate observer has seen the empty Stage.
+                assert ("DEFAULT", False) in candidates
+                assert controller._Controller__model.get_file(file_id).state == ModelFile.State.DOWNLOADED
+            else:
+                assert ('DOWNLOADED', True) in candidates, candidates
             rows=[json.loads(line) for path in private_capture_paths(capture)
                   for line in path.read_text(encoding='utf-8').splitlines()]
             outcomes=[row for row in rows if row.get('phase')=='terminal_pending_outcome']
@@ -655,6 +676,16 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     updater.update()
                     assert len(intake["events"]) == 1 and not intake["events"][0].is_scan_final
                     assert not intake["events"][0].files and name in intake["events"][0].root_names
+                    if case == "source_old_temp":
+                        from model.file_record import model_file_record
+                        for _ in range(3):
+                            row = model_file_record(controller._Controller__model.get_file(file_id))
+                            assert row["view"]["visible_status"] == "downloaded"
+                            assert row["view"]["percent"] == 100 and row["view"]["transferred"] == 10
+                            assert "queue" not in row["view"]["actions"] and "validate" in row["view"]["actions"]
+                            assert builder.get_local_source_root(file_id) is prior
+                            assert not builder.has_complete_local_coverage(file_id)
+                            updater.update()
                     if case in ("source_session", "source_session_missing"):
                         replacement_process=ScannerProcess(LocalScanner(str(final),False,staging_path=str(stage),path_pair_id=pair),60000,False)
                         replacement_process.run_init()
