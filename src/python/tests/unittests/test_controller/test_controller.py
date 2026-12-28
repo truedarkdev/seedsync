@@ -5089,13 +5089,60 @@ class TestController(unittest.TestCase):
     def test_ordinary_stop_rejects_replaced_inode_with_equal_model_metadata(self):
         self._verify_stop_peer_progress(replaced_inode=True)
 
+    def test_ordinary_stop_rejects_a_stale_builder_after_inode_replacement(self):
+        self._verify_stop_peer_progress(replaced_inode=True, stale_builder=True)
+
+    def test_ordinary_stop_keeps_peer_through_checkpoint_only_scan(self):
+        self._verify_stop_peer_progress(checkpoint=True)
+
+    def test_ordinary_stop_accepts_current_poll_after_peer_inode_replacement(self):
+        self._verify_stop_peer_progress(replaced_inode=True, repolled=True)
+
+    def test_ordinary_stop_rejects_replaced_inode_across_failed_scan(self):
+        self._verify_stop_peer_progress(replaced_inode=True, interrupted=True)
+
+    def test_ordinary_stop_keeps_same_inode_after_scan_recovers(self):
+        self._verify_stop_peer_progress(checkpoint=True, interrupted=True)
+
+    def test_ordinary_stop_rejects_replaced_peer_with_a_third_running_job(self):
+        self._verify_stop_peer_progress(replaced_inode=True, interrupted=True, third=True)
+
+    def test_ordinary_stop_rejects_stale_builder_with_a_third_running_job(self):
+        self._verify_stop_peer_progress(replaced_inode=True, interrupted=True, third=True, stale_builder=True)
+
+    def test_ordinary_stop_detects_replacement_despite_unwitnessed_third_root(self):
+        self._verify_stop_peer_progress(replaced_inode=True, third=True, unwitnessed=True)
+
+    def test_ordinary_stop_rejects_replaced_peer_during_a_file_transfer(self):
+        self._verify_stop_peer_progress(replaced_inode=True, mixed=True)
+
+    def test_ordinary_stop_rejects_poll_started_before_replacement(self):
+        self._verify_stop_peer_progress(replaced_inode=True, poll="inflight")
+
+    def test_ordinary_stop_rejects_expired_rebind_despite_new_scan(self):
+        self._verify_stop_peer_progress(replaced_inode=True, poll="stalled")
+
+    def test_ordinary_stop_rejects_reset_poll_after_replacement(self):
+        self._verify_stop_peer_progress(replaced_inode=True, poll="reset")
+
+    def test_ordinary_stop_rejects_failed_poll_after_replacement(self):
+        self._verify_stop_peer_progress(replaced_inode=True, poll="error")
+
+    def test_disjoint_queue_rejects_a_replaced_peer_but_keeps_an_unrelated_peer(self):
+        self._verify_stop_peer_progress(replaced_inode=True, queue=True)
+
+    def test_disjoint_queue_preserves_peer_after_checkpoint_update(self):
+        self._verify_stop_peer_progress(checkpoint=True, queue=True)
+
     def test_ordinary_stop_preserves_current_overlay_before_base_counters_exist(self):
         self._verify_stop_peer_progress(peer_base_counter=None)
 
     def test_ordinary_stop_does_not_replace_an_explicit_zero_base_counter(self):
         self._verify_stop_peer_progress(peer_base_counter=0)
 
-    def _verify_stop_peer_progress(self, *, replaced_inode=False, peer_base_counter=40):
+    def _verify_stop_peer_progress(self, *, replaced_inode=False, stale_builder=False, checkpoint=False,
+                                   repolled=False, interrupted=False, peer_base_counter=40,
+                                   third=False, mixed=False, poll=None, unwitnessed=False, queue=False):
         controller = self.controller
         builder, model = ModelBuilder(), Model()
         controller._Controller__model_builder = builder
@@ -5123,24 +5170,29 @@ class TestController(unittest.TestCase):
             ("active", active_generation[0], active_generation[0]),
         )
         statuses, active, overlays, identities = [], [], {}, {}
-        for job, pair in enumerate(("first", "second"), 1):
-            root = ModelFile("folder", True)
+        pairs = ("first", "second", "third") if third else ("first", "second")
+        for job, pair in enumerate(pairs, 1):
+            directory = not (mixed and job == 2)
+            root = ModelFile("folder", directory)
             root.path_pair_id = pair
             root.state = ModelFile.State.DOWNLOADING
             root.is_stoppable = True
             root.local_size = 0
             root.remote_size = 100
             root.transferred_size = root.download_progress = peer_base_counter if pair == "second" else 40
-            identity = (job, LftpJobStatus.Type.MIRROR.value)
+            kind = LftpJobStatus.Type.MIRROR if directory else LftpJobStatus.Type.PGET
+            identity = (job, kind.value)
             model.add_file(root, structural_job_identity=identity)
-            status = LftpJobStatus(job, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, root.name,
+            status = LftpJobStatus(job, kind, LftpJobStatus.State.RUNNING, root.name,
                                    "", f"/source/{pair}/folder", f"/staging/{pair}/folder")
             status.path_pair_id = pair
             status.total_transfer_state = LftpJobStatus.TransferState(70, 100, 70, None, None)
             statuses.append(status)
-            scanned = SystemFile(root.name, 50, True, is_staging=True)
+            scanned = SystemFile(root.name, 50, directory, is_staging=True)
             scanned.path_pair_id = pair
-            scanned.active_stat_witness = (1, job, 0o40755, 2, "named_ctime")
+            scanned.active_stat_witness = (1, job, 0o40755 if directory else 0o100644, 2, "named_ctime")
+            if unwitnessed and job == 3:
+                scanned.active_stat_witness = None
             active.append(scanned)
             overlays[root.file_id] = ActiveProgressOverlay(70, 70, None, None)
             identities[root.file_id] = identity
@@ -5158,20 +5210,78 @@ class TestController(unittest.TestCase):
         lane.accept_active_scan(controller._Controller__active_scan_process,
                                 SimpleNamespace(failed=False, session_token="active", generation=2, files=active))
         read_progress = controller.stop_display.overlays
+        if queue:
+            target = ModelFile("new.bin", False)
+            target.path_pair_id = "first"
+            target.remote_size = 100
+            model.add_file(target)
         self.assertEqual((set(overlays), "accepted"), model.publish_active_lftp_root_counters(
             overlays, identities, lambda _key: True, lambda _key: 0,
         ))
-        stopped, peer = (status.file_id for status in statuses)
-        if replaced_inode:
+        stopped, peer = (status.file_id for status in statuses[:2])
+        if replaced_inode or checkpoint:
+            if poll == "inflight":
+                controller._lftp_status.begin_poll(asynchronous=True)
+            if interrupted:
+                lane.accept_active_scan(controller._Controller__active_scan_process, SimpleNamespace(failed=True))
+                self.assertFalse(lane._active_scan_current())
+            # Make the general disjoint-path retention route eligible as well.
+            controller._Controller__path_pairs_by_id = {
+                pair: PathPair(f"/source/{pair}", f"/final/{pair}", name=pair, id=pair) for pair in pairs
+            }
+            controller._Controller__path_pair_staging_paths = {pair: f"/staging/{pair}" for pair in pairs}
+            controller.scan_authority.local = controller.scan_authority.remote = set(pairs)
+            self.assertTrue(controller.scans.ready(model.get_file(peer)))
             replaced = copy.copy(active[1])
-            replaced.active_stat_witness = (1, 999, 0o40755, 2, "named_ctime")
-            self.assertEqual(active[1], replaced)
-            builder.set_active_files([active[0], replaced])
-            self.assertEqual((1, 2), builder.active_staging_custody(peer)[0][1][:2])
+            if replaced_inode:
+                replaced.active_stat_witness = (1, 999, *active[1].active_stat_witness[2:])
+                self.assertEqual(active[1], replaced)
+            else:
+                replaced.status_sidecar_ready = True
+                replaced.status_sidecar_coverage = (70, 100)
+            if stale_builder:
+                # The replacement scan reached Stop before the builder adopted it.
+                self.assertEqual((1, 2), builder.active_staging_custody(peer)[0][1][:2])
+            else:
+                builder.set_active_files([active[0], replaced, *active[2:]])
+                self.assertEqual((1, 999 if replaced_inode else 2), builder.active_staging_custody(peer)[0][1][:2])
             active_generation[0] = 3
             lane.accept_active_scan(controller._Controller__active_scan_process,
                                     SimpleNamespace(failed=False, session_token="active",
-                                                    generation=3, files=[active[0], replaced]))
+                                                    generation=3, files=[active[0], replaced, *active[2:]]))
+            if poll == "error":
+                lane.accept_status(None, None)
+            elif stale_builder or repolled or poll:
+                # A fresh poll isolates the independent scanner/builder agreement check.
+                from model.transfer import TransferPoll
+                if poll != "inflight":
+                    controller._lftp_status.begin_poll(asynchronous=True)
+                statuses = [copy.copy(status) for status in statuses]
+                if poll == "reset":
+                    statuses[1].total_transfer_state = LftpJobStatus.TransferState(0, 100, 0, None, None)
+                controller._lftp_status.accept_native(TransferPoll(statuses, True, True, rows, True), 4, None)
+                controller._lftp_status.rows = statuses
+                lane.accept_status(statuses, controller._lftp_status.positive)
+                if poll == "stalled":
+                    # The next poll is still pending. A fresh Active scan
+                    # cannot extend the prior response's one-second lease.
+                    controller._lftp_status.begin_poll(asynchronous=True)
+                    self.enterContext(patch("controller.stop_display_progress.monotonic_ns",
+                                            return_value=lane._accepted.accepted_ns + 1_000_000_000))
+                    active_generation[0] = 4
+                    lane.accept_active_scan(controller._Controller__active_scan_process,
+                                            SimpleNamespace(failed=False, session_token="active",
+                                                            generation=4, files=[active[0], replaced]))
+                    self.assertTrue(lane._active_scan_current())
+        if queue:
+            with controller._Controller__model_lock:
+                controller.transfer_lifecycle.advance(target.file_id, queued_file=target)
+                self.assertEqual({}, read_progress())
+                self.assertEqual(overlays[stopped], model.active_progress_overlay(stopped))
+                self.assertEqual(None if replaced_inode else overlays[peer], model.active_progress_overlay(peer))
+                self.assertEqual(40 if replaced_inode else 70,
+                                 controller.get_model_page("second", 10)["records"][0]["transferred_size"])
+            return
         controller._Controller__persist.stopped_file_names.add(stopped)
         before_stop_version = model.scope_version("first")
         with controller._Controller__model_lock:
@@ -5189,12 +5299,19 @@ class TestController(unittest.TestCase):
             summary = {item["path_pair_id"]: item for item in controller.get_model_summary()["path_pairs"]}
             self.assertEqual((1, 70), (summary["first"]["active_count"], summary["first"]["transferred_size"]))
             retained = read_progress()
-            if replaced_inode or peer_base_counter == 0:
+            if third:
+                other = statuses[2].file_id
+                self.assertEqual(overlays[other], model.active_progress_overlay(other))
+                self.assertEqual(70, controller.get_model_page("third", 10)["records"][0]["transferred_size"])
+            if (replaced_inode and not repolled) or peer_base_counter == 0:
                 self.assertEqual({}, retained)
                 self.assertIsNone(model.active_progress_overlay(peer))
+                self.assertEqual(peer_base_counter, controller.get_model_page("second", 10)["records"][0]["transferred_size"])
                 return
             self.assertEqual({peer: (overlays[peer], identities[peer])}, retained)
             self.assertEqual(70, controller.get_model_page("second", 10)["records"][0]["transferred_size"])
+            if repolled or checkpoint:
+                return
             published = copy.copy(model.get_file(peer))
             published.transferred_size = published.download_progress = 50
             model.apply_authoritative_root_replacement(

@@ -119,6 +119,7 @@ class PositiveStatusRows:
     identities: tuple
     publication_epoch: int
     accepted_ns: int = field(default_factory=lambda: time.monotonic_ns())
+    started_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -174,12 +175,14 @@ class LftpStatusState:
     adopted: StatusReceipt | None = None
     positive: PositiveStatusRows | None = None
     peers: PeerLease | None = None
+    _poll_started_ns: int | None = None
 
     @property
     def census(self) -> tuple | None:
         return self.latest.census if self.latest is not None else None
 
     def begin_poll(self, *, asynchronous: bool) -> None:
+        self._poll_started_ns = time.monotonic_ns()
         # Positive evidence can still support peer progress during a pending
         # poll. Absence of a job requires a new complete native census.
         self.latest = None
@@ -208,12 +211,14 @@ class LftpStatusState:
         return PeerLease(epoch, expiry, jobs) if jobs else None
 
     def retire(self, *, epoch: int = 0, peers: set[str] | None = None) -> None:
+        self._poll_started_ns = None
         self.peers = self._carry(peers or set(), epoch - 1, epoch)
         self.latest = self.positive = self.adopted = None
 
     def accept_native(self, result: LftpStatusResult, epoch: int, poll: str | None) -> tuple[tuple[tuple[object, ...], ...], bool, bool, int, str | None]:
         census = (result.rows if result.complete else (), result.healthy, result.complete, epoch, poll)
-        self.positive = (PositiveStatusRows(result.statuses, result.rows, epoch)
+        started, self._poll_started_ns = self._poll_started_ns, None
+        self.positive = (PositiveStatusRows(result.statuses, result.rows, epoch, started_ns=started)
                          if result.healthy is True and result.positive is True else None)
         self.latest = StatusReceipt(result.statuses, epoch, poll, census, complete=result.complete,
                                     exits=result.exits if result.complete and result.healthy else ())

@@ -83,13 +83,15 @@ class TransferLifecycle:
         else:
             progress.evict({file_id})
         display = progress.stop_display()
-        peers: set[str] = set() if display is None else display.prepare(file_id, explicit_stop=explicit_stop)
+        peers: set[str] = set()
         model = progress.model()
         target = model.published_file(file_id) if explicit_stop else queued_file
         if isinstance(target, ModelFile):
             # Stop and Queue revoke only overlapping ownership. Each
             # disjoint peer must match its own published job and epoch.
             peers.update(progress.queue_peers(target, self.epoch))
+        if display is not None:
+            peers = display.prepare(file_id, explicit_stop=explicit_stop, peers=peers)
         if explicit_stop:
             model.withdraw_folder_progress_for_stop(file_id, self.epoch(file_id))
         if peers:
