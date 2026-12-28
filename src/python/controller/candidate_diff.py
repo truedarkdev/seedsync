@@ -27,7 +27,7 @@ from .model_diff_publication import (
 )
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
-from .pending_folder import FolderEvidence, retains_activity
+from .pending_folder import FolderEvidence, credit_moving_checkpoint, retains_activity
 from .regular_handoff import project_regular_handoff, unchanged_stage
 from .pending_completion_proof import (
     CompletionRoute,
@@ -190,6 +190,12 @@ class CandidateDiff:
 
         if isinstance(new_file, ModelFile):
             self.candidate.annotate_move(new_file, old_file if isinstance(old_file, ModelFile) else None)
+            if (new_file.final_move_active and new_file.is_dir and self.candidate.allows(new_file.file_id)
+                    and self.moves.controller._Controller__pending_completion_progress.record(new_file.file_id).invalidated
+                    and pending.contains_scope(new_file.full_path, new_file.path_pair_id)
+                    and new_file.file_id not in self.candidate.evidence.poll.active
+                    and new_file.name not in self.candidate.evidence.poll.unscoped):
+                credit_moving_checkpoint(new_file, *self.candidate.source_roots(new_file))
         return PreparedDiff(
             floor_disposition, floor_reset,
             folder_missing_from_scan and folder_evidence is not FolderEvidence.ABSENT,

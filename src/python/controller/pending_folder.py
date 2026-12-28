@@ -12,8 +12,10 @@ from model import ModelError, ModelFile
 from model.transfer import FOLDER_KINDS
 from system import SystemFile
 
+from .final_leaf_inventory import children_by_identity, exact_scan_name, matches_portable_final_identity
 from .pending_completion_floor import completion_job_identity
 from .scan.authority import ScanToken, read_scan_token
+from .staging_leaf_proof import matches_staging_leaf_metadata
 
 
 class FolderScans(Protocol):
@@ -130,6 +132,45 @@ def waiting_folder(file: ModelFile) -> bool:
         and file.local_size is not None and file.remote_size is not None
         and 0 < file.local_size < file.remote_size
     )
+
+
+def _moving_bytes(row: ModelFile, remote: SystemFile, local: SystemFile) -> int:
+    """Count each unambiguous scanned leaf once, independently of job counters."""
+    if (row.explicitly_stopped or row.name != remote.name or row.name != local.name
+            or row.is_dir != remote.is_dir or row.is_dir != local.is_dir
+            or not exact_scan_name(remote) or not exact_scan_name(local)
+            or local.has_staging_collision or local.scan_incomplete or remote.scan_incomplete
+            or row.remote_size != remote.size or row.local_size != local.size):
+        return 0
+    if row.is_dir:
+        sources, observed = children_by_identity(remote), children_by_identity(local)
+        return sum(
+            _moving_bytes(child, source, match)
+            for child in row.iter_children()
+            if (source := sources.get(child.name)) is not None
+            and (match := observed.get(child.name)) is not None
+        )
+    if local.status_sidecar_ready:
+        # A sparse file length or a map for another total is not progress.
+        if (local.is_staging and row.resume_checkpoint_present and 0 < local.size < remote.size
+                and local.status_sidecar_coverage == (local.size, remote.size)):
+            return local.size
+        return 0
+    matches = matches_staging_leaf_metadata if local.is_staging else matches_portable_final_identity
+    return remote.size if matches(remote, local) else 0
+
+
+def credit_moving_checkpoint(row: ModelFile, remote: SystemFile | None, local: SystemFile | None) -> None:
+    """A released mirror floor does not erase independently observed sibling bytes."""
+    if (not row.final_move_active or not waiting_folder(row) or row.current_child_active or row.is_stoppable
+            or remote is None or local is None or remote.path_pair_id != row.path_pair_id
+            or local.path_pair_id != row.path_pair_id):
+        return
+    amount = _moving_bytes(row, remote, local)
+    if (row.transferred_size or 0) < amount < remote.size:
+        row.transferred_size = amount
+        if row.display_size_total is not None:
+            row.display_transferred_size = amount + max(0, row.display_size_total - remote.size)
 
 
 def staged_partial_folders(candidate, pending_ids, allowed, resolve) -> set[str]:

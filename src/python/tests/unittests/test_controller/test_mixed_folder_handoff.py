@@ -368,6 +368,101 @@ def test_split_folder_keeps_renamed_child_during_active_stage_scan(tmp_path, rem
             _assert_terminal_versions(versions, 4, total)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires descriptor-anchored placement")
+@pytest.mark.parametrize("already_final", [False, True])
+def test_moving_folder_rebuild_counts_confirmed_leaves_after_checkpoint_release(tmp_path, monkeypatch, already_final):
+    import errno
+    from threading import Event
+
+    from controller import placement_publication
+    from model import ActiveProgressOverlay
+
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        remote = tmp_path / "one" / "remote" / "series"
+        stage = tmp_path / "one" / "stage" / "series"
+        final = tmp_path / "final" / "one" / "series"
+        for root in (remote, stage, final):
+            root.mkdir()
+        for name, size in zip("abcd", (4096, 12288, 20480, 28672)):
+            (remote / name).write_bytes(name.encode() * size)
+            os.utime(remote / name, ns=(1_700_000_000_000_000_000,) * 2)
+        (tmp_path / "two" / "remote" / "other.bin").write_bytes(b"x" * 100)
+        if already_final:
+            shutil.copy2(remote / "a", final / "a")
+        key = ModelFile.build_file_id("series", "one")
+        versions = _observe(owner, key)
+        entered, release = Event(), Event()
+        native = placement_publication.copy_regular_file_to_temporary
+
+        def hold(*args, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            return native(*args, **kwargs)
+
+        monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", hold)
+        monkeypatch.setattr(placement_publication, "strict_placement_rename",
+                            lambda *_: OSError(errno.EXDEV, "copy required"))
+        with _denied(final.parent / "unrelated"):
+            _queue(owner, scan, key, "series", 65536, 65376)
+            for name in ("bc" if already_final else "abc"):
+                shutil.copy2(remote / name, stage / name)
+            (stage / "d").write_bytes(b"d" * 7000)
+            sidecar = stage / "d.lftp-pget-status"
+            sidecar.write_text("size=28672\n0.pos=7000\n0.limit=28672\n")
+            try:
+                scan()
+                model = owner._Controller__model
+                assert model.publish_active_lftp_root_counters(
+                    {key: ActiveProgressOverlay(100, 65376, 1, 1)}, {key: (1, "mirror")}, lambda _: True,
+                )[1] == "accepted"
+                peer = LftpJobStatus(2, LftpJobStatus.Type.GET, LftpJobStatus.State.RUNNING, "other.bin", "")
+                peer.path_pair_id = "two"
+                peer.total_transfer_state = LftpJobStatus.TransferState(20, 100, 20, 1, 1)
+                owner._Controller__lftp.status.return_value = [peer]
+                owner._lftp_status.next_poll_at = None
+                owner.process()
+                _drive(owner, entered.is_set)
+                assert _record(owner, key)["view"]["status"] == "moving"
+                floor = owner._Controller__pending_completion_progress
+                assert floor.record(key).counters == (100, 65376)
+                versions.clear()
+
+                # The last leaf finishes after Local reads the valid short
+                # checkpoint. Neither rounded progress nor disk size can
+                # authorize its remaining bytes before another observation.
+                owner._Controller__local_scan_process.run_loop()
+                sidecar.unlink()
+                shutil.copy2(remote / "d", stage / "d")
+                for _ in range(5):
+                    if not floor.record(key).invalidated:
+                        versions.clear()
+                    owner._Controller__model_builder.request_rebuild()
+                    owner.process()
+                assert floor.record(key).invalidated
+                assert not model.active_progress_overlay(key)
+                rows = [entry.record() for _, _, entry in versions]
+                render_model_records({"records": rows})
+                assert rows
+                for row in rows:
+                    assert row["view"]["status"] == "moving"
+                    assert not row["complete_local_coverage"] and not row["final_move_succeeded"]
+                    assert row["transferred_size"] == row["view"]["transferred"] == 43864
+                    assert row["view"]["percent"] == 67
+                assert not (final / "d").exists()
+                epochs = owner.transfer_lifecycle.epochs
+                with monkeypatch.context() as change:
+                    change.setitem(epochs, key, epochs.get(key, 0) + 1)
+                    assert not owner.placement_continuity.child_active(model.get_file(key))
+                    owner._Controller__model_builder.request_rebuild()
+                    owner.process()
+                    current = _record(owner, key)
+                    assert not current["final_move_active"] and not current["final_move_succeeded"]
+                    assert (current["transferred_size"] or 0) <= (4096 if already_final else 0)
+            finally:
+                release.set()
+
+
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires separate Linux filesystems")
 @pytest.mark.parametrize("last_in_final", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])

@@ -3,9 +3,70 @@ from unittest.mock import Mock
 import pytest
 
 from controller.pending_completion import PendingCompletions
-from controller.pending_folder import FolderEvidence, FolderHandoffs, retains_activity, staged_partial_folders
+from controller.pending_folder import (
+    FolderEvidence, FolderHandoffs, credit_moving_checkpoint, retains_activity, staged_partial_folders,
+)
+from system import SystemFile
 from model.transfer import TransferKind
 from model import Model, ModelFile
+
+
+@pytest.mark.parametrize("event,expected", [
+    ("split", 13), ("reset", 0), ("missing", 8), ("changed", 8), ("wrong_pair", 0),
+    ("stop", 0), ("stopped_child", 8), ("collision", 8), ("ancestor_collision", 0),
+    ("ambiguous", 8), ("incomplete", 8), ("busy", 0), ("released", 0),
+    ("unverified_partial", 11), ("sparse", 11), ("wrong_stage_time", 7),
+    ("wrong_total", 11), ("wrong_coverage", 11), ("unknown_coverage", 11),
+])
+def test_moving_bytes_require_matching_current_scan_evidence(event, expected):
+    folder = ModelFile("folder", True)
+    source = SystemFile("folder", 20, True)
+    local = SystemFile("folder", 13, True)
+    folder.path_pair_id = source.path_pair_id = local.path_pair_id = "selected"
+    folder.remote_size, folder.local_size = 20, 13
+    folder.display_size_total, folder.display_transferred_size = 24, 4
+    folder.transferred_size = 0
+    folder.final_move_active = event != "released"
+    folder.explicitly_stopped = event == "stop"
+    folder.current_child_active = event == "busy"
+    local.has_staging_collision = event == "ancestor_collision"
+    if event == "reset":
+        folder.local_size = 0
+    if event == "wrong_pair":
+        local.path_pair_id = "other"
+    for name, total, observed in (("final", 5, 5), ("staged", 6, 6), ("partial", 9, 2)):
+        if name == "partial" and event == "sparse":
+            observed = total
+        leaf = ModelFile(name, False)
+        leaf.local_size, leaf.remote_size = observed, total
+        leaf.explicitly_stopped = name == "final" and event == "stopped_child"
+        leaf.resume_checkpoint_present = name == "partial"
+        folder.add_child(leaf)
+        source.add_child(SystemFile(name, total, mtime_ns=1))
+        item = SystemFile(name, observed, is_staging=name != "final", mtime_ns=1)
+        if name == "final":
+            if event == "missing":
+                continue
+            if event == "changed":
+                item = SystemFile(name, observed, mtime_ns=2_000_000_000)
+            if event == "ambiguous":
+                local.add_child(item)
+            item.has_staging_collision = event == "collision"
+            if event == "incomplete":
+                item = item.copy(incomplete=True)
+        elif name == "staged" and event == "wrong_stage_time":
+            item = SystemFile(name, observed, mtime_ns=2_000_000_000, is_staging=True)
+        elif name == "partial":
+            item.status_sidecar_ready = event != "unverified_partial"
+            if event != "unknown_coverage":
+                item.status_sidecar_coverage = (1 if event == "wrong_coverage" else observed,
+                                                10 if event == "wrong_total" else total)
+        local.add_child(item)
+    credit_moving_checkpoint(folder, source, local)
+    assert folder.transferred_size == expected
+    assert folder.display_transferred_size == 4 + expected
+    assert folder.state == ModelFile.State.DEFAULT and not folder.complete_local_coverage
+    assert not folder.final_move_succeeded and folder.download_progress is None
 
 
 def test_only_positive_absence_of_both_locations_is_conclusive(tmp_path):
@@ -108,7 +169,6 @@ def test_placement_wait_does_not_override_a_live_transfer_or_reset():
 
 def test_scan_receipt_cannot_end_activity_while_builder_still_has_the_prior_root():
     from controller.model_builder import ModelBuilder
-    from system import SystemFile
 
     key = ModelFile.build_file_id("folder", "selected")
     old = SystemFile("folder", 7, True, is_staging=True)
