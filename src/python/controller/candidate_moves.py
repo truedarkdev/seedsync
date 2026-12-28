@@ -470,6 +470,12 @@ class CandidateMoves:
             if outcome is None:
                 return
             if outcome.pending:
+                # A renewed receipt can itself be deferred before publication.
+                # Arm once per attempt, never on a repeated poll of the same proof.
+                if outcome is AutomaticMoveOutcome.DEFER and route is CompletionRoute.REGULAR:
+                    copies = self.controller.placement_continuity.copies
+                    if copies is None or not copies.owns_regular(file.path_pair_id, file.file_id):
+                        self.markers.pending.regular.defer_move(file.file_id)
                 self.retain(file, outcome)
             else:
                 self.complete(file, outcome)

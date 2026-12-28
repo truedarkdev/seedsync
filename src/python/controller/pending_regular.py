@@ -87,6 +87,7 @@ class PendingRegular:
         self._records: dict[str, RegularRetirement] = {}
         self._proofs: dict[str, dict[str, object]] = {}
         self._checking: dict[str, _FirstObservation] = {}
+        self._deferred_moves: set[str] = set()
         self._queued: set[str] = set()
         self._unsupported_links: set[str] = set()
         self._window = RegularProbeWindow()
@@ -103,6 +104,11 @@ class PendingRegular:
     def has_proof(self, file_id):
         return file_id in self._proofs
 
+    def defer_move(self, file_id: str) -> None:
+        """A deferred placement can retry on a new proof while Local is still busy."""
+        if file_id in self._proofs:
+            self._deferred_moves.add(file_id)
+
     def requested(self, record: RegularRetirement | None) -> bool | None:
         if record is not None and self._window.requests is not None:
             return record in self._window.requests
@@ -118,6 +124,7 @@ class PendingRegular:
             self._unsupported_links.add(record.file_id)
 
     def discard(self, file_id: str) -> None:
+        self._deferred_moves.discard(file_id)
         self._unsupported_links.discard(file_id)
         self._queued.discard(file_id)
         self._checking.pop(file_id, None)
@@ -251,7 +258,7 @@ class PendingRegular:
         return proof
 
     def observe(self, result: object, generation: int, authority: RegularAuthority) -> bool:
-        """Wake only displayed handoffs, including a failed first observation."""
+        """Wake displayed handoffs and deferred placements with renewed evidence."""
         session = authority.session
         last = self._generation if self._session == session else 0
         accepted = result if (
@@ -263,6 +270,7 @@ class PendingRegular:
         if self._session != session:
             self._session, self._generation = session, 0
             self._window = RegularProbeWindow()
+            self._deferred_moves.clear()
             self._proofs.clear()
         if accepted is not None:
             # A successor supersedes all previous evidence, including on failure.
@@ -281,6 +289,9 @@ class PendingRegular:
             if self.current(file_id, authority, queued=file_id in self._queued) is None:
                 del self._proofs[file_id]
                 self._window.invalidate()
+            elif accepted is not None and file_id in self._deferred_moves:
+                self._deferred_moves.remove(file_id)
+                released = True
         return released
 
     def schedule(self, authority: RegularAuthority, setter, force_scan):

@@ -200,7 +200,7 @@ def test_retired_file_is_reobserved_when_first_proof_arrives_between_polls(tmp_p
     def observe():
         owner.schedule(authority, scanner.set_pending_regular_requests, lambda: wakes.append(True))
         process._ScannerProcess__run_inline_scan()
-        owner.observe(process.pop_latest_result(), process.generation, authority)
+        assert not owner.observe(process.pop_latest_result(), process.generation, authority)
         return owner.current(key, authority)
 
     try:
@@ -221,3 +221,22 @@ def test_retired_file_is_reobserved_when_first_proof_arrives_between_polls(tmp_p
         assert wakes == [True, True]
     finally:
         process.close_queues()
+
+
+def test_only_new_proof_for_deferred_move_wakes_once():
+    pending, authority, (key, peer) = _fixture(2)
+    owner = pending.regular
+    proof, other = _proof(owner.record(key)), _proof(owner.record(peer))
+    initial = _result(1, {key: proof, peer: other})
+    assert not owner.observe(initial, 1, authority)
+    owner.defer_move(key)
+    assert not owner.observe(None, 1, authority)
+    assert not owner.observe(initial, 1, authority)
+    assert not owner.observe(_result(2, {key: proof}, session="stale"), 2, authority)
+    assert not owner.observe(_result(2, {peer: other, key: dict(proof, lifecycle=0)}), 2, authority)
+    assert owner.observe(_result(3, {key: proof}), 3, authority)
+    assert not owner.observe(_result(4, {key: proof}), 4, authority)
+    owner.defer_move(key)
+    record = owner.record(key)
+    owner.retire(key, record.name, record.pair_id, (18, "pget"), authority.binding(key, record.pair_id))
+    assert not owner.observe(_result(5, {key: _proof(owner.record(key))}), 5, authority)

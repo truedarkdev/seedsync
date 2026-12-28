@@ -662,6 +662,15 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                     assert any(request[3] == expected_job for batch in reissue["requests"][request_count:] for request in batch)
                     assert controller._pending_completions.regular.session == active_process.session_token
                 assert any(request[3] == expected_job for batch in reissue["requests"] for request in batch)
+                if case == "generation_reissue":
+                    # Publication can be denied on consecutive generations.
+                    # Each denial needs another proof, even with Local held.
+                    for _ in range(2):
+                        before = len(boundaries)
+                        active_process._ScannerProcess__run_inline_scan()
+                        updater.update()
+                        assert len(boundaries) > before
+                        assert process.is_alive() and (stage/name).exists() and not (final/name).exists()
                 if case == "changed_source": (stage/name).write_bytes(b"changed")
                 active_process._ScannerProcess__run_inline_scan()
                 successor_generation = active_process.generation
