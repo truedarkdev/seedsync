@@ -7,7 +7,7 @@ import os
 from typing import Dict, List, Optional, Tuple
 
 from .contract import IScanner
-from .active_scanner import _probe_pending_regular, read_active_root
+from .active_scanner import _ActiveProbes, _probe_pending_regular, read_active_root
 from common import overrides, Constants
 from model import ModelFile
 from system import SystemFile, SystemScanner
@@ -74,11 +74,12 @@ def _record_active_scanner_selection(
         return
 
 
-class MultiPathActiveScanner(IScanner):
+class MultiPathActiveScanner(_ActiveProbes):
     """Route an immutable Active scanner input snapshot to its local roots."""
     source = "active"
 
     def __init__(self, path_pair_paths: Dict[str, str], use_temp_file: bool = False):
+        super().__init__()
         self.logger = logging.getLogger("MultiPathActiveScanner")
         self.__use_temp_file = use_temp_file
         self.__breadcrumb_trace: object = None
@@ -91,8 +92,6 @@ class MultiPathActiveScanner(IScanner):
         if use_temp_file:
             for scanner in self.__scanners.values():
                 scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
-        self.__pending_regular_requests: tuple[tuple, ...] = ()
-        self.__pending_regular_proofs: dict[str, dict[str, object]] = {}
         self.__active_files: tuple[tuple[str, Optional[str], Optional[str]], ...] = ()
         self.__malformed_status_only_file_ids: List[str] = []
         self.__private_sidecar_observation: Optional[dict[str, object]] = None
@@ -113,13 +112,6 @@ class MultiPathActiveScanner(IScanner):
         """
         self.__active_files = tuple(files)
 
-    def set_pending_regular_requests(self, requests: list[tuple]) -> None:
-        self.__pending_regular_requests = tuple(requests[:32])
-
-    def pop_pending_regular_proofs(self) -> dict[str, dict[str, object]]:
-        proofs, self.__pending_regular_proofs = self.__pending_regular_proofs, {}
-        return proofs
-
     def pop_private_sidecar_observation(self) -> Optional[dict[str, object]]:
         observation, self.__private_sidecar_observation = self.__private_sidecar_observation, None
         return observation
@@ -127,7 +119,7 @@ class MultiPathActiveScanner(IScanner):
     @overrides(IScanner)
     def scan(self) -> List[SystemFile]:
         active_files = self.__active_files
-        pending_requests = self.__pending_regular_requests
+        pending_requests = self._pending_regular_requests
         self.__malformed_status_only_file_ids = []
         self.__private_sidecar_observation = None
         selected = None
@@ -141,7 +133,7 @@ class MultiPathActiveScanner(IScanner):
                 self.__private_sidecar_observation = {"state": "not_visited"}
         except Exception:
             pass
-        self.__pending_regular_proofs = {}
+        self._pending_regular_proofs = {}
         for request in pending_requests:
             if not isinstance(request, tuple) or len(request) != 9:
                 continue
@@ -151,7 +143,7 @@ class MultiPathActiveScanner(IScanner):
                 scanner = next(iter(self.__scanners.values()))
             proof = _probe_pending_regular(scanner, request) if scanner is not None else None
             if proof is not None:
-                self.__pending_regular_proofs[proof["file_id"]] = proof
+                self._record_probe(proof)
         results: List[SystemFile] = []
         for file_name, path_pair_id, path_pair_name in active_files:
             scanner = self.__scanners.get(path_pair_id) if path_pair_id is not None else None
@@ -211,4 +203,4 @@ class MultiPathActiveScanner(IScanner):
 
     def close(self) -> None:
         self.__active_files = ()
-        self.__pending_regular_requests = ()
+        self._pending_regular_requests = ()

@@ -2,7 +2,7 @@
 
 import logging
 import os
-from typing import List, Optional
+from typing import Callable, List, Optional
 import stat
 from datetime import datetime
 
@@ -121,19 +121,42 @@ def read_active_root(
     return (root.copy(incomplete=True) if scanner.scan_had_errors else root), False
 
 
-class ActiveScanner(IScanner):
+class _ActiveProbes(IScanner):
+    """Offer each completed point check independently of unrelated Active reads."""
+
+    def __init__(self):
+        self._pending_regular_requests: tuple[tuple, ...] = ()
+        self._pending_regular_proofs: dict[str, dict[str, object]] = {}
+        self.probe_ready: Callable[[dict[str, dict[str, object]]], None] | None = None
+
+    def _record_probe(self, proof: dict[str, object]) -> None:
+        key = proof["file_id"]
+        if isinstance(key, str):
+            self._pending_regular_proofs[key] = proof
+            if self.probe_ready is not None:
+                # The producer never edits an offered snapshot. At most 32 entries.
+                self.probe_ready(self._pending_regular_proofs.copy())
+
+    def set_pending_regular_requests(self, requests: list[tuple]) -> None:
+        self._pending_regular_requests = tuple(requests[:32])
+
+    def pop_pending_regular_proofs(self) -> dict[str, dict[str, object]]:
+        proofs, self._pending_regular_proofs = self._pending_regular_proofs, {}
+        return proofs
+
+
+class ActiveScanner(_ActiveProbes):
     """Scan an immutable input snapshot on the in-process Active scanner thread."""
     source = "active"
 
     def __init__(self, local_path: str, use_temp_file: bool = False):
+        super().__init__()
         self.__scanner = SystemScanner(local_path, staging=True)
         self.__scanner.set_scan_role("active")
         self.__breadcrumb_trace: object = None
         self.__use_temp_file = use_temp_file
         if use_temp_file:
             self.__scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
-        self.__pending_regular_requests: tuple[tuple, ...] = ()
-        self.__pending_regular_proofs: dict[str, dict[str, object]] = {}
         self.__active_files: tuple[str, ...] = ()
         self.__malformed_status_only_file_ids: List[str] = []
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -155,23 +178,16 @@ class ActiveScanner(IScanner):
         """
         self.__active_files = tuple(file_names)
 
-    def set_pending_regular_requests(self, requests: list[tuple]) -> None:
-        self.__pending_regular_requests = tuple(requests[:32])
-
-    def pop_pending_regular_proofs(self) -> dict[str, dict[str, object]]:
-        proofs, self.__pending_regular_proofs = self.__pending_regular_proofs, {}
-        return proofs
-
     @overrides(IScanner)
     def scan(self) -> List[SystemFile]:
         active_files = self.__active_files
-        pending_requests = self.__pending_regular_requests
+        pending_requests = self._pending_regular_requests
         self.__malformed_status_only_file_ids = []
-        self.__pending_regular_proofs = {}
+        self._pending_regular_proofs = {}
         for request in pending_requests:
             proof = _probe_pending_regular(self.__scanner, request)
             if proof is not None:
-                self.__pending_regular_proofs[proof["file_id"]] = proof
+                self._record_probe(proof)
 
         result: List[SystemFile] = []
         for file_name in active_files:
@@ -192,4 +208,4 @@ class ActiveScanner(IScanner):
 
     def close(self) -> None:
         self.__active_files = ()
-        self.__pending_regular_requests = ()
+        self._pending_regular_requests = ()

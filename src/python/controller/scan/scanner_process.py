@@ -27,6 +27,7 @@ from system import SystemFile
 
 
 from .contract import IScanner, ScannerError as ScannerError, ScannerResult, ScanProgressCallback as ScanProgressCallback
+from .active_scanner import _ActiveProbes
 from .execution import execute_scan
 from .directory_readers import DirectoryReaders
 from .schedule import ScanSchedule, StartupOrder
@@ -748,13 +749,25 @@ class ScannerProcess:
             self.__inline_scan_target_path_pair_ids = scan_target_path_pair_ids
             self.__revisit_tokens = {}
             self.__inline_scan_active.set()
+
+        def preview(proofs: dict[str, dict[str, object]]) -> None:
+            # Display only. Placement still consumes a successful queued result.
+            self.__published_probes = (generation, proofs)
+
+        if isinstance(self.__scanner, _ActiveProbes):
+            self.__scanner.probe_ready = preview
         try:
             result = execute_scan(
                 self.__scanner, self.__publish_result, scan_target_path_pair_ids=scan_target_path_pair_ids,
                 generation=generation, session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
                 flow_id=flow_id,
             )
+        except BaseException:
+            self.__published_probes = None
+            raise
         finally:
+            if isinstance(self.__scanner, _ActiveProbes):
+                self.__scanner.probe_ready = None
             self.__inline_scan_active.clear()
             self.__inline_scan_target_path_pair_ids = None
         if result.failed and not result.only_local_skips:

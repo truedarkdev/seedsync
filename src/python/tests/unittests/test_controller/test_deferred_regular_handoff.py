@@ -1,15 +1,18 @@
 """Check retired regular jobs through the controller's published download snapshots."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 import os
 import shutil
 import sys
+from threading import Event
 from unittest.mock import patch
 
 import pytest
 
 from controller import Controller, candidate_diff
+from controller.scan import multi_path_active_scanner
 from controller.model_query import render_model_records
 from controller.placement_cycle import PlacementCycle
 from controller.regular_handoff import deferred_regular_row
@@ -110,11 +113,12 @@ def test_inflight_poll_cannot_revive_a_retired_rate_after_moving(tmp_path, event
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
-@pytest.mark.parametrize("event", ["full", "partial", "sidecar", "changed", "superseded"])
+@pytest.mark.parametrize("event", ["full", "partial", "sidecar", "changed", "superseded", "held", "held_sidecar"])
 def test_stage_probe_during_build_reaches_first_retired_publication(tmp_path, event):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
         owner._Controller__explicit_staging_path_configured = True
-        measured = 96 if event == "partial" else 91
+        held = event in ("held", "held_sidecar")
+        measured = 86 if held else 96 if event == "partial" else 91
         job, peer, successor = [_running(i, measured) for i in range(1, 4)]
         for item in (job, peer, successor):
             source = tmp_path / "one/remote" / item.name
@@ -131,11 +135,11 @@ def test_stage_probe_during_build_reaches_first_retired_publication(tmp_path, ev
         stage = tmp_path / "one/stage" / job.name
         sidecar = stage.with_name(stage.name + ".lftp-pget-status")
         shutil.copy2(source, stage)
-        if event == "partial":
+        if event == "partial" or held:
             sidecar.write_text("size=100\n0.pos=88\n")
         _turn(owner, job, peer, active=True)
         assert _record(owner, key)["view"]["percent"] == measured
-        if event == "partial":
+        if event == "partial" or held:
             sidecar.unlink()
         versions.clear()
         pending = owner._pending_completions.regular
@@ -143,13 +147,26 @@ def test_stage_probe_during_build_reaches_first_retired_publication(tmp_path, ev
         builder = owner._Controller__model_builder
         build = builder.build_model
 
+        entered, release = Event(), Event()
+        read = multi_path_active_scanner.read_active_root
+
+        def hold_peer(scanner, name, **kwargs):
+            if name == peer.name:
+                entered.set()
+                assert release.wait(5)
+            return read(scanner, name, **kwargs)
+
         def finish_scan(*args, **kwargs):
             result = build(*args, **kwargs)
             assert pending.requested(pending.record(key))
-            if event == "sidecar":
+            if event in ("sidecar", "held_sidecar"):
                 sidecar.write_text("size=100\n0.pos=88\n")
             elif event == "changed":
                 os.utime(stage, (1700000001,) * 2)
+            if held:
+                scans.append(worker.submit(active._ScannerProcess__run_inline_scan))
+                assert entered.wait(5)
+                return result
             active._ScannerProcess__run_inline_scan()
             if event == "superseded":
                 sidecar.write_text("size=100\n0.pos=75\n")
@@ -157,11 +174,23 @@ def test_stage_probe_during_build_reaches_first_retired_publication(tmp_path, ev
             return result
 
         with patch.object(builder, "build_model", finish_scan):
-            _turn(owner, peer, successor)
+            if held:
+                scans = []
+                with ThreadPoolExecutor(max_workers=1) as worker, patch.object(
+                        multi_path_active_scanner, "read_active_root", hold_peer):
+                    try:
+                        _turn(owner, peer, successor)
+                        assert versions and not active.has_pending_results() and not pending.has_proof(key)
+                        assert not owner._peer_links.owns(key) and stage.exists()
+                    finally:
+                        release.set()
+                    scans[0].result(timeout=5)
+            else:
+                _turn(owner, peer, successor)
         assert versions and active.has_pending_results() and not pending.has_proof(key)
         records = [entry.record() for _, _, entry in versions]
         render_model_records({"records": records})
-        ready = event in ("full", "partial")
+        ready = event in ("full", "partial", "held")
         for row in records:
             assert row["view"]["status"] == ("moving" if ready else "downloading")
             assert row["view"]["percent"] == (100 if ready else measured)
@@ -172,7 +201,7 @@ def test_stage_probe_during_build_reaches_first_retired_publication(tmp_path, ev
         assert stage.exists() and not (tmp_path / "final/one" / job.name).exists()
         assert not owner._peer_links.owns(key)
         _turn(owner, peer, successor)
-        assert pending.has_proof(key) is (event in ("full", "partial", "changed"))
+        assert pending.has_proof(key) is (event in ("full", "partial", "changed", "held"))
         if ready:
             assert _record(owner, key)["view"]["status"] == "moving"
 
