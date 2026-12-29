@@ -448,6 +448,7 @@ def display_rows(update):
         note("retry_or_expired")
         return
     fresh = rows.intake.accepted_snapshot
+    partial_cache = False
     if fresh:
         if (receipt.statuses is not rows.intake.rows or state.latest is None
                 or state.latest.statuses is not receipt.statuses or state.latest.staged_display is not receipt.staged_display):
@@ -457,7 +458,14 @@ def display_rows(update):
         refreshing = rows.intake.source in ("cached_inflight", "inflight_empty") and state.latest is None
         standing = (receipt.complete and rows.intake.source in ("cached_idle", "cached_retry")
                     and state.latest is receipt)
-        if (not (refreshing or standing) or len(rows.intake.rows) != len(receipt.statuses)
+        # Intake copies partial receipts to attach unobserved rows.
+        # Match the original worker result before renewing a retired row.
+        partial_cache = (
+            not receipt.complete and rows.intake.source == "cached_retry"
+            and state.latest is not None and state.latest.census is receipt.census
+            and state.latest.statuses is receipt.statuses and state.latest.staged_display is receipt.staged_display
+        )
+        if (not (refreshing or standing or partial_cache) or len(rows.intake.rows) != len(receipt.statuses)
                 or any(a is not b for a, b in zip(rows.intake.rows, receipt.statuses))):
             note("cached_binding_changed")
             return
@@ -475,7 +483,19 @@ def display_rows(update):
         if _running_slots(writer, rows.filtered, complete=receipt.complete) != stage.slots:
             note("slots_changed", key)
             continue
-        if not receipt.complete:
+        # After a complete census retires the job, the next partial
+        # poll has no running row to retain as unobserved. It may renew
+        # that preview only with a fresh check of the same closed inode
+        # and a still-current retirement, never establish retirement.
+        renewing = (
+            not receipt.complete and key in controller._pending_completions
+            and not any(row.file_id == key for row in receipt.unobserved)
+            and not any(row.file_id == key for row in rows.consumed)
+        )
+        if not receipt.complete and not renewing:
+            if partial_cache:
+                note("cached_binding_changed", key)
+                continue
             omitted = [row for row in receipt.unobserved if row.file_id == key]
             if (len(omitted) != 1 or omitted[0].id != writer.job or omitted[0].type is not TransferKind.SEGMENTED
                     or omitted[0].state is not TransferStatus.State.RUNNING
@@ -488,13 +508,17 @@ def display_rows(update):
             note("root_missing", key)
             continue
         old, new = model.get_file(key), candidate.get_file(key)
-        if receipt.complete:
+        if renewing and not old.final_move_pending:
+            note("retirement_unverified", key)
+            continue
+        if receipt.complete or renewing:
             # Require actual retirement by a current native census. A
             # cached turn may maintain an existing view but never start it.
             if builder.get_lftp_status(key) is not None:
                 note("still_consumed", key)
                 continue
-            if fresh and update.retired_publication(new, (writer.job, TransferKind.SEGMENTED.value)) is None:
+            if (fresh and receipt.complete
+                    and update.retired_publication(new, (writer.job, TransferKind.SEGMENTED.value)) is None):
                 note("retirement_unverified", key)
                 continue
         remote, local = update.source_roots(new)
@@ -526,7 +550,7 @@ def display_rows(update):
         if not builder.has_verified_pending_regular_source(key, stage.leaf):
             note("source_unverified", key)
             continue
-        if blocker := _display_blocker(controller, writer, old, retired=receipt.complete):
+        if blocker := _display_blocker(controller, writer, old, retired=receipt.complete or renewing):
             note(blocker, key)
             continue
         custody = builder.active_staging_custody(key)

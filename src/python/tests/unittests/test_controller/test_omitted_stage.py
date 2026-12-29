@@ -35,6 +35,7 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _con
     "entry_missing", "entry_disabled", "entry_broken", "complete_entry_open", "complete_entry_other",
     "complete_closed", "complete_late_sidecar", "complete_held", "complete_replacement",
     "complete_after_omission", "complete_later_reset", "complete_overlay", "complete_sibling",
+    "complete_partial_rebuild", "complete_partial_replace", "complete_partial_new_job",
     "complete_then_partial", "complete_process_changed", "complete_stale", "complete_invalid_census",
 ])
 def test_native_omission_needs_verified_closed_stage(tmp_path, case):
@@ -305,6 +306,33 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 state.begin_poll(asynchronous=True)
                 _turn(owner)
             assert _record(owner, key)["view"]["status"] == "moving"
+            if case.startswith("partial_"):
+                if case == "partial_replace":
+                    stage.rename(stage.with_suffix(".old"))
+                    shutil.copy2(source, stage)
+                    assert stage.stat().st_ino != witness[1]
+                if case == "partial_new_job":
+                    new_job = _running(2, 11)
+                    new_job.id = 44
+                    peers.append(new_job)
+                owner._Controller__model_builder.request_rebuild()
+                renewal = publish(peers, False, active_scan=False)
+                assert not renewal.complete and not state.adopted.unobserved
+                if case != "partial_rebuild":
+                    assert not renewal.staged_display and _record(owner, key)["view"]["status"] != "moving"
+                    return
+                assert len(renewal.staged_display) == 1
+                assert pending.record(key).job == (b.id, "pget") and not pending.has_proof(key)
+                assert stage.exists() and _record(owner, key)["view"]["status"] == "moving"
+                adopted = state.adopted
+                owner._Controller__model_builder.request_rebuild()
+                owner.process()
+                assert state.adopted is adopted and runtime.status_future is None
+                assert _record(owner, key)["view"]["status"] == "moving"
+                with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
+                    state.begin_poll(asynchronous=True)
+                    _turn(owner)
+                assert _record(owner, key)["view"]["status"] == "moving"
             if case == "then_partial":
                 publish(peers, False, active_scan=False)
                 assert _record(owner, key)["view"]["status"] == "moving"
