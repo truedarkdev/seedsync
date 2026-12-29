@@ -416,9 +416,9 @@ class ModelReadSources:
 class ModelReads:
     """Own consistent read snapshots and listener receipts across model replacement."""
 
-    def __init__(self, sources: ModelReadSources) -> None:
+    def __init__(self, sources: ModelReadSources, *, subscriptions=None) -> None:
         self._sources = sources
-        self._registrations = Lock()
+        self._registrations = Lock() if subscriptions is None else subscriptions
         self._subscriptions: dict[int, _Subscription] = {}
         self._summary_binding: tuple[ReferenceType[Model], int, ModelSummary] | None = None
 

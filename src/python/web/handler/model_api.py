@@ -34,6 +34,7 @@ from controller.controller import (
     ModelPageBusyError,
 )
 from controller import private_observation
+from controller.lock_observation import stream_delivery
 from controller.observed_lock import ObservedLock
 from controller.model_read_trace import SCAN_AUTHORITY_PROJECTION
 from model import VersionOnlyModelListener
@@ -942,7 +943,8 @@ class ModelApiHandler(IHandler):
             try:
                 if shutdown.is_stopping():
                     return
-                summary = self.__controller.get_model_summary_and_add_listener(listener)
+                with stream_delivery(self.__controller, "summary_register"):
+                    summary = self.__controller.get_model_summary_and_add_listener(listener)
                 subscribed = True
                 if shutdown.is_stopping():
                     return
@@ -956,7 +958,8 @@ class ModelApiHandler(IHandler):
                     # already the complete normalized recovery payload.
                     yield self.__sse("summary", "model-summary", summary, version if isinstance(version, int) else None)
                 while not shutdown.is_stopping():
-                    event = listener.take_next_event()
+                    with stream_delivery(self.__controller, "summary_dequeue"):
+                        event = listener.take_next_event()
                     # Taking an event can clear a concurrent shutdown wake.
                     if shutdown.is_stopping():
                         break
@@ -993,9 +996,10 @@ class ModelApiHandler(IHandler):
                         listener.wait_for_event(min(deadlines) - now)
             finally:
                 shutdown.unregister(listener.wake_event)
-                listener.close()
-                if subscribed:
-                    self.__controller.remove_model_listener(listener)
+                with stream_delivery(self.__controller, "summary_close"):
+                    listener.close()
+                    if subscribed:
+                        self.__controller.remove_model_listener(listener)
         return stream()
 
     def __handle_roots(self, path_pair_id: str) -> HTTPResponse:
@@ -1041,7 +1045,8 @@ class ModelApiHandler(IHandler):
         include_summary = bottle.request.query.get("summary") == "1"
         listener = ScopedModelListener(scope_id, include_summary)
         try:
-            with self.__scoped_stream_phase(trace_scoped_stream, "page_listener_snapshot", scope_id) as captured:
+            with (self.__scoped_stream_phase(trace_scoped_stream, "page_listener_snapshot", scope_id) as captured,
+                  stream_delivery(self.__controller, "scoped_register")):
                 page = self.__get_page(
                     scope_id, None, add_listener=listener, preserve_global_model_version=True,
                     preserve_stream_authority_projection=True,
@@ -1064,8 +1069,9 @@ class ModelApiHandler(IHandler):
         bottle.response.cache_control = "no-cache"
 
         def cleanup() -> None:
-            listener.close()
-            self.__controller.remove_model_listener(listener)
+            with stream_delivery(self.__controller, "scoped_close"):
+                listener.close()
+                self.__controller.remove_model_listener(listener)
 
         def stream() -> Generator[str, None, None]:
             generator_started_ns = self.__scoped_stream_capture_start(trace_scoped_stream)
@@ -1099,7 +1105,8 @@ class ModelApiHandler(IHandler):
                     )
                 while not shutdown.is_stopping():
                     if include_summary:
-                        summary_pending = listener.take_summary_request() or summary_pending
+                        with stream_delivery(self.__controller, "scoped_summary_request"):
+                            summary_pending = listener.take_summary_request() or summary_pending
                         if summary_pending and time.monotonic() >= next_summary_at and not shutdown.is_stopping():
                             snapshot = self.__controller.get_model_summary(
                                 max_age_seconds=self._SUMMARY_MIN_INTERVAL_SECONDS,
@@ -1109,7 +1116,8 @@ class ModelApiHandler(IHandler):
                             summary_pending = False
                             last_keepalive_at = time.monotonic()
                             next_summary_at = last_keepalive_at + self._SUMMARY_MIN_INTERVAL_SECONDS
-                    event = listener.take_next_event()
+                    with stream_delivery(self.__controller, "scoped_dequeue"):
+                        event = listener.take_next_event()
                     if shutdown.is_stopping():
                         break
                     if event is not None:

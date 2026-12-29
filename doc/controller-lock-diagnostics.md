@@ -91,12 +91,34 @@ a revision while the writer waits to notify a stream. The wait establishes
 delay to synchronous notification and subsequent work. Check consumer
 evidence separately for actual browser delivery. These are classes of
 per-stream mutexes. No stream identity, pair or subscriber is retained.
-The fixed `holds` map covers the eleven permanent locks only.
+The fixed `holds` map covers the twelve permanent locks only.
 Likewise, `scanner_admission_remote`, `scanner_admission_local`,
 `scanner_admission_active` and `scanner_admission_unknown` waits carry
 their own initial owner. A scanner can hold admission while starting
 a worker. Check the wait site to distinguish a blocking fingerprint
 update from a failed nonblocking proof check.
+
+## A delayed stream read
+
+Match `delivery_wait_sequences` to `waits[].sequence`. An ID also in
+`active_wait_sequences` is still waiting. These are server-side reads and
+cleanup operations. They retain `role=other` so they never count as a
+controller writer wait. Compare `delivery_phase` with the lock and site.
+
+| Phase | Meaning |
+| --- | --- |
+| `scoped_register`, `summary_register` | Initial subscription. The fixed `model_subscriptions` mutex protects registration receipts. Ordinary detached page reads bypass it. |
+| `scoped_dequeue`, `summary_dequeue`, `scoped_summary_request` | Reading coalesced notifications under an individual stream mutex. The same lock can block the writer in the opposite direction. |
+| `scoped_close`, `summary_close` | Listener cleanup. A slow close does not establish a delayed update. |
+
+A null phase means no recognized stream operation. The sequence list
+indexes retained blocking waits only, excluding probes. These records
+share the 64-entry other-caller history and can age out even while waiting.
+A dynamic stream mutex has no permanent watchdog registration. Inspect the
+waiter's and initial owner's overdue fields in a live sample. Registration
+holds also use the controller watchdog. A dequeue can find no pending
+event. No stream or payload identity is retained. The records cannot
+prove which browser received an event or when it drew the update.
 
 ## Coverage
 
@@ -104,11 +126,11 @@ update from a failed nonblocking proof check.
 | --- | --- |
 | Controller work state, model, command flow, persistence state and turn admission | Monitored holds and contention. A rejected concurrent turn or other probe contributes zero blocking time. |
 | Live model listener registry and download snapshot commit | Monitored as `model_listeners`. Detached builder models retain private locks. Listener callbacks run outside this registry lock. |
-| Scoped and summary SSE listeners | Writer waits on the per-stream callback mutex are measured separately from the registry. A callback for another scope can return without touching this lock. |
+| Scoped and summary SSE listeners | Writer and stream reader waits on the per-stream callback mutex are measured separately from the registry. A callback for another scope can return without touching this lock. |
 | Command queue, transfer settings, path refresh, move reservations | The command drain and configuration turn can block before the model update. The queue conditions share one mutex. Time asleep on a condition and the lifetime of a logical reservation are separate from lock ownership. |
 | Native status worker start fence | A submitted status request is linked by its submission stamp. Other commands, probes and shutdown do not acquire a status identity. |
 | Pair relocation reservations, download start registration, scan schedule and result queues, collision ownership, private frame capture and cleanup | Separate control paths. This view cannot measure waits on these mutexes. |
-| Model query registrations, lazy child guards, event internals and downstream consumers | Reader-side waits, network writes and browser work remain outside this measurement. Check model versions and consumer timing. |
+| Lazy child guards, stream shutdown registry, event internals and downstream consumers | Waiting for a notification, network writes and browser work remain outside this measurement. Check model versions and consumer timing. |
 
 A zero means no measured blocking in that covered interval on the monitored
 writer locks. It cannot rule out other serial work, asynchronous dependencies,

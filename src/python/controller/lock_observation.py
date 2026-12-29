@@ -48,10 +48,33 @@ def writer_turn(admission):
                 observer.note_gap()
 
 
-def writer_observer() -> LockObservations | None:
-    """A stream listener never owns a controller or a diagnostic registration."""
+_DELIVERY_PHASES = frozenset({
+    "scoped_register", "summary_register", "scoped_dequeue", "summary_dequeue",
+    "scoped_summary_request", "scoped_close", "summary_close",
+})
+
+
+@contextmanager
+def stream_delivery(controller, phase: str):
+    """Mark a synchronous read only. Never span a generator yield or event wait."""
+    previous = getattr(_current, "delivery", None)
+    delivery = None
+    with suppress(Exception):
+        observer = getattr(controller, "lock_observations", None)
+        if isinstance(observer, LockObservations) and type(phase) is str and phase in _DELIVERY_PHASES:
+            delivery = observer, phase
+    _current.delivery = delivery
+    try:
+        yield
+    finally:
+        _current.delivery = previous
+
+
+def callback_observer() -> LockObservations | None:
+    """No listener registration or reference is retained for dynamic mutexes."""
     turn = getattr(_current, "turn", None)
-    return turn.observer if turn is not None else None
+    delivery = getattr(_current, "delivery", None)
+    return turn.observer if turn is not None else delivery[0] if delivery is not None else None
 
 
 def accepted_poll(generation: int, accepted_ns: int) -> None:
@@ -104,6 +127,7 @@ class _Wait:
     turn: _Turn | None
     started: int
     submitted: int | None = None
+    delivery_phase: str | None = None
     result: tuple[int, str] | None = None
 
 
@@ -223,6 +247,10 @@ class LockObservations:
                 if (name == "status_start" and status is not None and status[0] is self
                         and status[1] == generation):
                     wait.submitted = status[2]
+                delivery = getattr(_current, "delivery", None)
+                if (delivery is not None and delivery[0] is self and turn is None and wait.submitted is None
+                        and name in ("model_subscriptions", "model_listeners", "model", "sse_scoped", "sse_summary")):
+                    wait.delivery_phase = delivery[1]
                 if not blocking:
                     wait.result = (wait.started, "probe")
                 (self._progress_waits if turn is not None or wait.submitted is not None else self._waits).append(wait)
@@ -259,7 +287,7 @@ class LockObservations:
                 bystanders.append(span)
             rows.append(dict(
                 role="status_worker" if wait.submitted is not None else "writer" if writer else "other",
-                submitted_ns=_stamp(wait.submitted),
+                submitted_ns=_stamp(wait.submitted), delivery_phase=wait.delivery_phase,
                 sequence=wait.sequence, lock=wait.name, site=_site(wait.site), waiter=wait.thread,
                 initial_owner=_owner(wait.owner, now, limit), start_ns=str(wait.started), end_ns=_stamp(end),
                 result=result, wait_us=elapsed // 1000, overdue=elapsed >= limit,
@@ -341,6 +369,8 @@ class LockObservations:
             worker_covered_from_ns=str(progress_floor), other_covered_from_ns=str(other_floor),
             covered_from_ns=str(floor), last_gap_ns=_stamp(self._missed or None),
             holds={name: _owner(hold, now, limit) for name, hold in active.items()},
+            delivery_wait_sequences=[row["sequence"] for row in rows
+                                     if row["delivery_phase"] is not None and row["result"] != "probe"],
             active_wait_sequences=[row["sequence"] for row in rows if row["result"] == "waiting"],
             waits=rows, progress=progress,
         )

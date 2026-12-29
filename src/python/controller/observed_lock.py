@@ -8,7 +8,7 @@ from threading import Condition, Event, Lock, RLock, Thread, get_ident, local
 from time import monotonic_ns
 
 from .lock_diagnostics import owner_location
-from .lock_observation import LockObservations, writer_observer
+from .lock_observation import LockObservations, callback_observer
 
 
 HOLD_LIMIT_NS = 1_000_000_000
@@ -92,7 +92,7 @@ class ObservedLock:
             )
             wait = None
             with suppress(Exception):
-                observer = writer_observer() if self._writer_callback else self.observations
+                observer = callback_observer() if self._writer_callback else self.observations
                 if observer is not None:
                     wait = observer.start(self.name, site, owner, blocking and timeout != 0)
             if not blocking:

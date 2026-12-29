@@ -469,14 +469,16 @@ class Controller:
         # Lock for the model. Listeners may re-enter controller model access
         # while the model updater is mutating the model, so this must be reentrant.
         self.__model_lock = ObservedLock("model", self.logger, reentrant=True)
-        self.__bind_model_reads()
+        subscriptions = ObservedLock("model_subscriptions", self.logger)
+        self.__bind_model_reads(subscriptions)
         self.__persist_state_lock = persist.state_lock_for_monitor(self.logger)
         refresh = ObservedLock("path_refresh", self.logger)
         settings = ObservedLock("transfer_settings", self.logger)
         moves = ObservedLock("move_reservations", self.logger)
         self.__lock_monitor = ControllerLockMonitor(
             (self.__work_state_lock, self.__model_lock, listeners_lock, self.__command_flow_lock,
-             self.__persist_state_lock, self.decisions.admission, refresh, settings, moves, queue_lock, status_start),
+             self.__persist_state_lock, self.decisions.admission, refresh, settings, moves, queue_lock, status_start,
+             subscriptions),
             getattr(context, "performance_diagnostics", None),
         )
         self.lock_observations = self.__lock_monitor.observations
@@ -1509,7 +1511,7 @@ class Controller:
             ),
         ).close()
 
-    def __bind_model_reads(self) -> None:
+    def __bind_model_reads(self, subscriptions: ObservedLock | None = None) -> None:
         reads = ModelReads(ModelReadSources(
             lambda: ModelReadAccess(self.__model_lock, lambda: self.__model),
             lambda: getattr(self, "_Controller__model_builder", None),
@@ -1518,7 +1520,7 @@ class Controller:
             lambda: scan_read(self, "snapshot", "_Controller__scan_authority_snapshot", {}),
             lambda: getattr(getattr(self, "_Controller__context", None), "breadcrumb_trace", None),
             lambda: getattr(getattr(self, "_Controller__context", None), "performance_diagnostics", None),
-        ))
+        ), subscriptions=subscriptions)
         self._get_model_root_references = reads.root_references
         self.get_model_files = reads.get_model_files
         self.get_model_files_and_add_listener = reads.get_model_files_and_add_listener
