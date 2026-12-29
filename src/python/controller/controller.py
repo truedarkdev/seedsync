@@ -60,7 +60,7 @@ from .placement_commands import (
 from .placement_observation import _MoveMutationTracker as _MoveMutationTracker
 from .stage_execution import StageCollision, StageExecution, StageReports, StageScans
 from .queue_admission import (
-    ChildQueueGuard, QueueGuard, QueuePublication, QUEUE_ADMISSION_CHANGED,
+    ChildQueueGuard, QueueGuard, QueuePublication, QUEUE_ADMISSION_CHANGED, RootQueueGuard,
     QueueStagingAuthority as _QueueStagingAuthority, freeze_staging_queue, StagingPlan,
     StagingQueueGuard,
 )
@@ -757,6 +757,7 @@ class Controller:
             # The backend can report this job while its old journal is being
             # reset. Fence the previous job before accepting those reports.
             previous_epoch = self.__progress_publication_epoch
+            replacing_read = isinstance(publication, RootQueueGuard) and self.__lftp_owner.status_future is not None
             publication.begin_lifecycle(
                 operation_sequence, persist=self.__persist, epochs=self.transfer_lifecycle.epochs,
                 visibility=self._final_moves, trace=self.queue_events.trace(), flow=self.events.flow,
@@ -765,6 +766,11 @@ class Controller:
                 ),
                 publish_visibility=self.final_publication.sync_markers,
             )
+            if (replacing_read and operation_sequence is not None and not self.__model_builder.has_changes()
+                    and self.__active_scan_process.has_pending_results()):
+                self._lftp_status.queue_refresh = (
+                    publication.file.file_id, operation_sequence, self.__progress_publication_epoch,
+                )
             if isinstance(self.__updater, ModelUpdater):
                 self.__updater.carry_queue_checkpoints(publication.file, previous_epoch)
 
@@ -1002,7 +1008,8 @@ class Controller:
         )
         self._get_lftp_status_snapshot = status.poll_snapshot
         self.__start_peer_poll = lambda: (
-            (bool(self._pending_completions) or self._lftp_status.render_overrun is not None)
+            (bool(self._pending_completions) or self._lftp_status.render_overrun is not None
+             or self._lftp_status.queue_refresh is not None)
             and not self._path_pair_refresh.requested
             and status.start_peer_poll(
                 self._pending_completions, self.__is_explicitly_stopped, self.__pending_queues,

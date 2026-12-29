@@ -116,6 +116,24 @@ class TransferStatusRuntime:
                 or owner.status_future is not None or state.retry_active or not state.rows):
             return False
         now, epoch = datetime.now(), self._publication.epoch()
+        if state.queue_refresh is not None:
+            # Confirmation fenced the pre-Queue read. Give its replacement
+            # the existing single handoff before rebuilding cached peers.
+            # Only normal intake can harvest it or establish membership.
+            key, sequence, generation = state.queue_refresh
+            dispatch = queued.get(key)
+            if (generation != epoch or pending or not recovered or not visible
+                    or state.next_poll_at is not None or state.expires_at is None or now >= state.expires_at
+                    or dispatch is None or not dispatch.acknowledged or not dispatch.submission_started
+                    or dispatch.operation_sequence != sequence or not queued.owns(key, dispatch)
+                    or dispatch.job is not None or dispatch.queue_guard is not None
+                    or dispatch.child_source is not None or dispatch.is_dir or not dispatch.path_pair_id
+                    or stopped(dispatch.name, dispatch.path_pair_id)
+                    or any(not pair or not name or "/" in name or stopped(name, pair)
+                           or (name, pair) == (dispatch.name, dispatch.path_pair_id) for name, pair, _ in visible)):
+                return False
+            self.poll_snapshot()
+            return owner.status_future is not None
         receipt = state.origin(epoch)
         if (receipt is None or receipt is not state.latest or not receipt.complete or receipt.unobserved
                 or state.expires_at is None or now >= state.expires_at or state.healthy_lease != (state.expires_at, epoch)
