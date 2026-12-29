@@ -9,8 +9,69 @@ from unittest.mock import patch
 import pytest
 
 from system import SystemScanner
+from controller.scan.dispatch import scan_retired_roots
 from tests.unittests.test_controller.test_scan.test_move_inventory import _summary
 from tests.unittests.test_controller.test_scan.test_partial_coverage import _controller, _denied, _during_local_scan
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("blocked", [None, ".hidden", "visible"])
+def test_obsolete_manifest_cannot_release_a_newer_placement(tmp_path, blocked, caplog):
+    with _controller(tmp_path, tmp_path / "out") as (controller, scan):
+        final = tmp_path / "out" / "one"
+        stage = tmp_path / "one" / "stage"
+        local = controller._Controller__local_scan_process
+        updater = controller._Controller__updater
+        (final / "first").write_bytes(b"first")
+        (final / "hold").mkdir()
+        (stage / "transfer").write_bytes(b"payload")
+        entered, release = Event(), Event()
+        read = SystemScanner.scan_single_if_present
+
+        def between_roots(scanner, name):
+            if name == "hold" and not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+            return read(scanner, name)
+
+        with _denied(final / blocked if blocked else tmp_path / "outside"):
+            scan()
+            progress = controller.scans.evidence().progressive
+            scan_retired_roots(local, [("first", "one", None)])
+            with patch.object(SystemScanner, "scan_single_if_present", between_roots), ThreadPoolExecutor(1) as pool:
+                work = pool.submit(local.run_loop)
+                try:
+                    assert entered.wait(2)
+                    controller.process()
+                    old = local.generation
+                    scan_retired_roots(local, [("transfer", "one", None)])
+                    local.join(2)
+                    assert not local.is_alive() and local.generation == old + 1
+                    controller.process()
+                    token = updater.begin_final_move_local_root_invalidation("transfer", "one", local.generation)
+                    assert token is not None
+                    (stage / "transfer").rename(final / "transfer")
+                    updater.finish_final_move_local_root_invalidation("transfer", "one", token, True, datetime.now())
+                    local.force_scan("one", caller="final_move")
+                finally:
+                    release.set()
+                work.result(3)
+            assert not local.has_pending_results()
+            controller.process()
+            assert progress.has_root_move_invalidation("one", "transfer")
+            assert controller.scans.observation("local", "one", "transfer") is None
+            assert controller.scans.reconciled("two")
+            local.run_loop()
+            controller.process()
+            assert local.generation == old + 2
+            assert not progress.has_root_move_invalidation("one", "transfer")
+            assert _summary(controller) == ("up_to_date", 2, 12)
+            assert controller.scans.reconciled("one") == (blocked is None)
+            if blocked:
+                assert controller.scans.observation("local", "one", blocked) is None
+                assert progress.access_denied("one", blocked)
+            assert not controller._Controller__lftp.queue.called
+            assert "Failed to scan local path" not in caplog.text
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")

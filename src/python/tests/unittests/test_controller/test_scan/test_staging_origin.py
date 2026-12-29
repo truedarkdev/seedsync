@@ -1,6 +1,7 @@
 """Verify missing Stage evidence through the progressive producer and durable reader."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
 from unittest.mock import Mock, patch
 
@@ -13,6 +14,148 @@ from controller.scan.execution import execute_scan
 from model import ModelFile
 from system import SystemScanner
 from tests.unittests.test_controller.test_scan.test_partial_coverage import _during_local_scan
+
+
+@pytest.mark.parametrize("event", [
+    "manifest", "between", "other_pair", "revisit", "queued", "missing", "base_missing", "replaced",
+    "io_error", "inflight_error", "new_failure", "other_caller", "multi",
+])
+def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, event, caplog, monkeypatch):
+    final = tmp_path / "one"
+    stage = final / "incomplete"
+    scanners = []
+    for pair in ("one", "two"):
+        folder = tmp_path / pair
+        (folder / "incomplete").mkdir(parents=True)
+        scanners.append(LocalScanner(str(folder), True, staging_path=str(folder / "incomplete"), path_pair_id=pair))
+    (final / "first").mkdir()
+    (final / "hold").write_bytes(b"held")
+    if event == "between":
+        managed = final / "first" / "managed"
+        managed.mkdir()
+        marker_id = ModelFile.build_file_id("archive.zip", "one")
+        (managed / ".seedsync-extract.json").write_text(json.dumps({
+            "schema_version": 1, "archive_name": "archive.zip", "archive_file_id": marker_id,
+            "path_pair_id": "one", "extracted_at": "2026-01-01T00:00:00",
+        }))
+    (tmp_path / "two" / "peer").write_bytes(b"other")
+    temp = stage / "transfer.lftp"
+    temp.write_bytes(b"partial")
+    trace = Mock()
+    trace.is_effectively_enabled.return_value = event != "manifest"
+    process = ScannerProcess(MultiPathLocalScanner(scanners), 0, False, source="local", breadcrumb_trace=trace)
+    process.run_init()
+    blocked, resume = Event(), Event()
+    visits, old = [], []
+    list_names, read = SystemScanner.root_names, SystemScanner.scan_single_if_present
+
+    def manifest(scanner, *args, **kwargs):
+        names = list_names(scanner, *args, **kwargs)
+        if scanner.path_to_scan == str(stage) and not old:
+            old.append(current_thread())
+            if event == "manifest":
+                blocked.set()
+                assert resume.wait(5)
+        return names
+
+    def observe(scanner, name):
+        if current_thread() in old:
+            visits.append(name)
+            if name == "hold" and event != "manifest":
+                blocked.set()
+                assert resume.wait(5)
+                if event == "inflight_error":
+                    raise OSError(5, "in-flight read failed")
+            if name == "transfer" and event == "io_error":
+                raise OSError(5, "read failed")
+        elif event == "new_failure" and name == "transfer":
+            raise OSError(5, "successor read failed")
+        return read(scanner, name)
+
+    monkeypatch.setattr(SystemScanner, "root_names", manifest)
+    monkeypatch.setattr(SystemScanner, "scan_single_if_present", observe)
+    try:
+        if event == "other_caller":
+            process.force_scan("one", caller="final_move", first=("first",))
+        else:
+            scan_retired_roots(process, [("first", "one", None)])
+        if event == "multi":
+            process.force_scan("two", caller="transfer_retirement")
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(process.run_loop)
+            try:
+                assert blocked.wait(2)
+                generation = process.generation
+                assert generation == 1
+                if event in ("base_missing", "replaced"):
+                    stage.rename(tmp_path / "displaced")
+                    if event == "replaced":
+                        stage.mkdir()
+                elif event == "missing":
+                    temp.unlink()
+                elif event not in ("io_error", "multi", "other_caller"):
+                    temp.rename(final / "transfer")
+                if event in ("manifest", "between", "inflight_error", "new_failure", "multi", "other_caller"):
+                    scan_retired_roots(process, [("transfer", "one", None)])
+                elif event == "other_pair":
+                    scan_retired_roots(process, [("peer", "two", None)])
+                elif event == "revisit":
+                    process.revisit_after_child("one", "first", generation, 1)
+                elif event == "queued":
+                    process.force_scan("one", caller="final_move")
+                process.join(2)
+                assert not process.is_alive()
+            finally:
+                resume.set()
+            future.result(timeout=3)
+        results = process.pop_results()
+        original = [row for row in results if row.generation == generation]
+        later = [row for row in results if row.generation > generation]
+        visits_missing = [call.args[2] for call in trace.record.call_args_list if call.args[1] == "staging_visit_missing"]
+        assert process.generation == (2 if later else 1)
+        if event in ("manifest", "between", "new_failure"):
+            assert "transfer" not in visits
+            assert not visits_missing
+            assert not any(row.failed or row.completed_path_pair_ids or row.is_scan_final for row in original)
+            assert bool(original) == (event != "manifest")
+            assert later[-1].generation == 2 and later[-1].scanned_path_pair_ids == {"one"}
+            if event == "new_failure":
+                assert later[-1].failed and not later[-1].completed_path_pair_ids
+                assert "Failed to scan local path" in caplog.text
+            else:
+                assert not later[-1].failed and later[-1].completed_path_pair_ids == {"one"}
+                assert {row.name for row in later[-1].files} == {"first", "hold", "transfer"}
+                assert not any(row.is_staging for row in later[-1].files)
+                assert "Failed to scan local path" not in caplog.text
+                assert "Local scanner missing root" not in caplog.text
+            assert process.root_scan_authority_snapshot("one")[1:] == (2, 2)
+            if event == "between":
+                assert later[-1].managed_extract_file_ids == [marker_id]
+                process.force_scan("two", caller="final_move")
+                process.run_loop()
+                unrelated = process.pop_latest_result()
+                assert unrelated.scanned_path_pair_ids == {"two"}
+                assert not unrelated.managed_extract_file_ids
+        elif event in ("multi", "other_caller"):
+            assert "transfer" in visits and original[-1].is_scan_final
+            assert original[-1].completed_path_pair_ids == ({"one", "two"} if event == "multi" else {"one"})
+        else:
+            assert original[-1].failed and not original[-1].completed_path_pair_ids
+            assert "Failed to scan local path" in caplog.text
+            if event == "other_pair":
+                assert process.root_scan_authority_snapshot("one")[1:] == (2, 1)
+                assert later[-1].completed_path_pair_ids == {"two"}
+            if event in ("queued", "other_pair", "revisit"):
+                visit, = visits_missing
+                assert visit["trigger"] == "transfer_retirement" and not visit["preferred"]
+                assert visit["listed_temporary"] and not visit["listed_final"] and visit["final_now"] == "file"
+                assert visit["operation"] == "temporary_stat" and visit["stage_base"] == "same"
+        assert "Selected Local scan failed" not in caplog.text
+    finally:
+        resume.set()
+        process.terminate()
+        process.join(3)
+        process.close_queues()
 
 
 @pytest.mark.parametrize("event", [

@@ -159,8 +159,11 @@ class ScanSchedule:
             return sorted(names, key=rank)
         return sorted(names, key=lambda name: name not in first) if first else names
 
+    def admitted_caller(self, pair: str | None) -> str:
+        return self._admitted_callers.get(pair, self._admitted_callers.get(None, "periodic"))
+
     def visit_origin(self, pair: str | None, name: str) -> tuple[str, bool]:
-        caller = self._admitted_callers.get(pair, self._admitted_callers.get(None, "periodic"))
+        caller = self.admitted_caller(pair)
         return caller, name in self._first_roots.get(pair, ()) or name in self._settling.get(pair, ())
 
     def _take_priority(self) -> set[str]:

@@ -60,7 +60,12 @@ def force_scan_with_caller(process: object, *args: object, caller: str) -> None:
 
 
 class _SupersededRetirementScan(Exception):
-    """Unwind an isolated reader whose remaining rows cannot be published."""
+    """Unwind a single-pair reader whose remaining rows cannot be published."""
+
+
+def _retirement_boundary(result: ScannerResult) -> bool:
+    return (result.is_progress and not result.failed and not result.is_scan_final
+            and not result.completed_path_pair_ids)
 
 
 class _ScannerQueueReleaseMarker:
@@ -724,8 +729,7 @@ class ScannerProcess:
                 waiting = set(roots)
 
                 def publish(result: ScannerResult) -> None:
-                    boundary = (caller == "transfer-retirement" and result.is_progress and not result.failed
-                                and not result.is_scan_final and not result.completed_path_pair_ids)
+                    boundary = caller == "transfer-retirement" and _retirement_boundary(result)
                     if not self.__terminate_event.is_set() and self.__local_scan_current(
                             pair, generation, stop_retirement=boundary):
                         self.__publish_result(result)
@@ -770,14 +774,34 @@ class ScannerProcess:
             # Display only. Placement still consumes a successful queued result.
             self.__published_probes = (generation, proofs)
 
+        publish = self.__publish_result
+        if (self.source in (None, "local") and scan_target_path_pair_ids and len(scan_target_path_pair_ids) == 1
+                and self.__scan_target_queue is not None):
+            pair, = scan_target_path_pair_ids
+            if self.__scan_target_queue.admitted_caller(pair) == "transfer_retirement":
+                def publish_retirement(result: ScannerResult) -> None:
+                    # The ordinary reader can also be overtaken by a selected
+                    # scan of this whole pair. Never discard an in-flight error.
+                    if (result.producer == "local" and result.scanned_path_pair_ids == {pair}
+                            and _retirement_boundary(result)):
+                        self.__local_scan_current(pair, generation, stop_retirement=True)
+                    self.__publish_result(result)
+
+                publish = publish_retirement
+
         if isinstance(self.__scanner, _ActiveProbes):
             self.__scanner.probe_ready = preview
         try:
             result = execute_scan(
-                self.__scanner, self.__publish_result, scan_target_path_pair_ids=scan_target_path_pair_ids,
+                self.__scanner, publish, scan_target_path_pair_ids=scan_target_path_pair_ids,
                 generation=generation, session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
                 flow_id=flow_id,
             )
+        except _SupersededRetirementScan:
+            # Aggregation normally drains these even on failure. The inline
+            # scanner is reused and its next scan may cover a different pair.
+            self.__scanner.pop_managed_extract_file_ids()
+            result = None
         except BaseException:
             self.__published_probes = None
             raise
@@ -786,6 +810,9 @@ class ScannerProcess:
                 self.__scanner.probe_ready = None
             self.__inline_scan_active.clear()
             self.__inline_scan_target_path_pair_ids = None
+        if result is None:
+            self.__finish_scan(timestamp_start, scan_target_path_pair_ids)
+            return
         if result.failed and not result.only_local_skips:
             error_message = result.error_message
             if error_message != self.__last_recoverable_error_message:
