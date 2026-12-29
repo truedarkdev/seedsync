@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from functools import partial
+import gc
 import json
 from threading import Event
 from unittest.mock import MagicMock
@@ -21,7 +22,7 @@ from web import WebAppBuilder
 
 @pytest.mark.parametrize("mode", [
     "enabled", "disabled", "broken", "complete", "mismatch", "during_build", "stamp_error",
-    "costs", "costs_error", "costs_disabled",
+    "costs", "costs_error", "costs_disabled", "costs_gc", "costs_gc_error",
 ])
 def test_poll_observation(tmp_path, monkeypatch, mode):
     web = BaseTestWebApp()
@@ -97,10 +98,24 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
                     builder.request_rebuild()
                     with monkeypatch.context() as held:
                         held.setattr(builder, "build_model", finish)
+                        callbacks = tuple(gc.callbacks)
+                        if mode == "costs_gc":
+                            lookup = render_costs._Costs.start_lookup
+
+                            def collect_in_lookup(costs):
+                                lookup(costs)
+                                if not getattr(costs, "collected", False):
+                                    costs.collected = True
+                                    gc.collect(2)
+
+                            held.setattr(render_costs._Costs, "start_lookup", collect_in_lookup)
+                        if mode == "costs_gc_error":
+                            held.setattr(render_costs._Pauses, "split", MagicMock(side_effect=RuntimeError))
                         if mode in ("costs_disabled", "costs_error"):
                             unavailable = MagicMock(side_effect=RuntimeError("optional timer unavailable"))
                             held.setattr(render_costs, "thread_time_ns", unavailable)
                         owner.process()
+                        assert tuple(gc.callbacks) == callbacks
                     if mode in ("costs_disabled", "costs_error"):
                         assert unavailable.called is enabled
                     assert release.is_set() and callback.wait(2)
@@ -149,7 +164,7 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
                 fields = {k: v for k, v in event.items() if k.startswith("render_")}
                 if mode == "costs_error":
                     assert fields == {"render_detail": "unavailable"}
-                elif mode == "costs":
+                elif populated:
                     assert fields.pop("render_detail") == "complete"
                     assert all(type(v) is int and v >= 0 for v in fields.values())
                     assert fields["render_regular"] == 1 and fields["render_folder"] == 2
@@ -159,11 +174,30 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
                         assert all(f"render_{clock}_{p}_us" in fields for p in render_costs._PHASES)
                     elapsed = sum(fields["render_wall_" + p + "_us"] for p in render_costs._PHASES)
                     assert 0 < elapsed * 1000 <= int(event["cached_rendered_ns"]) - int(event["cached_start_ns"])
+                    pauses = event["cached_gc"]
+                    if mode == "costs_gc_error":
+                        assert pauses == {"status": "unavailable"}
+                    else:
+                        assert pauses["status"] == "complete"
+                        assert set(pauses["phases"]) == set(render_costs._PHASES)
+                        for phase, values in pauses["phases"].items():
+                            assert set(values) == {"count", "gen2", "wall_ns", "cpu_ns"}
+                            assert all(type(v) is int and v >= 0 for v in values.values())
+                            assert values["gen2"] <= values["count"]
+                            for clock in ("wall", "cpu"):
+                                assert values[clock + "_ns"] // 1000 <= fields[f"render_{clock}_{phase}_us"]
+                        if mode == "costs_gc":
+                            assert pauses["phases"]["lookup"]["gen2"] >= 1
+                            assert pauses["phases"]["lookup"]["cpu_ns"] > 0
             elif mode == "stamp_error":
                 assert "worker_return_ns" not in event and "harvest_ns" not in event
                 assert "render_detail" not in event
             else:
                 assert not any(key.startswith("render_") for key in event)
+            if mode == "during_build":
+                assert event["cached_gc"]["status"] == event["render_detail"] == "complete"
+            if event.get("render_detail") != "complete":
+                assert "cached_gc" not in event
             if mode == "complete":
                 assert event["absence"] and "reason" not in event
                 return

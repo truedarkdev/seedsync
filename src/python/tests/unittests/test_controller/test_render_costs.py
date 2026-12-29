@@ -1,10 +1,16 @@
 """Use the normal builder, with and without the first outstanding poll's timing."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import gc
+from types import SimpleNamespace
 from unittest.mock import patch
+import weakref
 
 import pytest
 
 from controller import ModelBuilder, render_costs
+from controller.peer_observation import observe_cached_build
 from lftp import LftpJobStatus
 from model import ModelDiffUtil, ModelFile
 from system import SystemFile
@@ -87,8 +93,76 @@ def test_cold_counts_follow_actual_invalidations_and_no_render_is_explicit():
 
 def test_failed_build_propagates_and_cannot_leave_a_profile_on_the_next_render():
     event = _event()
+    before = tuple(gc.callbacks)
     with pytest.raises(RuntimeError, match="required render"):
         with render_costs.measure(event):
+            observer = weakref.ref(gc.callbacks[-1])
             raise RuntimeError("required render")
     assert event == dict(_event(), render_detail="unavailable")
     assert render_costs.current() is None
+    assert tuple(gc.callbacks) == before and observer() is None
+
+
+def test_only_the_render_thread_contributes_and_nested_observation_cannot_double_count():
+    event, inner = _event(), _event()
+    before = tuple(gc.callbacks)
+    calls = []
+
+    def unrelated(action, info):
+        if action == "stop" and info["generation"] == 2:
+            calls.append(action)
+
+    with ThreadPoolExecutor(1) as pool, ExitStack() as cleanup:
+        with render_costs.measure(event):
+            render_costs.split("prepare")
+            gc.callbacks.append(unrelated)
+            cleanup.callback(gc.callbacks.remove, unrelated)
+            pool.submit(gc.collect, 2).result(5)
+            render_costs.split("lookup")
+            with render_costs.measure(inner):
+                assert len(gc.callbacks) == len(before) + 2
+                render_costs.split("prepare")
+                gc.collect(2)
+            render_costs.split("folder")
+        assert tuple(gc.callbacks) == (*before, unrelated)
+    assert calls == ["stop", "stop"]
+    assert inner["cached_gc"] == {"status": "unavailable"}
+    phases = event["cached_gc"]["phases"]
+    assert phases["folder"]["gen2"] == sum(row["gen2"] for row in phases.values()) == 1
+    assert phases["folder"]["cpu_ns"] > 0 and phases["folder"]["wall_ns"] > 0
+    assert phases["lookup"]["gen2"] == 0
+
+
+@pytest.mark.parametrize("failure", ["clock", "split", "registration"])
+def test_optional_collection_failure_preserves_phase_totals_and_other_callbacks(failure):
+    event = _event()
+    before = tuple(gc.callbacks)
+    with ExitStack() as stack:
+        if failure != "clock":
+            method = "__init__" if failure == "registration" else "split"
+            stack.enter_context(patch.object(render_costs._Pauses, method, side_effect=RuntimeError))
+        with render_costs.measure(event):
+            render_costs.split("prepare")
+            if failure == "clock":
+                with patch.object(render_costs, "thread_time_ns", side_effect=RuntimeError):
+                    gc.collect(0)
+            render_costs.split("paired")
+    assert tuple(gc.callbacks) == before
+    assert event["cached_gc"] == {"status": "unavailable"}
+    assert event["render_detail"] == "complete" and "render_cpu_paired_us" in event
+
+
+@pytest.mark.parametrize("generation", [None, 2])
+def test_disabled_or_reset_inflight_sampler_cannot_attach_a_collection_observer(generation):
+    timing = {"generation": 1}
+    controller = SimpleNamespace(
+        _lftp_status=SimpleNamespace(native_observation=timing),
+        _Controller__lftp_owner=SimpleNamespace(status_future=object()),
+        _Controller__context=SimpleNamespace(performance_diagnostics=SimpleNamespace(
+            observation_generation=lambda: generation)),
+    )
+    event = observe_cached_build(controller, "cached_inflight", "full", False)
+    assert event is None
+    before = tuple(gc.callbacks)
+    with render_costs.measure(event):
+        assert tuple(gc.callbacks) == before and render_costs.current() is None

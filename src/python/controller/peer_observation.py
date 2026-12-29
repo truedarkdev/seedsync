@@ -155,6 +155,11 @@ def observe_cached_build(controller: Controller, source: str, route: str, active
             return None
         timing["cached_builds"] = min(255, timing.get("cached_builds", 0) + 1)
         if timing["cached_builds"] == 1:
+            # The operator may have disabled or reset sampling since submission.
+            if route == "full":
+                generation = controller._Controller__context.performance_diagnostics.observation_generation()
+                if type(generation) is not int or generation != timing["generation"]:
+                    return None
             timing.update(cached_route=route, cached_active=active)
             native_poll.stamp(timing, "cached_start_ns")
             return timing
