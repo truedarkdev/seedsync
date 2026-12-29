@@ -32,7 +32,7 @@ from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
 from .pending_folder import FolderEvidence, MirrorRetirement, credit_moving_checkpoint, retains_activity, verified_active_mirror
 from .pending_folder import retain_queued_measurement
-from .regular_handoff import deferred_regular_row, project_regular_handoff, unchanged_stage
+from .regular_handoff import deferred_regular_row, project_regular_handoff, retains_unread_preview, unchanged_stage
 from .pending_completion_proof import (
     CompletionRoute,
 )
@@ -463,6 +463,12 @@ class CandidateDiff:
         return details
 
     def retain(self, change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile]) -> bool:
+        if (change == ModelDiff.Change.UPDATED and old_file is not None and new_file is not None
+                and old_file.final_move_pending and not old_file.is_dir and new_file.file_id not in self.omitted
+                and new_file.file_id not in self.moves.parked and new_file.file_id not in self.moves.recovering
+                and retains_unread_preview(old_file, new_file, self.candidate,
+                                           regular_authority(self.moves.controller, self.pending))):
+            return True
         # Preserve the committed terminal row until Local catches up.
         return (change == ModelDiff.Change.UPDATED and isinstance(old_file, ModelFile)
                 and isinstance(new_file, ModelFile) and new_file.file_id in self.candidate.folders.holds

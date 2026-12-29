@@ -2284,7 +2284,8 @@ class Controller:
                                  self._pair_work, self._collisions,
                                  self.__placement_blocks_command, self._has_active_collision_comparison,
                                  getattr(self, "_Controller__folder_writes", None), resets=resets,
-                                 link_reserved=links.blocks if links else None)
+                                 link_reserved=links.blocks if links else None,
+                                 pending_stage=self.__pending_regular_stage)
             retry = self.__retry_moves
             writes = self._folder_command_writes()
             census_current = self._retry_execution().census_current
@@ -2310,6 +2311,18 @@ class Controller:
                 ), supersede_copy=self._move_attempts.supersede, record_ingress=self.record_queue_ingress_phase,
                 dispatch=self.__dispatch_selected_command, join_proofs=self.__join_command_proofs,
             )
+
+    def __pending_regular_stage(self, command: ControllerCommand, file: ModelFile) -> bool:
+        pending = self._pending_completions
+        # Preserve the existing idempotent Queue acknowledgement only when
+        # Queue ownership still classifies this exact row as already active.
+        if (command.action is ControllerCommand.Action.QUEUE and file.state == ModelFile.State.DOWNLOADING
+                and file.file_id not in self.__pending_queues and not file.explicitly_stopped
+                and not owns_completion_publication(pending, self.__pending_completion_progress, file.file_id)):
+            return False
+        return (file.parent is None and not file.is_dir and pending.regular.protects_stage(file.file_id)
+                and pending.contains_scope(file.name, file.path_pair_id)
+                and not self.__is_explicitly_stopped(file.name, file.path_pair_id))
 
     def __placement_blocks_command(self, command: ControllerCommand, file: ModelFile) -> bool:
         return self.native_recovery.blocks_command(command, file) or pending_mirror_child(

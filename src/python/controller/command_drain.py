@@ -74,6 +74,7 @@ class CommandDrain(Generic[_FolderLaunch]):
     folder_writes: FolderWrites[_FolderLaunch, Command] | None = None
     resets: QueueResets | None = None
     link_reserved: Callable[[object], bool] | None = None
+    pending_stage: Callable[[Command, ModelFile], bool] | None = None
     file_ids: set[str] = field(default_factory=set, init=False)
     deferred: list[Command] = field(default_factory=list, init=False)
     stopped: set[str] = field(default_factory=set, init=False)
@@ -239,6 +240,12 @@ class CommandDrain(Generic[_FolderLaunch]):
                 continue
             file_id, pair_id = file.file_id, file.path_pair_id
             stop = action is Command.Action.STOP
+            if (not stop and action is not Command.Action.RETRY_MOVE and self.pending_stage is not None
+                    and self.pending_stage(command, file)):
+                # Refuse before a replay can supersede an existing move claim.
+                verb = action.name.replace("_", " ").title()
+                reject(command, f"Transfer is still pending or active; {verb} was rejected", 409, file)
+                continue
             if not stop and self.placement_busy(command, file):
                 if action is Command.Action.QUEUE and command.origin == "startup_recovery" and file.is_dir:
                     # An internal Queue has no caller to retry a 409. Join the

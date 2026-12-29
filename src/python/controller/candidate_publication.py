@@ -240,7 +240,9 @@ class CandidatePublication:
     def annotate_move(self, file: ModelFile, previous: ModelFile | None = None) -> None:
         self.folders.annotate(self.scan_wave, file, previous)
 
-    def retired_publication(self, file: ModelFile, identity: tuple[int, str]) -> ModelFile | None:
+    def retired_publication(
+            self, file: ModelFile, identity: tuple[int, str], *, renew_preview: bool = False,
+    ) -> ModelFile | None:
         """Only an intact, current poll can detach a previously published writer."""
         key, rows = file.file_id, self.transfer.rows
         controller = self.folders.controller
@@ -252,7 +254,10 @@ class CandidatePublication:
             return None
         state = controller._lftp_status
         census = state.origin(rows.epoch)
-        if (not rows.intake.accepted_snapshot
+        # A healthy cached census can maintain an existing verified preview,
+        # but cannot establish a retirement or start a preview.
+        standing = renew_preview and rows.intake.source in ("cached_retry", "cached_idle")
+        if (not (rows.intake.accepted_snapshot or standing)
                 or census is None or not census.complete or census is not state.latest
                 or census.statuses is not rows.intake.rows or census.unobserved
                 or not custody().census_current()
@@ -263,6 +268,7 @@ class CandidatePublication:
             return None
         published, job = self.folders.model.published_file_with_job_identity(key)
         if (published is None or published.state != ModelFile.State.DOWNLOADING
+                or (renew_preview and not published.final_move_pending)
                 or published.explicitly_stopped or (job is not None and job != identity)):
             return None
         return published

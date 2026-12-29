@@ -78,6 +78,7 @@ class RegularAuthority(NamedTuple):
 class _FirstObservation:
     deadline: float
     displayed: bool = False
+    preview: tuple[SystemFile, object, object, object] | None = None
 
 
 class PendingRegular:
@@ -89,6 +90,7 @@ class PendingRegular:
         self._checking: dict[str, _FirstObservation] = {}
         self._deferred_moves: set[str] = set()
         self._moving: dict[str, tuple[SystemFile, object]] = {}
+        self._verified_stage: set[str] = set()
         self._queued: set[str] = set()
         self._unsupported_links: set[str] = set()
         self._window = RegularProbeWindow()
@@ -104,6 +106,13 @@ class PendingRegular:
 
     def has_proof(self, file_id):
         return file_id in self._proofs
+
+    def protects_stage(self, key: str) -> bool:
+        """A missing or expired display probe cannot release a pending Stage owner."""
+        record = self.record(key)
+        return record is not None and regular_job_identity(record.job) is not None and (
+            key in self._checking or key in self._verified_stage
+        )
 
     def defer_move(self, file_id: str) -> None:
         """A deferred placement can retry on a new proof while Local is still busy."""
@@ -125,6 +134,7 @@ class PendingRegular:
             self._unsupported_links.add(record.file_id)
 
     def discard(self, file_id: str) -> None:
+        self._verified_stage.discard(file_id)
         self._moving.pop(file_id, None)
         self._deferred_moves.discard(file_id)
         self._unsupported_links.discard(file_id)
@@ -237,6 +247,9 @@ class PendingRegular:
 
     def bind_moving_stage(self, key: str, local: SystemFile | None, proof: dict[str, object]) -> None:
         """Remember which earlier Local checkpoint a verified Stage display superseded."""
+        # A session change invalidates display evidence. It does not settle
+        # the retired transfer or grant custody to an incoming command.
+        self._verified_stage.add(key)
         self._moving.pop(key, None)
         if (local is not None and not local.is_dir and local.is_staging and local.size > 0
                 and not (local.has_staging_collision or local.scan_incomplete or local.name_lossy)):
@@ -245,6 +258,19 @@ class PendingRegular:
     def matches_moving_stage(self, key: str, local: SystemFile | None, proof: dict[str, object]) -> bool:
         prior = self._moving.get(key)
         return prior is not None and prior[0] is local and prior[1] == proof["source_identity"]
+
+    def bind_preview(self, key: str, active: SystemFile, proof: dict[str, object], local_token: object) -> None:
+        check = self._checking.get(key)
+        if check is not None:
+            check.preview = active, proof["root"], proof["source_identity"], local_token
+
+    def matches_preview(self, key: str, active: SystemFile | None, proof: dict[str, object], local_token: object) -> bool:
+        check = self._checking.get(key)
+        if check is None or check.preview is None or monotonic() >= check.deadline:
+            return False
+        checkpoint, root, identity, baseline = check.preview
+        return (active is checkpoint and proof["root"] is root and proof["source_identity"] == identity
+                and (local_token is None or baseline == local_token))
 
     def _validate(
             self, file_id: str, authority: RegularAuthority, proof: dict[str, object] | None, generation: int,

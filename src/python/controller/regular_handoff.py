@@ -67,7 +67,13 @@ def deferred_regular_row(
         row.transferred_size = published.transferred_size
         row.display_size_total = row.display_transferred_size = row.remote_size
         row.final_move_pending = True
-        pending.bind_moving_stage(key, update.model_builder.get_local_source_root(key), proof)
+        local = update.model_builder.get_local_source_root(key)
+        pending.bind_moving_stage(key, local, proof)
+        if waiting and local is None and candidate.local_size == 0:
+            active = update.model_builder.get_active_source_root(key)
+            if active is not None and active.active_stat_witness == (*proof["source_identity"][:3], 1, "temporary_ctime"):
+                scans = controller._Controller__progressive_local_scan_state
+                pending.bind_preview(key, active, proof, scans.completed_pair_token(candidate.path_pair_id))
     elif terminal and (published.downloading_speed is not None or published.eta is not None or published.is_stoppable):
         # A complete-looking scan can predate retirement or be preallocated.
         # Until the fresh probe succeeds, preserve only the published bytes.
@@ -77,6 +83,40 @@ def deferred_regular_row(
     row.downloading_speed = row.eta = None
     row.is_stoppable = False
     return row
+
+
+def retains_unread_preview(
+        previous: ModelFile, candidate: ModelFile, update: CandidatePublication, authority: RegularAuthority,
+) -> bool:
+    """Keep the exact preview while the same Active scan is still reading peers."""
+    controller = update.folders.controller
+    pending = controller._pending_completions.regular
+    key, pair = candidate.file_id, candidate.path_pair_id
+    retired = pending.record(key)
+    if (retired is None or pair is None or candidate.parent is not None or previous.file_id != key
+            or previous.state != ModelFile.State.DOWNLOADING or not previous.complete_local_coverage
+            or previous.local_size != previous.remote_size or previous.explicitly_stopped
+            or previous.final_move_succeeded or previous.final_move_active or previous.is_dir
+            or candidate.state != ModelFile.State.DEFAULT or candidate.local_size != 0
+            or not candidate.local_present or candidate.is_dir or candidate.explicitly_stopped
+            or candidate.resume_checkpoint_present or candidate.final_move_succeeded
+            or not candidate.remote_present or candidate.remote_size != previous.remote_size
+            or candidate.remote_modified_timestamp != previous.remote_modified_timestamp
+            or update.choice.pair.build is not None or update.scan_wave.drain.active is not None
+            or update.model_builder.get_local_source_root(key) is not None
+            or update.local_source(key, candidate)[0] == "final"
+            or controller._Controller__is_explicitly_stopped(candidate.name, pair)
+            or update.retired_publication(candidate, retired.job, renew_preview=True) is None):
+        return False
+    scans = controller._Controller__progressive_local_scan_state
+    if (scans.failure_pending(pair, candidate.name) or scans.access_denied(pair, candidate.name)
+            or scans.has_root_move_invalidation(pair, candidate.name)):
+        return False
+    proof = pending.presentation_probe(key, authority, controller._Controller__active_scan_process)
+    builder = update.model_builder
+    return (proof is not None and pending.matches_preview(
+                key, builder.get_active_source_root(key), proof, scans.completed_pair_token(pair))
+            and builder.has_verified_pending_regular_source(key, proof["root"]) is True)
 
 
 def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
