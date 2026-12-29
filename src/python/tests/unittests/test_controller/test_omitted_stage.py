@@ -1,6 +1,7 @@
 """A native poll can keep an omitted owner while its staged inode has closed."""
 
 from contextlib import ExitStack, nullcontext
+from datetime import datetime
 import os
 import shutil
 import sys
@@ -171,7 +172,11 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                     transport = patch.object(Lftp, "poll_transfers", return_value=TransferPoll(rows, True, True))
             else:
                 transport = patch.object(Lftp, "poll_transfers", return_value=TransferPoll(rows, True, complete))
-            with transport:
+            # Each call supplies exactly one response. A slow render must
+            # not prefetch that response a second time before we select
+            # the next one. Keep the real worker and lease expiry intact.
+            with transport, patch("controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.max):
+                assert runtime.status_future is None
                 assert owner._get_lftp_status_snapshot() is None
                 future = runtime.status_future
                 assert future is not None
@@ -194,6 +199,7 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                     owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
                 state.next_poll_at = None
                 owner.process()
+            assert runtime.status_future is None
             assert state.adopted is not None and state.adopted.complete == complete
             return reply
 
