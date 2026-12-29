@@ -21,7 +21,7 @@ from tests.unittests.test_controller.test_regular_rebuild_counters import _frame
 from web.handler.model_api import ModelApiHandler
 
 
-def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=False, single=False):
+def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=False, single=False, initial=None):
     rows = [("one", "other.bin"), (pair, "second.bin")]
     if single:
         rows.pop()
@@ -36,11 +36,14 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         reply = _submit(controller, Controller.Command.Action.QUEUE, key)
         _drive(controller, lambda: reply)
         assert reply == ["ok"]
-    for p, n in rows:
-        stage = root / p / "stage" / n
-        stage.write_bytes(b"x" * 20)
-        stage.with_name(n + ".lftp-pget-status").write_bytes(b"size=100\n0.pos=20\n")
-    controller._Controller__local_scan_process.run_loop()
+    if initial is None:
+        for p, n in rows:
+            stage = root / p / "stage" / n
+            stage.write_bytes(b"x" * 20)
+            stage.with_name(n + ".lftp-pget-status").write_bytes(b"size=100\n0.pos=20\n")
+        controller._Controller__local_scan_process.run_loop()
+    else:
+        initial(rows)
     backend, command = _frame(controller, root, pair)
     if single:
         lines = command.return_value.splitlines(keepends=True)
@@ -1321,3 +1324,110 @@ def test_cached_active_scan_preserves_a_newer_regular_measurement(tmp_path, pair
         finally:
             release.set()
             stream.close()
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("case", [
+    "zero", "mixed", "positive", "rescan", "inode", "session", "epoch", "replacement", "reset", "changed_stage",
+    "expired", "unready", "new_scan_during_publication",
+])
+def test_ready_on_initial_sidecar(tmp_path, pair, case):
+    from common import Constants
+
+    with _downloads(tmp_path) as controller:
+        model = controller._Controller__model
+        active = controller._Controller__active_scanner
+        controller._Controller__context.config.lftp.use_temp_file = True
+        active._MultiPathActiveScanner__use_temp_file = True
+        for scanner in active._MultiPathActiveScanner__scanners.values():
+            scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+        coverage = (20, 20) if case == "positive" else (20, 0) if case == "mixed" else (0, 0)
+
+        def initial(rows):
+            active.set_active_files([(n, p, p) for p, n in rows])
+            for (p, name), count in zip(rows, coverage, strict=True):
+                path = tmp_path / p / "stage" / (name + ".lftp")
+                path.write_bytes(b"x" * 50)
+                path.with_name(path.name + ".lftp-pget-status").write_text(
+                    f"size=100\n0.pos={count}\n0.limit=50\n1.pos=50\n1.limit=100\n")
+            controller._Controller__active_scan_process.run_loop()
+
+        keys, command = _seed(controller, tmp_path, pair, queued=True, initial=initial)
+        dispatches = controller._Controller__pending_queues
+        for key, item in dispatches.items():
+            dispatches.acknowledge_queue(key, item, LftpCompletion("accepted"))
+            assert dispatches.owns_file_check(key, item.operation_sequence)
+        builder = controller._Controller__model_builder
+        stages = [builder.get_active_source_root(k) for k in keys]
+        assert [leaf.status_sidecar_coverage for leaf in stages] == [(n, 100) for n in coverage]
+        assert all(builder.get_local_source_root(k) is None for k in keys)
+        state = controller._lftp_status
+        owner = controller._Controller__lftp_owner
+        consume = state.consume
+
+        def once(*args, **kwargs):
+            intake = consume(*args, **kwargs)
+            state.refresh_at(datetime.now() + timedelta(seconds=5))
+            return intake
+
+        frame = command.return_value
+        command.return_value = _frame_with_count(frame, 27)
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        first = owner.status_future.result(timeout=2)
+        with patch.object(state, "consume", once):
+            controller.runtime_turn.run()
+        assert first.complete and state.adopted.statuses is first.statuses
+        assert owner.status_future is None and command.call_count == 1
+        assert [model.published_file(k).transferred_size for k in keys] == [27, 27]
+        listener = _Subscriber(model, keys[-1])
+        model.add_listener(listener)
+        response = _frame_with_count(frame, 0 if case == "reset" else 34)
+        if case == "replacement":
+            response = response.replace("[4]", "[7]")
+        if case == "changed_stage":
+            response = response.replace(str(tmp_path / pair / "stage") + "/", str(tmp_path / pair / "other") + "/")
+        command.return_value = response
+        if case == "rescan":
+            controller._Controller__active_scan_process.run_loop()
+        if case == "inode":
+            stage = stages[-1]
+            device, inode, *rest = stage.active_stat_witness
+            stage.active_stat_witness = (device, inode + 1, *rest)
+        if case == "epoch":
+            controller.transfer_lifecycle.advance(keys[-1])
+            assert state.adopted is None
+        if case == "session":
+            controller._Controller__active_scan_process._ScannerProcess__session_token = "another"
+        if case == "expired":
+            state.expires_at = datetime.min
+        if case == "unready":
+            stages[-1].status_sidecar_ready = False
+        if case == "new_scan_during_publication":
+            publish = model.publish_active_lftp_root_counters
+
+            def after_scan(*args, **kwargs):
+                controller._Controller__active_scan_process.run_loop()
+                return publish(*args, **kwargs)
+
+            model.publish_active_lftp_root_counters = Mock(side_effect=after_scan)
+        admitted = case in ("zero", "positive", "mixed")
+        with patch("controller.render_progress._ACTIVE_POLL_INTERVAL", timedelta(seconds=5)), _blocked(controller):
+            pending = owner.status_future
+            assert pending is not None
+            result = pending.result(timeout=2)
+            if case != "epoch":
+                assert state.adopted.statuses is first.statuses
+            assert listener.ready.wait(1 if admitted else .4) is admitted
+            if case == "new_scan_during_publication":
+                model.publish_active_lftp_root_counters.assert_called_once()
+            assert [model.published_file(k).transferred_size for k in keys] == ([34, 34] if admitted else [27, 27])
+        assert command.call_count == 2 and owner.status_future is pending
+        if admitted or case == "reset":
+            with patch.object(state, "consume", once):
+                controller.runtime_turn.run()
+            assert state.adopted.statuses is result.statuses and command.call_count == 2
+            assert [model.published_file(k).transferred_size for k in keys] == ([34, 34] if admitted else [0, 0])
+            if case == "reset":
+                owners = controller._Controller__updater._checkpoint_ownership
+                assert all(owners._committed[key].initial is None for key in keys)

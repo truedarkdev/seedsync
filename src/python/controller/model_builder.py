@@ -3031,12 +3031,12 @@ class ModelBuilder:
         self.__pget_display = fork.__pget_display
         self.__render_trace = fork.__render_trace
 
-    def preview_regular(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile, *, retained=None) -> bool:
+    def preview_regular(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile, *, retained=None, initial=None) -> bool:
         return ((key := row.file_id) not in self.__invalidations.structural_blocked_active
                 and self.__active_transfer_delta_global_state_is_safe({key})
                 and self.__live_progress_sources().continues(
                     row, prior, shown, self.__pget_local_source(key, key),
-                    self.__transfer_retention.recent.get(key), preview=True, retained=retained))
+                    self.__transfer_retention.recent.get(key), preview=True, retained=retained, initial=initial))
 
     def build_model(
             self, *, local_scan_session: object = None, local_scan_generation: object = None,

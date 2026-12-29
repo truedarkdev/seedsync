@@ -55,7 +55,7 @@ class LiveProgressSources:
 
     def continues(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile,
                   stage: SystemFile | None, recent: _RecentLiveTransferSnapshot | None, *, preview: bool = False,
-                  retained: ActiveProgressOverlay | None = None) -> bool:
+                  retained: ActiveProgressOverlay | None = None, initial: SystemFile | None = None) -> bool:
         """Only a measured, continuing whole-file PGET can precede a structural change."""
         key, raw = row.file_id, row.total_transfer_state
         remote = self._remote(key)
@@ -79,7 +79,10 @@ class LiveProgressSources:
             if not stage.status_sidecar_ready or stage.status_sidecar_coverage is None:
                 return False
             progress, total = stage.status_sidecar_coverage
-            if type(progress) is not int or type(raw.size_local) is not int or progress <= 0:
+            if type(progress) is not int or type(raw.size_local) is not int or progress < 0:
+                return False
+            if progress == 0 and not (preview and initial is stage and stage.size == 0
+                                      and local is None and shown.local_present and shown.local_size == 0):
                 return False
             # A growing checkpoint can pass both cached and published bytes.
             # Keep the existing same-job measurement without crediting the

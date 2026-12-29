@@ -12,6 +12,7 @@ from time import monotonic
 from common import native_poll
 from model import ActiveProgressOverlay, ModelFile
 from model.transfer import TransferKind, TransferStatus
+from system import SystemFile
 
 from . import render_costs
 from .active_progress_publication import admit_direct_root_counters, status_rows_by_file_id
@@ -36,6 +37,7 @@ class _Root:
     shown: ModelFile
     epoch: int
     active: TransferStatus
+    initial: SystemFile | None = None
 
 
 class RenderProgress:
@@ -137,24 +139,26 @@ class RenderProgress:
             if type(raw.size_local) is not int or type(shown.transferred_size) is not int:
                 trace.skip("unmeasured")
                 continue
+            stage = builder.get_active_source_root(key)
+            initial = stage if stage is not None and stage.size == 0 and continues(prior, True, initial=stage) else None
             if raw.size_local < shown.transferred_size:
                 # Another full may start before the next native read
                 # returns. Never interpret that old cached row as a reset.
                 base, overlay = model.get_file(key), model.active_progress_overlay(key)
                 if (fresh or jobs.get(key) != (prior.id, prior.type.value) or overlay is None
                         or overlay.transferred_size != shown.transferred_size
-                        or not builder.preview_regular(prior, prior, base, retained=overlay)):
+                        or not builder.preview_regular(prior, prior, base, retained=overlay, initial=initial)):
                     trace.skip("ahead_overlay")
                     continue
                 retain[key] = overlay, jobs[key]
                 shown = base
             elif raw.size_local > shown.transferred_size:
                 if (jobs.get(key) != (prior.id, prior.type.value) or len(previous.get(key, ())) != 1
-                        or not builder.preview_regular(prior, previous[key][0], model.get_file(key))):
+                        or not builder.preview_regular(prior, previous[key][0], model.get_file(key), initial=initial)):
                     trace.skip("behind_overlay")
                     continue
                 prior, shown = previous[key][0], model.get_file(key)
-            roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), active)
+            roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), active, initial)
         consumed = {row.file_id for row in transfer.rows.consumed}
         if not roots or not (seen - queued <= consumed <= seen) or len(consumed) != len(transfer.rows.consumed):
             trace.record("capture", "no_eligible" if not roots else "consumed_mismatch", eligible=len(roots))
@@ -307,6 +311,13 @@ class RenderProgress:
                 and waiting.remote_path == posixpath.join(remote, dispatch.name)
                 and waiting.local_path == stage.rstrip("/") + "/")
 
+    def _owns(self, root, row):
+        if root.initial is None:
+            return self.continues(row, self.receipt is None)
+        return (self.builder.get_active_source_root(row.file_id) is root.initial
+                and self.builder.get_local_source_root(row.file_id) is None
+                and self.continues(row, True, initial=root.initial))
+
     def observe(self, poll):
         if not self.current() or self.owner.pending_read(self.epoch) is not poll:
             self.trace.record("observe", "superseded")
@@ -342,14 +353,14 @@ class RenderProgress:
             root = self.roots.get(key)
             if root is None:
                 continue
-            if not self.continues(row, self.receipt is None):
+            if not self._owns(root, row):
                 self.trace.record("observe", "checkpoint")
                 return False
             if (self.builder.get_lftp_status(key) is not root.active
                     or self.controller.transfer_lifecycle.epoch(key) != root.epoch):
                 self.trace.record("observe", "lifecycle")
                 return False
-            if not self.builder.preview_regular(row, root.row, root.shown):
+            if not self.builder.preview_regular(row, root.row, root.shown, initial=root.initial):
                 self.trace.projection(self.builder, row, root.row, root.shown)
                 return False
             raw = row.total_transfer_state
@@ -385,7 +396,7 @@ class RenderProgress:
             interval = nullcontext()
         with interval:
             changed, outcome = self.model.publish_active_lftp_root_counters(
-                accepted, jobs, lambda key: self.current() and self.continues(self.roots[key].active, self.receipt is None),
+                accepted, jobs, lambda key: self.current() and self._owns(self.roots[key], self.roots[key].active),
                 self.controller.transfer_lifecycle.epoch, retire_omitted=False, isolate_listeners=True, require_all=True,
             )
         if outcome != "accepted":

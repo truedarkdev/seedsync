@@ -2263,6 +2263,7 @@ class ModelUpdater:
         self._checkpoint_ownership.stage(
             _checkpoint_scope(controller), transfer.rows.filtered, transfer.rows.counts,
             transfer.rows.epoch, transfer.rows.intake.source, transfer.rows.intake.accepted_snapshot,
+            builder=model_builder if type(model_builder) is ModelBuilder else None,
         )
         selected = private_observation.terminal_target()
         if selected is not None:
@@ -2299,8 +2300,9 @@ class ModelUpdater:
             },
         )
 
-    def _continues_regular_counter(self, row: TransferStatus, require_current_scan: bool) -> bool:
-        return self._checkpoint_ownership.continues(_checkpoint_scope(self._controller), row, require_current_scan)
+    def _continues_regular_counter(self, row: TransferStatus, require_current_scan: bool, *, initial=None) -> bool:
+        return self._checkpoint_ownership.continues(
+            _checkpoint_scope(self._controller), row, require_current_scan, initial=initial)
 
     def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace, *, resumed=None) -> bool:
         controller = self._controller

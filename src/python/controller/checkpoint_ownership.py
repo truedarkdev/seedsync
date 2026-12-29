@@ -1,7 +1,7 @@
 """Preserve an active file's ownership without trusting a damaged checkpoint."""
 
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Callable, Iterable, Mapping, Sequence
 
@@ -28,12 +28,24 @@ def _identity(status: TransferStatus) -> tuple[int, str] | None:
 
 
 @dataclass(frozen=True, slots=True)
+class _InitialZero:
+    generation: int
+    stage: SystemFile
+    witness: tuple
+    remote_path: str
+    local_path: str
+
+
+@dataclass(frozen=True, slots=True)
 class _Witness:
     job: tuple[int, str]
     lifecycle_epoch: int
     publication_epoch: int
     session: str
     expiry: datetime
+    # Preview evidence never participates in checkpoint or command authority.
+    measured: bool = field(default=False, compare=False)
+    initial: _InitialZero | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(slots=True)
@@ -96,11 +108,46 @@ class CheckpointOwnership:
         self._pending: dict[str, _Witness] | None = None
 
     def stage(self, scope: CheckpointScope, rows: Sequence[TransferStatus], counts: Mapping[str, int],
-              epoch: int, source: str, fresh: bool) -> None:
+              epoch: int, source: str, fresh: bool, *, builder=None) -> None:
         if fresh:
             self._pending = scope.witnesses(rows, counts, epoch)
+            if not self._pending or builder is None:
+                return
+            for row in rows:
+                key = row.file_id
+                if key in self._pending and row.type is TransferKind.SEGMENTED:
+                    self._pending[key] = self._measured(scope, self._pending[key], row, builder)
         elif source in _UNHEALTHY:
             self._pending = {}
+
+    def _measured(self, scope, owner, row, builder):
+        """Bind the first positive reading to its already scanned temporary leaf once."""
+        key, raw = row.file_id, row.total_transfer_state
+        previous = self._committed.get(key)
+        positive = type(raw.size_local) is int and raw.size_local > 0
+        partial = positive and type(raw.size_remote) is int and raw.size_local < raw.size_remote
+        if previous is not None and previous.measured:
+            initial = previous.initial
+            if (not partial or initial is None or previous.expiry <= scope.now
+                    or previous != replace(owner, expiry=previous.expiry)
+                    or (row.local_path, row.remote_path) != (initial.local_path, initial.remote_path)
+                    or initial.generation != scope.generation or initial.stage is not builder.get_active_source_root(key)
+                    or builder.get_local_source_root(key) is not None):
+                initial = None
+            return replace(owner, measured=True, initial=initial)
+        if not positive:
+            return owner
+        initial = None
+        stage = builder.get_active_source_root(key)
+        if (partial and row.local_path and row.remote_path and self._session == scope.session
+                and self._generation == scope.generation and self._generation > 0
+                and stage is not None and stage.is_staging and not stage.is_dir and stage.size == 0
+                and stage.status_sidecar_ready and stage.status_sidecar_coverage == (0, raw.size_remote)
+                and stage.active_stat_witness and stage.active_stat_witness[3:] == (1, "temporary_ctime")
+                and not stage.scan_incomplete and not stage.has_staging_collision and not stage.name_lossy
+                and builder.get_local_source_root(key) is None):
+            initial = _InitialZero(self._generation, stage, stage.active_stat_witness, row.remote_path, row.local_path)
+        return replace(owner, measured=True, initial=initial)
 
     def finish(self, success: bool) -> None:
         if not success:
@@ -109,7 +156,8 @@ class CheckpointOwnership:
             self._committed = self._pending
         self._pending = None
 
-    def continues(self, scope: CheckpointScope, row: TransferStatus, require_current_scan: bool = False) -> bool:
+    def continues(self, scope: CheckpointScope, row: TransferStatus, require_current_scan: bool = False,
+                  *, initial: SystemFile | None = None) -> bool:
         """Check the last committed owner without refreshing its lifetime."""
         key = row.file_id
         previous = self._committed.get(key)
@@ -119,6 +167,12 @@ class CheckpointOwnership:
         if (previous is None or key in self.rechecks or key in scope.markers or not scope.current()
                 or scope.retry or previous.expiry <= scope.now):
             return False
+        if initial is not None:
+            start = previous.initial
+            if (not require_current_scan or start is None or start.generation != scope.generation
+                    or initial is not start.stage or initial.active_stat_witness != start.witness
+                    or row.remote_path != start.remote_path or row.local_path != start.local_path):
+                return False
         owner = scope.owner(row)
         return owner is not None and previous == replace(owner, expiry=previous.expiry)
 
