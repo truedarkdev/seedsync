@@ -1887,17 +1887,12 @@ class ModelBuilder:
             self, path_pair_id: Optional[str], local_files: Optional[List[SystemFile]],
             remote_files: Optional[List[SystemFile]],
             unknown_local_path_pair_ids: Optional[Set[Optional[str]]],
-    ) -> None:
-        """Commit final source authority for either completed side of one pair.
+            *, revalidated_model: Optional[Model] = None,
+    ) -> bool:
+        """Adopt both source and authority before deciding if the live render still matches.
 
-        This intentionally performs no delta-safety classification: the caller
-        has already selected the established global-build fallback.  It still
-        replaces only this pair's bucket, preserving every unrelated source
-        bucket for that global reconciliation. ``None`` sources preserve that
-        side's current pair bucket, while an empty list records an authoritative
-        empty full snapshot. Local inventory completion is recorded only when
-        local sources were supplied; a remote-only completion does not certify
-        the local inventory. ``None`` unknown scope preserves the current overlay.
+        None preserves the standing side or overlay. Empty lists clear a side.
+        A Remote completion never certifies Local inventory.
         """
         next_local = self.__completed_pair_bucket(path_pair_id, local_files, self.__local_files_by_pair)
         next_remote = self.__completed_pair_bucket(path_pair_id, remote_files, self.__remote_files_by_pair)
@@ -1910,7 +1905,13 @@ class ModelBuilder:
         if local_files is not None:
             self.__record_local_inventory_after_pair_source_commit(path_pair_id, local_sources_changed)
         self.__lifecycle.unknown_pairs = next_unknown_local_path_pair_ids
+        if (revalidated_model is not None and self.__cached_model is revalidated_model
+                and not self.__invalidations.tokens and local_files is None and unknown_local_path_pair_ids is None
+                and not replacement.source_changes.replaced and not replacement.source_changes.missing
+                and remote_files is not None and replacement.previous_remote_files == next_remote):
+            return True
         self.request_rebuild()
+        return False
 
     def __replace_authoritative_pair_sources(self, pair_build: _AuthoritativePairBuild) -> bool:
         """Replace one source bucket and maintain bounded global name counts."""

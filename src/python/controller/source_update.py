@@ -368,7 +368,27 @@ def adopt_sources(
             authoritative_pair_fallback_reason = CANDIDATE_PAIR_FALLBACK_REASON_EXCEPTION
     for change in source_plan.pair_changes(staged_pair_build is not None):
         assert callable(scan_wave.replace_pair)
-        scan_wave.replace_pair(change.pair_id, change.local, change.remote, change.unknown_local)
+        # A non-final joint wave can still deliver a complete Remote pair.
+        # Keep the new sources and tokens even when the render is unchanged.
+        remote = scan_wave.drain.remote
+        if (change.adoption is not None and change.adoption.remote is not None
+                and change.local is None and remote is not None and scan_wave.drain.local is None
+                and remote.is_scan_final and not remote.failed and not remote.is_targeted_scan
+                and change.pair_id in scan_wave.intake.remote.final_event_pairs
+                and scan_wave.result.plan.comparison_proven and not scan_wave.result.touched
+                and change.pair_id in scan_wave.before.local_reconciled
+                and change.pair_id not in scan_wave.result.unknown
+                and not pending_completions and type(model_builder) is ModelBuilder
+                and not getattr(controller, "_Controller__progressive_remote_scan_session_changed", False)
+                and not getattr(getattr(controller, "_path_pair_refresh", None), "requested", False)):
+            reused = scan_wave.replace_pair(change.pair_id, None, change.remote, None, revalidated_model=model)
+            if reused and diagnostics is not None:
+                try:
+                    diagnostics.increment("remote_pair_render_reused")
+                except Exception:
+                    pass
+        else:
+            scan_wave.replace_pair(change.pair_id, change.local, change.remote, change.unknown_local)
         if change.adoption is None:
             progressive_source_buckets_adopted = True
         else:
