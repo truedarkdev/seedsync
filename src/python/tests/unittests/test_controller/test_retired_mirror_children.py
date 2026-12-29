@@ -44,7 +44,8 @@ def _remote(owner, target, allowed):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Stage identity")
 @pytest.mark.parametrize("event", [
-    "plain", "overlay", "replacement", "modified", "sidecar", "split", "missing", "empty", "wrong_final", "stale",
+    "plain", "overlay", "replacement", "modified", "sidecar", "split", "overlay_split", "rerender",
+    "missing", "empty", "wrong_final", "stale", "sparse", "malformed", "temporary", "swapped",
 ])
 def test_retired_mirror_children(tmp_path, event):
     with _default_mirror_controller(tmp_path) as (owner, remote, stage, final, active, local, sources, poll, _):
@@ -92,6 +93,7 @@ def test_retired_mirror_children(tmp_path, event):
         poll([mirror("a"), peer, queued])
         previous = children()
         assert previous["b"]["view"]["visible_status"] == "queued"
+        assert previous["b"]["transferred_size"] == 989 and previous["b"]["download_progress"] is None
         assert previous["b"]["view"]["percent"] == 99 and previous["c"]["view"]["percent"] == 68
         assert builder.get_local_source_root(key) is None
         if event not in ("plain", "split"):
@@ -107,6 +109,18 @@ def test_retired_mirror_children(tmp_path, event):
             os.utime(stage / folder / "b", (1_600_000_000,) * 2)
         elif event == "sidecar":
             (stage / folder / "b.lftp-pget-status").write_text("size=1000\n0.pos=20\n")
+        elif event == "malformed":
+            (stage / folder / "b.lftp-pget-status").write_bytes(b"malformed")
+        elif event == "sparse":
+            leaf = stage / folder / "b"
+            with leaf.open("wb") as stream:
+                stream.truncate(1000)
+            os.utime(leaf, (1_700_000_000,) * 2)
+        elif event == "temporary":
+            (stage / folder / "b").rename(stage / folder / "b.lftp")
+        elif event == "swapped":
+            (stage / folder).rename(tmp_path / "displaced")
+            shutil.copytree(remote / folder, stage / folder)
         build = builder.build_model
 
         def finish(*args, **kwargs):
@@ -130,13 +144,25 @@ def test_retired_mirror_children(tmp_path, event):
             for _ in range(3):
                 poll([peer, successor])
                 samples.append(children())
+                if event == "rerender":
+                    builder.request_rebuild()
             assert key in pending and key not in pending.folders and pending.folders.mirror(key) is not None
-            if event in ("modified", "sidecar"):
+            if event in ("modified", "sidecar", "malformed", "sparse", "temporary", "swapped"):
                 assert all(page["b"]["view"]["percent"] != 100 for page in [preview, *samples])
                 return
             assert _record(owner, key)["view"]["status"] == "moving"
+            assert preview["b"]["view"]["percent"] == 99 and preview["c"]["view"]["percent"] == 68
             assert all((stage / folder / n).is_file() and not (final / folder / n).exists() for n in "abc")
             assert stale["file_id"] == samples[-1]["b"]["file_id"]
+            for page in samples:
+                for name in "abc":
+                    row = page[name]
+                    assert row["complete_local_coverage"] and row["local_size"] == row["remote_size"] == 1000
+                    assert row["view"]["status"] == row["view"]["visible_status"] == "downloaded"
+                    assert row["view"]["percent"] == 100 and row["view"]["transferred"] == 1000
+                    assert row["state"] == "default" and row["download_progress"] is None
+                    assert row["view"]["actions"] == ["extract", "delete_local", "delete_remote", "validate"]
+                    assert not row["final_move_succeeded"] and row["downloaded_timestamp"] is None
             _remote(owner, key, False)
             _refuse_pending(owner, stale["file_id"])
             if event == "replacement":
@@ -163,7 +189,7 @@ def test_retired_mirror_children(tmp_path, event):
                 (final / folder).mkdir()
             if event == "wrong_final":
                 (final / folder / "b").write_bytes(b"short")
-        elif event == "split":
+        elif event.endswith("split"):
             (final / folder).mkdir()
             (stage / folder / "b").rename(final / folder / "b")
         else:
@@ -185,9 +211,10 @@ def test_retired_mirror_children(tmp_path, event):
         if event in ("empty", "wrong_final"):
             return
         current = children()
-        if event == "split":
+        if event.endswith("split"):
             assert key in pending
             assert (stage / folder / "a").exists() and (final / folder / "b").exists()
+            assert all(c["view"]["percent"] == 100 for c in current.values())
             _remote(owner, current["a"]["file_id"], False)
             _remote(owner, current["b"]["file_id"], True)
             return

@@ -243,6 +243,30 @@ def staged_partial_folders(candidate, pending_ids, allowed, resolve) -> set[str]
     return staged
 
 
+def credit_retired_children(row: ModelFile, remote: SystemFile | None, local: SystemFile) -> None:
+    """Return matching Stage leaves to the ordinary scan-only projection."""
+    if (remote is None or row.child_count >= 64 or local.size != row.local_size or remote.size != row.remote_size
+            or remote.path_pair_id != row.path_pair_id or local.path_pair_id != row.path_pair_id
+            or len(tuple(islice(local.iter_children(), 64))) >= 64
+            or verified_complete_transfer_tree(remote, local) is None):
+        return
+    sources, observed = children_by_identity(remote), children_by_identity(local)
+    for child in row.iter_children():
+        if (child.is_dir or child.state != ModelFile.State.DOWNLOADING or child.is_stoppable
+                or child.explicitly_stopped or not child.complete_local_coverage or child.final_move_succeeded
+                or child.downloading_speed is not None or child.eta is not None):
+            continue
+        source, staged = sources.get(child.name), observed.get(child.name)
+        if (source is None or staged is None or not staged.is_staging or staged.is_dir
+                or child.remote_size != source.size or child.local_size != staged.size
+                or child.remote_modified_timestamp != source.timestamp_modified
+                or child.local_modified_timestamp != staged.timestamp_modified
+                or child.local_created_timestamp != staged.timestamp_created):
+            continue
+        child.state = ModelFile.State.DEFAULT
+        child.transferred_size = child.download_progress = None
+
+
 def verified_active_mirror(
         custody: tuple | None, file: ModelFile, remote: SystemFile | None, active: SystemFile | None,
 ) -> bool:

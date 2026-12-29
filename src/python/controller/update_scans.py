@@ -16,10 +16,12 @@ from . import private_observation
 from .child_finalization import ChildFinalizationCandidate
 from .final_folder_presentation import FinalFolderPresentationHolds, final_presentation_sources
 from .model_builder import ModelBuilder
+from .pending_folder import credit_retired_children, verified_active_mirror
+from .placement_commands import retry_paths_overlap
 from .scan.contract import ScannerResult
 from .scan.scanner_process import ScannerProcess
 from .scan.intake import (
-    ScannerDrain, scan_session_token,
+    ScannerDrain, current_pair_scan_cohort, scan_session_token,
 )
 from .scan.progressive import _ProgressiveScanAccumulator
 from .scan.trace_targets import (
@@ -111,12 +113,46 @@ class FolderPublication:
         return (not file.current_child_active and not file.is_stoppable
                 and self.controller.placement_continuity.preparing_copy(file) is True)
 
+    def _retired_children(self, file: ModelFile) -> None:
+        """A delta can install the new Local tree just before the builder adopts it."""
+        key, pair = file.file_id, file.path_pair_id
+        controller = self.controller
+        pending = controller._pending_completions
+        retired = pending.folders.mirror(key)
+        if (retired is None or pair is None or not pending.contains_scope(file.name, pair)
+                or retired.binding != move_publication_binding(controller, key, pair)
+                or controller._Controller__is_explicitly_stopped(file.name, pair)
+                or not controller._completion_custody().census_current()):
+            return
+        status = controller._lftp_status
+        receipt = status.origin(controller._Controller__progress_publication_epoch)
+        if (receipt is None or receipt is not status.latest or receipt.unobserved
+                or any(job.path_pair_id in (None, pair) and retry_paths_overlap(job.name, file.name)
+                       for job in receipt.statuses)):
+            return
+        state = controller.scans.evidence()
+        scans, scanner = state.progressive, state.local_scan
+        if (scans is None or scanner is None or state.builder is None
+                or scans.has_root_move_invalidation(pair, file.name) or scans.failure_pending(pair, file.name)):
+            return
+        source = scans.current_root_scan_source_with_proof(pair, file.name)
+        if (source is None or source[1] != retired.baseline[0] or source[2] <= retired.baseline[1]
+                or current_pair_scan_cohort(scanner, pair, source[1:]) is None):
+            return
+        remote = state.builder.get_remote_source_root(key)
+        if (retired.matches_source(remote, state.remote_progressive, controller._Controller__remote_scan_process)
+                and verified_active_mirror(retired.custody, file, remote, state.builder.get_active_source_root(key))):
+            credit_retired_children(file, remote, source[0])
+
     def annotate(self, scans: UpdateScans, file: ModelFile, previous: Optional[ModelFile] = None) -> None:
         file.final_move_active = False
         if (not file.is_dir or file.parent is not None or file.path_pair_id is None
                 or not file.remote_present or file.explicitly_stopped or file.final_move_succeeded
                 or getattr(getattr(self.controller, "_path_pair_refresh", None), "requested", False)):
             return
+        if (file.final_move_pending and file.complete_local_coverage and not file.current_child_active
+                and not file.is_stoppable and file.state == ModelFile.State.DOWNLOADED):
+            self._retired_children(file)
         moving = (getattr(getattr(self.controller, "placement_continuity", None), "has_active", None) or getattr(self.controller, "_has_active_root_copy", None))
         if callable(moving):
             file.final_move_active = moving(
