@@ -63,7 +63,7 @@ from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .transfer_progress_publication import (
     ProgressAuthority, ProgressPoll, ProgressPublication, healthy_mirror_sources,
 )
-from .peer_observation import observe_native_poll
+from .peer_observation import observe_deferred_rebuild, observe_native_poll
 from .transfer_poll import PollMembership, PollScope, QueueProjection, RunningOwners, idle_completions
 from .extract.observations import ExtractionBatch, trace_results
 from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
@@ -1304,9 +1304,11 @@ class ModelUpdater:
                 lambda pair: controller._Controller__get_path_pair(pair))
         with suppress(Exception):
             self._observe_active_jobs(intake, projection, state)
-        if self._schedule_active_scan(scan_wave, pending) or needs_stage_display(state, intake, scope.epoch, model):
+        released = self._schedule_active_scan(scan_wave, pending)
+        if released or needs_stage_display(state, intake, scope.epoch, model):
             diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
             _request_model_rebuild(builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING)
+            observe_deferred_rebuild(controller, scope.epoch, intake, regular_release=released, omitted_stage=not released)
         rows = TransferRows(intake, scope.epoch, scope.active, membership.index, membership.counts,
                             set(membership.index), filtered, projection.displayed, projection.consumed)
         return TransferUpdate(rows, progress, retired, projection.folders, evictions,
@@ -1914,9 +1916,12 @@ class ModelUpdater:
         refreshing = isinstance(status, LftpStatusState) and status.refreshing_current(
             intake, transfer.rows.epoch, getattr(controller, "_Controller__progress_publication_epoch", 0), retry_now,
         )
-        if self.__retirement_history.take_ready(refreshing=refreshing):
+        directory, folder, regular = self.__retirement_history.take_ready_signals(refreshing=refreshing)
+        if directory or folder or regular:
             _request_model_rebuild(model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING)
-        if completion_gate.needs_rebuild(
+            observe_deferred_rebuild(controller, transfer.rows.epoch, intake,
+                                     history_directory=directory, history_folder=folder, history_regular=regular)
+        gate_ready = completion_gate.needs_rebuild(
                 pending_completions, model, scan_wave.result.selected_pairs,
                 lambda name, pair: controller._Controller__is_explicitly_stopped(name, pair),
                 (getattr(getattr(controller, "placement_continuity", None), "take_root_ready", None) or getattr(controller, "_take_root_copy_ready_signal", None)),
@@ -1924,10 +1929,13 @@ class ModelUpdater:
                 prepare_folders=partial(
                     self.__retirement_history.prepare_splits, controller, model_builder, transfer.rows.epoch,
                 ) if intake.fresh_healthy and type(model_builder) is ModelBuilder else None,
-        ) or handoff_released:
+        )
+        if gate_ready or handoff_released:
             _request_model_rebuild(
                 model_builder, diagnostics, MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING,
             )
+            observe_deferred_rebuild(controller, transfer.rows.epoch, intake,
+                                     completion_gate=gate_ready, folder_handoff=handoff_released)
         if transfer.recovered and transfer.rows.intake.fresh_healthy:
             deferred_recovery_ids = controller._root_retries.deferred_recovery_ids(
                 persist.move_failure_counts,
@@ -1941,6 +1949,7 @@ class ModelUpdater:
                     diagnostics,
                     MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING,
                 )
+                observe_deferred_rebuild(controller, transfer.rows.epoch, intake, recovery_retry=True)
         collisions = CollisionAdmission(
             {status.file_id for status in transfer.rows.consumed} if transfer.rows.intake.fresh_healthy else set(),
             persist.move_failure_counts, getattr(controller, "_Controller__MAX_MOVE_FAILURES", 4),

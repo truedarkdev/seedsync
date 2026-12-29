@@ -1082,12 +1082,14 @@ def test_refreshing_peer_progress_does_not_rebuild_an_unchanged_pending_folder(t
         assert pending.authority_rebuilt(target)
         assert pending.awaiting_source(target)
         assert first["model_rebuild_deferred_move_pending"] == 1
+        assert first["model_rebuild_completion_gate"] == 1
         for progress in (20, 30, 40):
             turn(lambda: state.begin_poll(asynchronous=True))
             assert state.latest is None and target in pending and final.exists() is unverified
             current = turn(healthy)
             assert owner.get_model_root_updates(pair, [peer])["records"][0]["transferred_size"] == progress
             assert current["model_rebuild_deferred_move_pending"] == 1
+            assert current["model_rebuild_completion_gate"] == 1
             assert current["model_update_choice_full"] == first["model_update_choice_full"]
         assert current["model_update_choice_active"] > first["model_update_choice_active"]
 

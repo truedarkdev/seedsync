@@ -9,6 +9,8 @@ import time
 from typing import TYPE_CHECKING
 
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation, safe_lftp_poll_correlation
+from common.performance_diagnostics import DEFERRED_MOVE_SOURCES
+from .lftp_status_intake import LFTP_STATUS_SOURCES, LftpStatusIntake
 
 if TYPE_CHECKING:
     from .controller import Controller
@@ -37,6 +39,11 @@ class PeerObservations:
         self._sequence = count(1)
         self._polls: deque[tuple[int, dict]] = deque(maxlen=64)
         self._display: deque[tuple[int, dict]] = deque(maxlen=128)
+        self._rebuilds: deque[tuple[int, dict]] = deque(maxlen=64)
+        self._rebuild_sequence = count(1)
+
+    def append_rebuild(self, generation: int, event: dict) -> None:
+        self._rebuilds.append((generation, dict(sequence=next(self._rebuild_sequence), **event)))
 
     def append_display(self, generation: int, event: dict) -> None:
         # A cached handoff must not repopulate the admin view after reset.
@@ -60,7 +67,35 @@ class PeerObservations:
             "stage_display": [dict(row) for current, row in self._display.copy() if current == generation],
             "poll_limit": self._polls.maxlen,
             "native_polls": [dict(row) for current, row in self._polls.copy() if current == generation],
+            "rebuild_limit": self._rebuilds.maxlen,
+            "deferred_rebuilds": [dict(row) for current, row in self._rebuilds.copy() if current == generation],
         }
+
+
+def observe_deferred_rebuild(controller: Controller, epoch: int, intake: LftpStatusIntake,
+                             **signals: bool) -> None:
+    """Record an updater request, never evidence of a completed build or move."""
+    try:
+        diagnostics = controller._Controller__context.performance_diagnostics
+        causes = tuple(name for name in DEFERRED_MOVE_SOURCES if signals.get(name) is True)
+        if not causes:
+            return
+        for name in causes:
+            diagnostics.increment("model_rebuild_" + name)
+        generation = diagnostics.observation_generation()
+        if type(generation) is not int:
+            return
+        receipt = controller._lftp_status.origin(epoch)
+        controller.peer_observations.append_rebuild(generation, {
+            "utc_ms": time.time_ns() // 1_000_000,
+            "requested_ns": str(time.monotonic_ns()),
+            "epoch": epoch,
+            "source": intake.source if intake.source in LFTP_STATUS_SOURCES else "unknown",
+            "accepted_ns": str(receipt.accepted_ns) if receipt is not None and receipt.statuses is intake.rows else None,
+            "causes": causes,
+        })
+    except Exception:
+        pass
 
 
 def observe_peer(

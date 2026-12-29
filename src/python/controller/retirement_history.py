@@ -103,11 +103,16 @@ class RetirementHistory:
         self._folders.clear()
 
     def take_ready(self, *, refreshing: bool = False) -> bool:
+        return any(self.take_ready_signals(refreshing=refreshing))
+
+    def take_ready_signals(self, *, refreshing: bool = False) -> tuple[bool, bool, bool]:
+        """Consume directory, folder and regular signals once, including simultaneous wakes."""
         changed = self._directory is not None and self._directory.take_changed()
         # A routine in-flight poll cannot certify a disjoint folder. Leave
         # its ready signal for the poll result without rearming the wake.
         folder_ready = not refreshing and self._folder_reads is not None and self._folder_reads.take_ready()
-        return (self.reads is not None and self.reads.take_ready()) or folder_ready or changed
+        regular_ready = self.reads is not None and self.reads.take_ready()
+        return changed, folder_ready, regular_ready
 
     def folder_waiting(self, key: str) -> bool:
         return self._folder_reads is not None and self._folder_reads.waiting(key)

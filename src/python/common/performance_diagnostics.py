@@ -92,6 +92,12 @@ MODEL_REBUILD_REASON_TERMINALIZABLE_COLLISION = "terminalizable_collision"
 MODEL_REBUILD_REASON_MOVE_RETRY_DUE = "move_retry_due"
 MODEL_REBUILD_REASON_COLLISION_RETRY = "collision_retry"
 MODEL_REBUILD_REASON_DEFERRED_MOVE_PENDING = "deferred_move_pending"
+# One request may consume several ready signals. Count each contributing
+# source once, separately from the existing per-request total.
+DEFERRED_MOVE_SOURCES = (
+    "regular_release", "omitted_stage", "history_regular", "history_folder",
+    "history_directory", "completion_gate", "folder_handoff", "recovery_retry",
+)
 # Fixed candidate-transaction attribution. These identify only the closed
 # control-flow boundary that requested a global follow-up; they never carry
 # file identities, paths, exception text, or caller-provided labels.
@@ -270,6 +276,7 @@ _COUNTERS = frozenset((
     "local_scan_result_observations", "remote_scan_result_observations", "active_scan_result_observations",
     "model_rebuild_terminalizable_collision", "model_rebuild_move_retry_due",
     "model_rebuild_collision_retry", "model_rebuild_deferred_move_pending",
+    *("model_rebuild_" + source for source in DEFERRED_MOVE_SOURCES),
     COUNTER_CANDIDATE_PAIR_FALLBACK, COUNTER_CANDIDATE_LIFECYCLE_FALLBACK,
     COUNTER_UNRELATED_CANDIDATE_LIFECYCLE_DEFERRED,
     COUNTER_PAIR_SAFETY_REJECT_UNKNOWN_AUTHORITY, COUNTER_PAIR_SAFETY_REJECT_EXTRACTED_BARE_MARKER,
