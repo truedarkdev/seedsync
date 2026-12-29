@@ -21,8 +21,10 @@ from tests.unittests.test_controller.test_regular_rebuild_counters import _frame
 from web.handler.model_api import ModelApiHandler
 
 
-def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=False):
+def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=False, single=False):
     rows = [("one", "other.bin"), (pair, "second.bin")]
+    if single:
+        rows.pop()
     keys = [ModelFile.build_file_id(n, p) for p, n in rows]
     model = controller._Controller__model
     waiting = [("one", "waiting.bin"), (pair, "next.bin")]
@@ -40,6 +42,9 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         stage.with_name(n + ".lftp-pget-status").write_bytes(b"size=100\n0.pos=20\n")
     controller._Controller__local_scan_process.run_loop()
     backend, command = _frame(controller, root, pair)
+    if single:
+        lines = command.return_value.splitlines(keepends=True)
+        command.return_value = "".join(lines[:3] + lines[4:7])
     if counterless:
         measured = command.return_value
         command.return_value = measured.rsplit("\n", 2)[0] + "\n"
@@ -62,7 +67,7 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         result = backend.poll_transfers()
         assert result.complete and result.healthy
         assert [row.file_id for row in result.statuses if row.file_id in keys] == keys
-        assert len(result.statuses) == 2 + 2 * queued + mirror
+        assert len(result.statuses) == len(keys) + 2 * queued + mirror
         state.accept_native(result, controller._Controller__progress_publication_epoch, "initial")
         return result.statuses, True
 
@@ -659,7 +664,7 @@ def test_never_round_live_progress_back_below_the_published_percentage(tmp_path)
             assert model.published_file(key) is original
 
 
-@pytest.mark.parametrize("release", ["pending", "failed_build", "late_stop", "restart"])
+@pytest.mark.parametrize("release", ["pending", "failed_build", "late_stop", "restart", "busy_capture"])
 def test_next_inflight_render_cannot_replay_an_older_base(tmp_path, release):
     with _downloads(tmp_path) as controller:
         keys, command = _seed(controller, tmp_path, "one")
@@ -695,6 +700,16 @@ def test_next_inflight_render_cannot_replay_an_older_base(tmp_path, release):
                 with patch.object(ModelBuilder, "build_model", side_effect=RuntimeError("failed render")):
                     with pytest.raises(RuntimeError, match="failed render"):
                         controller.runtime_turn.run()
+            elif release == "busy_capture":
+                from controller.render_progress import RenderProgress
+                current = RenderProgress.current
+
+                def unavailable(lane):
+                    with controller._Controller__command_queue.mutex:
+                        return current(lane)
+
+                with patch.object(RenderProgress, "current", unavailable):
+                    controller.runtime_turn.run()
             else:
                 controller.runtime_turn.run()
             assert started.wait(1)
@@ -717,3 +732,119 @@ def test_next_inflight_render_cannot_replay_an_older_base(tmp_path, release):
                 assert state.adopted.statuses is pending.result().statuses
         finally:
             held.set()
+
+
+@pytest.mark.parametrize("pair,single", [("one", True), ("one", False), ("two", False)])
+def test_transient_rejection_never_rolls_back_an_established_preview(tmp_path, pair, single):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair, single=single)
+        model = controller._Controller__model
+        active = model._Model__active
+        original = active._observe
+        mutex = controller._Controller__command_queue.mutex
+        frame = command.return_value
+        owner = controller._Controller__lftp_owner
+        subscribers = [_Subscriber(model, key) for key in keys]
+        for subscriber in subscribers:
+            model.add_listener(subscriber)
+        stream = _stream(controller, pair)
+        requests, outcomes = [], []
+        retry, rejected = Event(), Event()
+
+        def read(*args, **kwargs):
+            requests.append(len(requests))
+            if len(requests) == 2:
+                assert retry.wait(3)
+            return _frame_with_count(frame, 40 if len(requests) == 1 else 50)
+
+        def check(key, file, counters, *args):
+            if key == keys[-1] and counters.transferred_size == 50:
+                # The last admission probe races the actual ingress mutex.
+                with mutex:
+                    return original(key, file, counters, *args)
+            return original(key, file, counters, *args)
+
+        publish = model.publish_active_lftp_root_counters
+
+        def record(*args, **kwargs):
+            outcome = publish(*args, **kwargs)
+            outcomes.append(outcome)
+            if len(outcomes) == 2:
+                rejected.set()
+            return outcome
+
+        command.side_effect = read
+        try:
+            with patch.object(active, "_observe", check), patch.object(model, "publish_active_lftp_root_counters", record):
+                with _blocked(controller):
+                    assert all(listener.ready.wait(1) for listener in subscribers)
+                    assert all(model.published_file(key).transferred_size == 40 for key in keys)
+                    version = model.version
+                    retry.set()
+                    assert rejected.wait(1), outcomes
+                    assert outcomes == [(set(keys), "accepted"), (set(), "lifecycle_epoch")]
+                    pending = owner.status_future
+                    assert pending is not None and pending.done()
+                    assert [model.published_file(k).transferred_size for k in keys] == [40] * len(keys)
+                    assert model.version == version
+                    assert all([size for _, size in listener.records] == [40] for listener in subscribers)
+                    event = json.loads(next(stream).split("data: ", 1)[1])
+                    assert next(row for row in event["records"] if row["file_id"] == keys[-1])["transferred_size"] == 40
+            assert all(model.published_file(k).transferred_size == 40 for k in keys)
+            assert owner.status_future is pending and len(requests) == 2
+            consume = owner.status.consume
+
+            def settle(*args, **kwargs):
+                result = consume(*args, **kwargs)
+                if result.fresh_healthy:
+                    owner.status.next_poll_at = datetime.now() + timedelta(seconds=5)
+                return result
+
+            with patch.object(owner.status, "consume", settle):
+                controller.runtime_turn.run()
+            assert owner.status.adopted.statuses is pending.result().statuses
+            assert all(model.published_file(k).transferred_size == 50 for k in keys)
+            assert len(requests) == 2
+            for listener in subscribers:
+                values = [size for _, size in listener.records]
+                assert values == sorted(values)
+        finally:
+            retry.set()
+            stream.close()
+
+
+def test_metadata_repair_does_not_change_the_private_render_iterator(tmp_path):
+    from controller.root_render_plan import RootRenderPlan
+    from system import SystemFile
+
+    with _downloads(tmp_path) as controller:
+        _seed(controller, tmp_path, "one")
+        builder = controller._Controller__model_builder
+        # A stale scan can still describe a physically absent root while
+        # the previous published model has no local copy.
+        key = ModelFile.build_file_id("waiting.bin", "one")
+        assert not controller._Controller__model.published_file(key).local_present
+        stale = SystemFile("waiting.bin", 1)
+        stale.path_pair_id = "one"
+        builder.set_local_files([stale])
+        builder.set_active_files([stale])
+        private = builder.fork_render()
+        original = RootRenderPlan.active_owner
+        entered, release = Event(), Event()
+
+        def held(plan, active):
+            if active is stale:
+                entered.set()
+                assert release.wait(3)
+            return original(plan, active)
+
+        with patch.object(RootRenderPlan, "active_owner", held), ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(private.build_model)
+            try:
+                assert entered.wait(1)
+                controller._command_completions().delete_local(key, "one", "waiting.bin")
+            finally:
+                release.set()
+            result.result(timeout=2)
+        assert builder.get_local_source_root(key) is None and builder.get_active_source_root(key) is None
+        assert private.get_local_source_root(key) is stale and private.get_active_source_root(key) is stale

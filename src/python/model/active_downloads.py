@@ -151,13 +151,17 @@ class ActiveDownloads:
     def observe(
             self, files: Mapping[str, ModelFile], counters: Mapping[str, ActiveProgressOverlay],
             jobs: Mapping[str, Job], current: Callable[[str], bool], epoch_for: Callable[[str], object] | None,
-        *, retire_omitted: bool = True,
+            *, retire_omitted: bool = True, require_all: bool = False,
     ) -> tuple[set[str], str]:
         """Resolve roots independently. Only a complete poll can retire omitted roots."""
         result = "accepted"
         accepted: dict[str, ActiveDownload] = {}
         for key, values in counters.items():
             row, outcome = self._observe(key, files.get(key), values, jobs.get(key), current, epoch_for)
+            if require_all and outcome != "accepted":
+                # A preview has no retirement authority. Leave every
+                # committed row intact for the pending poll's real intake.
+                return set(), outcome
             if result == "accepted":
                 result = outcome
             if row is not None:

@@ -92,7 +92,7 @@ from .recent_transfer_evidence import (
 )
 from .render_arbitration_trace import ArbitrationDecision, rendered_row_details
 from .render_invalidations import RenderInvalidations
-from .render_inputs import _ActiveTransferRootBuild, _AuthoritativePairBuild, _terminalizable_collision_ids
+from .render_inputs import _ActiveTransferRootBuild, _AuthoritativePairBuild, _terminalizable_collision_ids, snapshot_render_sources
 from .rendered_lifecycle import FileLifecycleRows
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, LiveTransferObservation, SourceVersion, completed_snapshot_handoffs,
@@ -119,9 +119,7 @@ from .validate import ValidateStatus
 class ModelBuilder:
     """Combine active, Local, Remote and transfer sources into a model."""
 
-    # Keep diagnostic dedupe state bounded independently from the breadcrumb
-    # window.  A transfer workload can churn through many canonical file ids;
-    # the oldest signatures are evicted deterministically once this cap is hit.
+    # Bound diagnostic dedupe independently and evict oldest signatures first.
     # A production-shaped model can legitimately emit several lifecycle
     # stages for each retained subject. Keep enough signatures for the whole
     # bounded breadcrumb window so stable subjects do not churn the cache and
@@ -2998,6 +2996,8 @@ class ModelBuilder:
         """Share immutable scan trees, isolate all mutable products of one full render."""
         fork = copy(self)
         fork.between_roots = None
+        fork.__local_sources, fork.__active_sources, fork.__remote_files_by_pair = snapshot_render_sources(
+            self.__local_sources, self.__active_sources, self.__remote_files_by_pair)
         fork.__render_trace = self.__render_trace.fork(self.logger)
         fork.__render_trace.build_kind = self.__render_trace.build_kind
         fork.__archive_trace = copy(self.__archive_trace)

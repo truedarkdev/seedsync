@@ -116,10 +116,12 @@ class RenderProgress:
         if not roots or not (seen - queued <= consumed <= seen) or len(consumed) != len(transfer.rows.consumed):
             return None
         lane = cls(controller, builder, transfer, owner, receipt, roots, queued, continues)
-        if not lane.current():
+        if not lane.owner_current():
             return None
+        # A queued command can block *new* observations, but cannot turn
+        # the previous measured projection into an older cached base.
         transfer.progress.render_peers.update(retain)
-        return lane
+        return lane if lane.current() else None
 
     def __init__(self, controller, builder, transfer, owner, receipt, roots, queued, continues):
         self.controller = controller
@@ -139,6 +141,9 @@ class RenderProgress:
         self.dispatches = dict(controller._Controller__pending_queues)
 
     def current(self):
+        return self.owner_current() and not queue_busy(self.controller._Controller__command_queue)
+
+    def owner_current(self):
         controller, state = self.controller, self.owner.status
         epoch = self.receipt.epoch
         return (not self.owner.closing and not self.owner.operation_count()
@@ -152,7 +157,6 @@ class RenderProgress:
                 and not controller._transfer_settings.pending()
                 and self.queues_current()
                 and not controller._Controller__malformed_status_only_file_ids
-                and not queue_busy(controller._Controller__command_queue)
                 and state.origin(epoch) is self.receipt and not state.retry_active
                 and state.expires_at is not None and datetime.now() < state.expires_at
                 and state.healthy_lease == (state.expires_at, epoch))
@@ -212,7 +216,7 @@ class RenderProgress:
         with interval:
             changed, outcome = self.model.publish_active_lftp_root_counters(
                 accepted, jobs, lambda key: self.current() and self.continues(self.roots[key].active, False),
-                self.controller.transfer_lifecycle.epoch, retire_omitted=False, isolate_listeners=True,
+                self.controller.transfer_lifecycle.epoch, retire_omitted=False, isolate_listeners=True, require_all=True,
             )
         if outcome != "accepted":
             return False

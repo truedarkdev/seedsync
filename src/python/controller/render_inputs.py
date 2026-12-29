@@ -6,8 +6,27 @@ from typing import Callable, Optional
 from model import Model
 from system import SystemFile
 
+from .active_scan_sources import ActiveScanSources
+from .local_scan_sources import LocalScanSources, SourceBuckets
 from .retained_transfer_progress import _RecentLiveTransferSnapshot
 from .transfer_retention import SourceChanges
+
+
+def snapshot_render_sources(local: LocalScanSources, active: ActiveScanSources, remote: SourceBuckets):
+    """Keep the renderer on its original indexes during command-side metadata repair.
+
+    Pair replacement installs a new bucket and pruning replaces a tree.
+    Keep the existing source objects and immutable coverage proofs. Only
+    the controller owns deletion waves and can adopt new scanner results.
+    """
+    selected = LocalScanSources()
+    selected.buckets = local.buckets.copy()
+    selected._scopes = local._scopes.copy()
+    current = ActiveScanSources()
+    current.roots = active.roots.copy()
+    current.file_ids = active.file_ids.copy()
+    current.same_layout = active.same_layout
+    return selected, current, remote.copy()
 
 
 @dataclass
