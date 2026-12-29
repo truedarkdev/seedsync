@@ -19,7 +19,7 @@ from .automatic_placement import _AutomaticMoveBoundary, move_publication_bindin
 from .placement_commands import PlacementCommandScope
 from .placement_completion import MoveBinding, MoveFromStagingResult, PlacementCompletion, PlacementOperation, PlacementOutcome
 from .placement_namespace import file_stamp, is_no_replace_capability_error
-from .placement_observation import LocalMovePublication, _MoveMutationTracker
+from .placement_observation import LocalMovePublication, _MoveMutationOutcome, _MoveMutationTracker
 from .placement_strategy import MovePublicationDeferred, PublicationAttempt
 from .storage_geometry import retry_root_logical_scopes
 
@@ -205,6 +205,25 @@ class PeerLinks:
 
     def owns(self, key: str) -> bool:
         return key in self._jobs
+
+    def retains_moving(self, previous: ModelFile, candidate: ModelFile) -> bool:
+        """Stage can disappear before the link worker returns its journal result."""
+        job = self._jobs.get(candidate.file_id)
+        if (job is None or not job.committed or job.cancelled
+                or job.tracker.outcome is not _MoveMutationOutcome.MUTATED
+                or job.scan is None or job.scan.invalidation is None
+                or job._current() is not previous or not previous.final_move_pending
+                or previous.state != ModelFile.State.DOWNLOADED or not previous.complete_local_coverage
+                or previous.local_size != previous.remote_size or candidate.is_dir or candidate.parent is not None
+                or candidate.state != ModelFile.State.DEFAULT or candidate.local_present or candidate.local_size is not None
+                or candidate.explicitly_stopped or not candidate.remote_present
+                or candidate.remote_size != previous.remote_size
+                or candidate.remote_modified_timestamp != previous.remote_modified_timestamp):
+            return False
+        # The existing reservation keeps Moving authoritative only until
+        # harvest. Settlement still validates Final and requests a rebuild.
+        scans = self._controller._Controller__progressive_local_scan_state
+        return scans.has_pending_root_move(previous.path_pair_id, *job.scan.invalidation)
 
     def blocks(self, key: object) -> bool:
         for job in self._jobs.values():

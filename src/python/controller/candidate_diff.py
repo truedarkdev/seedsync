@@ -464,6 +464,11 @@ class CandidateDiff:
 
     def retain(self, change: ModelDiff.Change, old_file: Optional[ModelFile], new_file: Optional[ModelFile]) -> bool:
         if (change == ModelDiff.Change.UPDATED and old_file is not None and new_file is not None
+                and old_file.final_move_pending and not old_file.is_dir and new_file.local_size is None
+                and (links := getattr(self.moves.controller, "_peer_links", None)) is not None
+                and links.retains_moving(old_file, new_file) is True):
+            return True
+        if (change == ModelDiff.Change.UPDATED and old_file is not None and new_file is not None
                 and old_file.final_move_pending and not old_file.is_dir and new_file.file_id not in self.omitted
                 and new_file.file_id not in self.moves.parked and new_file.file_id not in self.moves.recovering
                 and retains_unread_preview(old_file, new_file, self.candidate,
