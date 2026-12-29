@@ -10,7 +10,7 @@ import re
 import secrets
 import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from heapq import nsmallest
@@ -21,6 +21,7 @@ from common import Constants
 from .placement_artifacts import StagingArtifactBlocked, StagingArtifactWitness
 from .placement_manifest import retirement_entry
 from .placement_namespace import file_metadata, file_stamp, is_no_replace_capability_error
+from . import retirement_overlap
 from .storage_geometry import linux_mountinfo_roots, path_is_within
 
 
@@ -1225,6 +1226,8 @@ def _recover_regular_link(src: str, dst: str, path: str,
                 path_exists(src) or not matches(dst) or not matches(claim):
             return False
         os.unlink(claim)
+        with suppress(Exception):
+            retirement_overlap.unlinked(claim, *identity)
         sync_directory(os.path.dirname(src))
     elif record["phase"] != "deleting" and record["phase"] != "settled":
         return False

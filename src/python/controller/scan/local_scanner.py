@@ -14,6 +14,7 @@ from .coverage import TraversalGaps
 from .local_manifest import LocalRootManifest, confirm_final_folder
 from .schedule import ScanSchedule
 from .staging_origin import StageRun, StageVisit
+from ..retirement_overlap import ClaimWatch
 from common import overrides, Localization, Constants
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import (
@@ -78,6 +79,7 @@ class LocalScanner(IScanner):
         self.__progress_callback: Optional[ScanProgressCallback] = None
         self.__schedule: ScanSchedule | None = None
         self.__stage_run: StageRun | None = None
+        self.claim_watch: ClaimWatch | None = None
         self.__performance_diagnostics = performance_diagnostics
         self.__breadcrumb_trace: object = None
         self.__terminal_manifest: dict[str, dict[str, object]] = {}
@@ -560,6 +562,9 @@ class LocalScanner(IScanner):
             if exclude_name is not None:
                 root_names.discard(exclude_name)
                 staging_names.discard(exclude_name)
+            if self.claim_watch is not None and self.__staging_path is not None and self.__use_temp_file:
+                with suppress(Exception):
+                    self.claim_watch.observe(self.__staging_path, staging_names, root_names)
             aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
             try:
                 manifest = LocalRootManifest(root_names, staging_names, self.__path_pair_id, self.__schedule)
@@ -679,6 +684,10 @@ class LocalScanner(IScanner):
                         # Staging roots share the same manifest authority as
                         # Final roots.  A vanished root must not be published
                         # as a complete authoritative absence.
+                        if (self.claim_watch is not None and self.__staging_path is not None
+                                and self.__staging_scanner.missing_operation == "temporary_stat"):
+                            with suppress(Exception):
+                                self.claim_watch.missing(self.__staging_path, root_name)
                         self.__record_missing_root("staging")
                         if stage_visit is not None:
                             with suppress(Exception):

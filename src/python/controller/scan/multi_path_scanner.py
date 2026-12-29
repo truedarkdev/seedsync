@@ -6,6 +6,7 @@ from typing import Callable, List, Optional
 from .schedule import ScanSchedule, StartupOrder, run_bounded
 from .contract import IScanner, ScannerError, ScanProgressCallback, Traversal
 from .local_scanner import LocalScanner
+from ..retirement_overlap import ClaimWatch
 from .staging_origin import StageRun
 from .remote_scanner import GenerationInstall, RemoteScanLease, RemoteScanner
 from common import overrides
@@ -91,6 +92,14 @@ class MultiPathLocalScanner(IScanner):
         order.take()
         reader.bind_schedule(order)
         return reader
+
+    def watch_retirements(self, watch: ClaimWatch) -> None:
+        selected, = self.__scanners
+        selected.claim_watch = watch
+
+    def record_claim_retry(self) -> None:
+        if self.__performance_diagnostics is not None:
+            self.__performance_diagnostics.increment("local_retired_claim_scan_retries")
 
     def prioritize_path_pair(self, path_pair_id: str) -> None:
         """Reserve one extra startup worker for a newly selected pair."""

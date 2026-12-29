@@ -290,6 +290,7 @@ _COUNTERS = frozenset((
     "settled_paired_child_rows_reused", "remote_pair_render_reused",
     "scan_priority_requests", "scan_priority_interrupts",
     "scan_priority_targeted_runs", "scan_priority_full_followups",
+    "local_retired_claim_scan_retries",
     "model_builder_cache_invalidation_local_files", "model_builder_cache_invalidation_remote_files",
     "model_builder_cache_invalidation_active_files", "model_builder_cache_invalidation_lftp_statuses",
     "model_builder_cache_invalidation_confirmed_local_deletions",

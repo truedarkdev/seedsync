@@ -16,7 +16,7 @@ import sys
 import tempfile
 from typing import Callable, Literal, Optional, Protocol, TypeVar, cast
 
-from . import retirement_journal
+from . import retirement_journal, retirement_overlap
 from .move_copy_ownership import MoveCopyAdmission
 from .native_child_placement import NativeChildPlacement
 from .placement_artifacts import StagingArtifactBlocked, StagingArtifactScope, StagingArtifactWitness
@@ -235,6 +235,10 @@ def remove_published_source(
                     shutil.rmtree(claimed_path)
                 else:
                     os.unlink(claimed_path)
+                    with suppress(Exception):
+                        retirement_overlap.unlinked(
+                            claimed_path, expected_stat.st_dev, expected_stat.st_ino, expected_stat.st_mode,
+                        )
 
         with MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_delete", claimed_path):
             if cleanup_private is not None:

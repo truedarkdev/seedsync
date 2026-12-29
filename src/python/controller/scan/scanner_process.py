@@ -25,6 +25,7 @@ from common.breadcrumb_trace import (
 from common.performance_diagnostics import FixedDurationRecorder, PerformanceDiagnosticsCollector
 from ..observed_lock import ObservedLock
 from ..process_wake import queue_busy
+from ..retirement_overlap import ClaimWatch
 from system import SystemFile
 
 
@@ -722,13 +723,17 @@ class ScannerProcess:
                                     or "\0" in root for root in roots)):
             return False
 
-        def scan() -> None:
+        def attempt(retry_of: int | None = None) -> int | None:
             try:
                 scanner = select(pair, roots)
                 scanner.set_base_logger(self.logger)
                 with self.__scan_admission_lock:
                     if self.__terminate_event.is_set():
-                        return
+                        return None
+                    if retry_of is not None and max(
+                            self.__full_scan_generation_floor,
+                            self.__latest_admitted_generation_by_pair.get(pair, 0)) != retry_of:
+                        return None
                     generation = self.__admit_scan_generation_locked({pair})
 
                 reader = threading.current_thread()
@@ -744,19 +749,43 @@ class ScannerProcess:
                             waiting.difference_update(seen)
 
                 flow = f"{caller}:{generation}"
+                if retry_of is not None:
+                    with suppress(Exception):
+                        scanner.record_claim_retry()
                 with suppress(Exception):
                     self.__record_scan_started({pair}, flow, generation=generation)
-                execute_scan(
-                    scanner, publish, scan_target_path_pair_ids={pair}, generation=generation,
-                    session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
-                    flow_id=flow,
-                )
+                watch = None
+                if caller == "transfer-retirement" and retry_of is None:
+                    with suppress(Exception):
+                        watch = ClaimWatch()
+                        scanner.watch_retirements(watch)
+                try:
+                    result = execute_scan(
+                        scanner, publish, scan_target_path_pair_ids={pair}, generation=generation,
+                        session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
+                        flow_id=flow,
+                    )
+                finally:
+                    if watch is not None:
+                        watch.close()
+                # Preserve the failed generation and its warning. Only a new
+                # traversal can establish coverage after concurrent cleanup.
+                if (watch is not None and result.failed and (missing := result.vanished_stage.get(pair))
+                        and missing not in roots and watch.matched == missing):
+                    return generation
             except _SupersededRetirementScan:
-                return
+                return None
             except Exception:
                 self.logger.warning("Selected Local scan failed, requesting a successor", exc_info=True)
                 if not self.__terminate_event.is_set():
                     self.prioritize_scan(pair, require_successor=True)
+
+            return None
+
+        def scan() -> None:
+            retry_of = attempt()
+            if retry_of is not None:
+                attempt(retry_of)
 
         keys = frozenset((pair, root) for root in roots)
         if self.__inline_scan_active.is_set():
