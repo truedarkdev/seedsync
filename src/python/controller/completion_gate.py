@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Set
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -232,14 +233,22 @@ class CompletionGate:
             if file is None:
                 reason = "model_missing"
             else:
-                if (file.is_dir and file.path_pair_id is not None and self.poll.active
-                        and (self.poll.healthy or self.poll.between_empty_polls)
-                        and file_id not in self.poll.active and file.name not in self.poll.unscoped
-                        and not file.explicitly_stopped and not self.idle()):
+                waiting_folder = (file.is_dir and file.path_pair_id is not None and not file.explicitly_stopped
+                                  and file_id not in self.poll.active and file.name not in self.poll.unscoped)
+                if (waiting_folder and self.poll.active and (self.poll.healthy or self.poll.between_empty_polls)
+                        and not self.idle()):
                     process, _ = self.scans()
                     if isinstance(process, ScannerProcess):
                         process.allow_completion(file.path_pair_id)
                 authority, _ = self.read(file, file_id)
+                if (waiting_folder and authority.blocker in (CompletionBlocker.LOCAL, CompletionBlocker.REMOTE)
+                        and file.name == file.full_path):
+                    # The prior observation can expire while Remote refreshes.
+                    # Revisit early in the next covering traversal, after explicit requests.
+                    with suppress(Exception):
+                        process, _ = self.scans()
+                        if type(process) is ScannerProcess and not stopped(file.full_path, file.path_pair_id):
+                            process.prefer_pending_folder(file.path_pair_id, file.name)
                 reason = authority.blocker.value[0] if authority.blocker is not None else None
                 if authority.blocker is CompletionBlocker.POLL:
                     keep_acknowledgement = self.unchanged_wait(pending, file, stopped, refreshing=refreshing)

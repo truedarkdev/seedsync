@@ -1270,6 +1270,11 @@ class ScannerProcess:
         assert self.__scan_target_queue is not None
         self.__scan_target_queue.prefer_roots(pair, names)
 
+    def prefer_pending_folder(self, pair: str, name: str) -> None:
+        schedule = self.__scan_target_queue
+        if schedule is not None and self.__configured_path_pair_ids and pair in self.__configured_path_pair_ids:
+            schedule.prefer_pending_folder(pair, name)
+
     def force_scan(self, path_pair_id: Optional[str] = None, *, caller: str = "unspecified",
                    first: tuple[str, ...] = ()) -> None:
         """Force process to wake and do an immediate scan"""

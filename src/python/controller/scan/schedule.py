@@ -36,6 +36,7 @@ class StartupOrder:
 class ScanSchedule:
     # Give a completed local result a turn to reach the builder on rapid scans.
     COMPLETION_WINDOW_MS = 600
+    MAX_PENDING_FOLDERS = 32
 
     def __init__(self) -> None:
         self.mutex = Lock()
@@ -44,6 +45,8 @@ class ScanSchedule:
         self._priority: set[str] = set()
         self._waiting_roots: dict[str | None, set[str]] = {}
         self._first_roots: dict[str | None, set[str]] = {}
+        self._waiting_folders: dict[str, set[str]] = {}
+        self._settling: dict[str | None, set[str]] = {}
         self._completion_until: dict[str, float] = {}
 
     def allow_completion(self, pair: str) -> None:
@@ -65,6 +68,13 @@ class ScanSchedule:
         """Attach hints to the next covering scan without changing its scope."""
         with self.mutex:
             self._waiting_roots.setdefault(pair, set()).update(names)
+
+    def prefer_pending_folder(self, pair: str, name: str) -> None:
+        """A bounded secondary preference, never a request for another scan."""
+        with self.mutex:
+            folders = self._waiting_folders.setdefault(pair, set())
+            if len(folders) < self.MAX_PENDING_FOLDERS:
+                folders.add(name)
 
     def next_delay(self, configured: frozenset[str | None] | None, cadence: float) -> float:
         """Wait only until the first pair is due. Explicit requests always wake the scanner."""
@@ -131,16 +141,27 @@ class ScanSchedule:
             pairs = targets if targets is not None else set(self._waiting_roots)
             self._first_roots = {pair: self._waiting_roots.pop(pair) for pair in pairs
                                  if pair in self._waiting_roots}
+            folders = targets if targets is not None else set(self._waiting_folders)
+            self._settling = {pair: self._waiting_folders.pop(pair) for pair in folders
+                              if pair in self._waiting_folders}
             return targets, bool(priority)
 
     def visit_order(self, pair: str | None, names: list[str]) -> list[str]:
         """Only reorder names in the manifest. A hint can never supply a path."""
         first = self._first_roots.get(pair)
+        settling = self._settling.get(pair)
+        if settling:
+            def rank(name: str) -> int:
+                if first and name in first:
+                    return 0
+                return 1 if name in settling else 2
+
+            return sorted(names, key=rank)
         return sorted(names, key=lambda name: name not in first) if first else names
 
     def visit_origin(self, pair: str | None, name: str) -> tuple[str, bool]:
         caller = self._admitted_callers.get(pair, self._admitted_callers.get(None, "periodic"))
-        return caller, name in self._first_roots.get(pair, ())
+        return caller, name in self._first_roots.get(pair, ()) or name in self._settling.get(pair, ())
 
     def _take_priority(self) -> set[str]:
         pairs, self._priority = self._priority, set()
