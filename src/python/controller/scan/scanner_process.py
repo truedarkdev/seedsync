@@ -58,6 +58,10 @@ def force_scan_with_caller(process: object, *args: object, caller: str) -> None:
     bind_force_scan(process, caller=caller)(*args)
 
 
+class _SupersededRetirementScan(Exception):
+    """Unwind an isolated reader whose remaining rows cannot be published."""
+
+
 class _ScannerQueueReleaseMarker:
     """Tiny queue item that lets the feeder release its prior large payload."""
     pass
@@ -651,9 +655,13 @@ class ScannerProcess:
         if not worker.is_alive():
             self.__poll_scan_worker()
 
-    def __local_scan_current(self, pair: str, generation: int) -> bool:
+    def __local_scan_current(self, pair: str, generation: int, *, stop_retirement: bool = False) -> bool:
         # A newer Queue read for a different pair does not invalidate this traversal.
         current = self.root_scan_authority_snapshot(pair)
+        if stop_retirement and current is not None and generation < current[2]:
+            # A covering successor owns this entire pair. Unwind at a
+            # progress boundary without reporting a partial scan as complete.
+            raise _SupersededRetirementScan
         return current is not None and current[2] <= generation <= current[1]
 
     def revisit_after_child(self, pair: str, root: str, generation: int, token: int) -> None:
@@ -715,7 +723,10 @@ class ScannerProcess:
                 waiting = set(roots)
 
                 def publish(result: ScannerResult) -> None:
-                    if not self.__terminate_event.is_set() and self.__local_scan_current(pair, generation):
+                    boundary = (caller == "transfer-retirement" and result.is_progress and not result.failed
+                                and not result.is_scan_final and not result.completed_path_pair_ids)
+                    if not self.__terminate_event.is_set() and self.__local_scan_current(
+                            pair, generation, stop_retirement=boundary):
                         self.__publish_result(result)
                         if waiting and (seen := waiting.intersection(row.name for row in result.files)):
                             self.__readers.visited(reader, pair, seen)
@@ -729,6 +740,8 @@ class ScannerProcess:
                     session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
                     flow_id=flow,
                 )
+            except _SupersededRetirementScan:
+                return
             except Exception:
                 self.logger.warning("Selected Local scan failed, requesting a successor", exc_info=True)
                 if not self.__terminate_event.is_set():
