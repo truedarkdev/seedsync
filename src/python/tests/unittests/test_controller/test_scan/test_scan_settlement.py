@@ -16,7 +16,8 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _con
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
 @pytest.mark.parametrize("blocked", [None, ".hidden", "visible"])
-def test_obsolete_manifest_cannot_release_a_newer_placement(tmp_path, blocked, caplog):
+@pytest.mark.parametrize("caller", ["transfer_retirement", "failed_completion_move"])
+def test_obsolete_manifest_cannot_release_a_newer_placement(tmp_path, blocked, caller, caplog):
     with _controller(tmp_path, tmp_path / "out") as (controller, scan):
         final = tmp_path / "out" / "one"
         stage = tmp_path / "one" / "stage"
@@ -37,7 +38,10 @@ def test_obsolete_manifest_cannot_release_a_newer_placement(tmp_path, blocked, c
         with _denied(final / blocked if blocked else tmp_path / "outside"):
             scan()
             progress = controller.scans.evidence().progressive
-            scan_retired_roots(local, [("first", "one", None)])
+            if caller == "failed_completion_move":
+                local.force_scan("one", caller=caller)
+            else:
+                scan_retired_roots(local, [("first", "one", None)])
             with patch.object(SystemScanner, "scan_single_if_present", between_roots), ThreadPoolExecutor(1) as pool:
                 work = pool.submit(local.run_loop)
                 try:

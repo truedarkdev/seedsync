@@ -105,11 +105,12 @@ def test_recovery_preference_expires_with_its_request(replacement):
     assert schedule.visit_order("one", ["first", *names]) == ["first", *names]
 
 
+@pytest.mark.parametrize("caller", ["transfer_retirement", "failed_completion_move"])
 @pytest.mark.parametrize("event", [
     "manifest", "between", "other_pair", "revisit", "queued", "missing", "base_missing", "replaced",
-    "io_error", "inflight_error", "new_failure", "other_caller", "multi",
+    "io_error", "inflight_error", "new_failure", "other_caller", "multi", "placed_after",
 ])
-def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, event, caplog, monkeypatch):
+def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, caller, event, caplog, monkeypatch):
     final = tmp_path / "one"
     stage = final / "incomplete"
     scanners = []
@@ -166,10 +167,12 @@ def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, event
     try:
         if event == "other_caller":
             process.force_scan("one", caller="final_move", first=("first",))
+        elif caller == "failed_completion_move":
+            process.force_scan("one", caller=caller)
         else:
             scan_retired_roots(process, [("first", "one", None)])
         if event == "multi":
-            process.force_scan("two", caller="transfer_retirement")
+            process.force_scan("two", caller=caller)
         with ThreadPoolExecutor(1) as pool:
             future = pool.submit(process.run_loop)
             try:
@@ -182,9 +185,11 @@ def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, event
                         stage.mkdir()
                 elif event == "missing":
                     temp.unlink()
+                elif event == "placed_after":
+                    temp.rename(stage / "transfer")
                 elif event not in ("io_error", "multi", "other_caller"):
                     temp.rename(final / "transfer")
-                if event in ("manifest", "between", "inflight_error", "new_failure", "multi", "other_caller"):
+                if event in ("manifest", "between", "inflight_error", "new_failure", "multi", "other_caller", "placed_after"):
                     scan_retired_roots(process, [("transfer", "one", None)])
                 elif event == "other_pair":
                     scan_retired_roots(process, [("peer", "two", None)])
@@ -194,6 +199,10 @@ def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, event
                     process.force_scan("one", caller="final_move")
                 process.join(2)
                 assert not process.is_alive()
+                if event == "placed_after":
+                    assert process.root_scan_authority_snapshot("one")[1:] == (2, 2)
+                    (stage / "transfer").rename(final / "transfer")
+                    process.force_scan("one", caller="final_move")
             finally:
                 resume.set()
             future.result(timeout=3)
@@ -202,7 +211,7 @@ def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, event
         later = [row for row in results if row.generation > generation]
         visits_missing = [call.args[2] for call in trace.record.call_args_list if call.args[1] == "staging_visit_missing"]
         assert process.generation == (2 if later else 1)
-        if event in ("manifest", "between", "new_failure"):
+        if event in ("manifest", "between", "new_failure", "placed_after"):
             assert "transfer" not in visits
             assert not visits_missing
             assert not any(row.failed or row.completed_path_pair_ids or row.is_scan_final for row in original)
@@ -214,7 +223,9 @@ def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, event
             else:
                 assert not later[-1].failed and later[-1].completed_path_pair_ids == {"one"}
                 assert {row.name for row in later[-1].files} == {"first", "hold", "transfer"}
-                assert not any(row.is_staging for row in later[-1].files)
+                assert {row.name for row in later[-1].files if row.is_staging} == (
+                    {"transfer"} if event == "placed_after" else set()
+                )
                 assert "Failed to scan local path" not in caplog.text
                 assert "Local scanner missing root" not in caplog.text
             assert process.root_scan_authority_snapshot("one")[1:] == (2, 2)
@@ -236,7 +247,7 @@ def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, event
                 assert later[-1].completed_path_pair_ids == {"two"}
             if event in ("queued", "other_pair", "revisit"):
                 visit, = visits_missing
-                assert visit["trigger"] == "transfer_retirement" and not visit["preferred"]
+                assert visit["trigger"] == caller and not visit["preferred"]
                 assert visit["listed_temporary"] and not visit["listed_final"] and visit["final_now"] == "file"
                 assert visit["operation"] == "temporary_stat" and visit["stage_base"] == "same"
         assert "Selected Local scan failed" not in caplog.text

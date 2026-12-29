@@ -781,16 +781,16 @@ class ScannerProcess:
         if (self.source in (None, "local") and scan_target_path_pair_ids and len(scan_target_path_pair_ids) == 1
                 and self.__scan_target_queue is not None):
             pair, = scan_target_path_pair_ids
-            if self.__scan_target_queue.admitted_caller(pair) == "transfer_retirement":
-                def publish_retirement(result: ScannerResult) -> None:
-                    # The ordinary reader can also be overtaken by a selected
-                    # scan of this whole pair. Never discard an in-flight error.
+            if self.__scan_target_queue.admitted_caller(pair) in ("transfer_retirement", "failed_completion_move"):
+                def publish_progress(result: ScannerResult) -> None:
+                    # A selected retirement can overtake an already running
+                    # recovery. Only yield on progress after a covering admission.
                     if (result.producer == "local" and result.scanned_path_pair_ids == {pair}
                             and _retirement_boundary(result)):
                         self.__local_scan_current(pair, generation, stop_retirement=True)
                     self.__publish_result(result)
 
-                publish = publish_retirement
+                publish = publish_progress
 
         if isinstance(self.__scanner, _ActiveProbes):
             self.__scanner.probe_ready = preview
