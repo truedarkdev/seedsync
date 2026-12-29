@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from datetime import datetime, timedelta
 from typing import Callable, Iterable, Mapping, Optional, TYPE_CHECKING, cast
 
+from common import native_poll
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.breadcrumb_trace import safe_lftp_poll_correlation as _safe_lftp_status_poll_correlation
 from common.root_progress_trace import (
@@ -63,7 +64,7 @@ from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .transfer_progress_publication import (
     ProgressAuthority, ProgressPoll, ProgressPublication, healthy_mirror_sources,
 )
-from .peer_observation import observe_deferred_rebuild, observe_native_poll
+from .peer_observation import observe_cached_build, observe_deferred_rebuild, observe_native_poll
 from .transfer_poll import PollMembership, PollScope, QueueProjection, RunningOwners, idle_completions
 from .extract.observations import ExtractionBatch, trace_results
 from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
@@ -2340,14 +2341,23 @@ class ModelUpdater:
                     model_builder, transfer.rows.consumed,
                     self._continues_regular_counter,
                 )
+            timing = None
+            with suppress(Exception):
+                timing = observe_cached_build(
+                    controller, transfer.rows.intake.source, choice.route.value, scan_wave.drain.active is not None,
+                )
             candidate = CandidatePublication.render(
                 folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
                 self.__retirement_history,
             )
+            with suppress(Exception):
+                native_poll.stamp(timing, "cached_rendered_ns")
             publish_candidate(
                 candidate, observation, self._evict_recent_completion_snapshots,
                 self.completion_trace, self.__archive_trace, tracing, warnings,
             )
+            with suppress(Exception):
+                native_poll.stamp(timing, "cached_published_ns")
             if choice.route is BuildRoute.FULL:
                 transfer.progress.reconcile_initial_measurements(candidate.new_model)
         finish_adoption(candidate, sources, folders, evidence, scan_wave, transfer, choice)

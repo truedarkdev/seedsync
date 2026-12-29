@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from model import ModelFile
 from tests.unittests.test_controller.test_independent_download_updates import Controller, _downloads, _drive, _submit
 from tests.unittests.test_controller.test_rated_peer_storage import _poll
@@ -110,6 +111,7 @@ def _confirm_after_read(controller, tmp_path, pair, case, operation, reply, rend
         native.side_effect = hold
     if case == "late_stop":
         controller._Controller__persist.stopped_file_names.add(peer)
+    controller._Controller__context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
     render.reset_mock()
     controller.runtime_turn.run()
     assert reply == ["ok"]
@@ -119,6 +121,8 @@ def _confirm_after_read(controller, tmp_path, pair, case, operation, reply, rend
         return
     after = owner.status_future
     assert after is not None and after is not before
+    timing = controller._lftp_status.native_observation
+    assert int(timing["submitted_ns"]) <= int(timing["queue_refresh_ns"]) <= int(timing["handoff_ns"])
     assert model.get_file(peer).transferred_size == 20
     render.assert_not_called()
     assert active.has_pending_results()
@@ -148,4 +152,5 @@ def _confirm_after_read(controller, tmp_path, pair, case, operation, reply, rend
     assert not active.has_pending_results()
     assert owner.status_future is None
     assert controller._lftp_status.adopted.statuses is current.statuses
+    assert int(timing["mandatory_ns"]) <= int(timing["harvest_ns"])
     assert model.get_file(peer).transferred_size == 50

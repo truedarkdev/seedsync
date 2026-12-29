@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,7 +17,7 @@ from tests.unittests.test_lftp import test_lftp, test_status_census as frames
 from web import WebAppBuilder
 
 
-@pytest.mark.parametrize("mode", ["enabled", "disabled", "broken", "complete", "mismatch"])
+@pytest.mark.parametrize("mode", ["enabled", "disabled", "broken", "complete", "mismatch", "during_build", "stamp_error"])
 def test_poll_observation(tmp_path, monkeypatch, mode):
     web = BaseTestWebApp()
     web.setUp()
@@ -47,8 +48,40 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
             monkeypatch.setattr(owner._poll_trace, "begin", lambda *_: (token, None, None))
             state = owner._lftp_status
             state.refresh_at()
-            assert owner._get_lftp_status_snapshot() is None
-            future = owner._Controller__lftp_owner.status_future
+            release = Event()
+            if mode in ("during_build", "stamp_error"):
+                if mode == "stamp_error":
+                    monkeypatch.setattr("common.native_poll.stamp", MagicMock(side_effect=RuntimeError))
+                native = backend._Lftp__run_command
+
+                def hold(*args, **kwargs):
+                    assert release.wait(5)
+                    return native.return_value
+
+                native.side_effect = hold
+                builder = owner._Controller__model_builder
+                build = builder.build_model
+
+                def finish(*args, **kwargs):
+                    release.set()
+                    future.result(3)
+                    return build(*args, **kwargs)
+
+            try:
+                assert owner._get_lftp_status_snapshot() is None
+                future = owner._Controller__lftp_owner.status_future
+                if mode in ("during_build", "stamp_error"):
+                    callback = Event()
+                    future.add_done_callback(lambda _: callback.set())
+                    builder.request_rebuild()
+                    with monkeypatch.context() as held:
+                        held.setattr(builder, "build_model", finish)
+                        owner.process()
+                    assert release.is_set() and callback.wait(2)
+                    assert owner._Controller__lftp_owner.status_future is future
+                    assert state.latest is None and not client.get(endpoint).json["peer_placement"]["native_polls"]
+            finally:
+                release.set()
             result = future.result(3)
             assert result.healthy and len(result.statuses) == 2
             assert result.complete is (mode == "complete")
@@ -73,6 +106,15 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
             stamps = [int(event[k]) for k in ("submitted_ns", "start_ns", "end_ns", "accepted_ns")]
             assert stamps == sorted(stamps)
             assert event["adopted"] and event["complete"] is result.complete
+            if mode == "during_build":
+                assert event["cached_builds"] == 1 and event["cached_route"] == "full"
+                times = [int(event[k]) for k in ("submitted_ns", "pending_ns", "cached_start_ns", "end_ns",
+                                                 "worker_return_ns", "cached_rendered_ns", "cached_published_ns",
+                                                 "harvest_ns", "accepted_ns")]
+                assert times == sorted(times)
+                assert int(event["callback_ns"]) >= int(event["worker_return_ns"])
+            elif mode == "stamp_error":
+                assert "worker_return_ns" not in event and "harvest_ns" not in event
             if mode == "complete":
                 assert event["absence"] and "reason" not in event
                 return

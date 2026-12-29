@@ -10,6 +10,13 @@ _current: ContextVar[dict | None] = ContextVar("native_poll", default=None)
 _T = TypeVar("_T")
 
 
+def stamp(event: dict | None, key: str) -> None:
+    """Keep the first occurrence of a fixed scheduling boundary for this poll."""
+    if event is not None:
+        with suppress(Exception):
+            event.setdefault(key, str(monotonic_ns()))
+
+
 def reset_frame() -> None:
     """A connection-grace retry may replace an empty first reply."""
     with suppress(Exception):

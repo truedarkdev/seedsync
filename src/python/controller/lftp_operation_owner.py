@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Callable, Iterator, Literal
 
 import pexpect
 
+from common import native_poll
 from lftp import Lftp, LftpError, LftpJobStatusParserError
 from transfer.observation import poll_transfers
 
@@ -198,14 +199,21 @@ class LftpOperationOwner:
         if not self._render_due and not self._guard_submitted and self.status.render_overrun is not None:
             if start_peer_poll():
                 self._early_read = self._status
+                _emit(native_poll.stamp, self.status.native_observation, "overdue_ns")
 
     def take_guarded_handoff(self, start_peer_poll: Callable[[], bool] | None = None) -> bool:
         """A root Queue guard and a peer poll share one turn before a mandatory render."""
         early, self._early_read = self._early_read, None
+        mandatory = self._render_due
         self._render_due = not self._render_due and (
             self._guard_submitted or (early is not None and early is self._status and not early.future.done())
             or (start_peer_poll is not None and start_peer_poll())
         )
+        if self._status is not None:
+            if mandatory:
+                _emit(native_poll.stamp, self.status.native_observation, "mandatory_ns")
+            elif self._render_due:
+                _emit(native_poll.stamp, self.status.native_observation, "handoff_ns")
         self._guard_submitted = False
         return self._render_due
 
@@ -221,13 +229,19 @@ class LftpOperationOwner:
         executor = self._executor
         if executor is None:
             return False
+        # A reset can replace the observation while a retired read still runs.
+        timing = self.status.native_observation if command.action == "status" else None
+
         def start_command() -> object:
             # Future.running() can become true before this invocation enters.
             # Only the worker that crossed this fence may run while closing.
             with self._start_fence:
                 if self._closing:
                     raise CancelledError("LFTP operation closed before execution")
-            return command.run()
+            result = command.run()
+            if timing is not None:
+                _emit(native_poll.stamp, timing, "worker_return_ns")
+            return result
 
         observe = trace.observe
         run = start_command
@@ -246,6 +260,8 @@ class LftpOperationOwner:
 
         def completed(future: Future[object]) -> None:
             try:
+                if timing is not None:
+                    _emit(native_poll.stamp, timing, "callback_ns")
                 if future.cancelled() and trace.cancelled is not None:
                     _emit(trace.cancelled)
                 if command.action == "status" and observe is not None:
@@ -314,7 +330,12 @@ class LftpOperationOwner:
 
     def completed_status(self) -> LftpStatusPoll | None:
         poll = self._status
-        return poll if poll is not None and poll.future.done() and self._status is poll else None
+        if poll is None or not poll.future.done() or self._status is not poll:
+            if poll is not None and self._status is poll:
+                _emit(native_poll.stamp, self.status.native_observation, "pending_ns")
+            return None
+        _emit(native_poll.stamp, self.status.native_observation, "harvest_ns")
+        return poll
 
     def take_status(self, completed: LftpStatusPoll, epoch: int) -> Literal["accepted", "retired", "epoch_rejected"]:
         """Consume only the completed receipt still owned at the publication fence."""

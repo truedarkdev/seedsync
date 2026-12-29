@@ -9,6 +9,7 @@ import time
 from typing import TYPE_CHECKING
 
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation, safe_lftp_poll_correlation
+from common import native_poll
 from common.performance_diagnostics import DEFERRED_MOVE_SOURCES
 from .lftp_status_intake import LFTP_STATUS_SOURCES, LftpStatusIntake
 
@@ -142,6 +143,24 @@ def observe_peer(
         controller.peer_observations.append(generation, event)
     except Exception:
         pass
+
+
+def observe_cached_build(controller: Controller, source: str, route: str, active: bool) -> dict | None:
+    """Measure only the first required candidate while the worker is outstanding."""
+    try:
+        if source not in ("cached_inflight", "inflight_empty"):
+            return None
+        timing = controller._lftp_status.native_observation
+        if timing is None or controller._Controller__lftp_owner.status_future is None:
+            return None
+        timing["cached_builds"] = min(255, timing.get("cached_builds", 0) + 1)
+        if timing["cached_builds"] == 1:
+            timing.update(cached_route=route, cached_active=active)
+            native_poll.stamp(timing, "cached_start_ns")
+            return timing
+    except Exception:
+        pass
+    return None
 
 
 def observe_native_poll(controller: Controller, scope, membership) -> None:

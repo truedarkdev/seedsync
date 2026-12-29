@@ -133,6 +133,8 @@ class TransferStatusRuntime:
                            or (name, pair) == (dispatch.name, dispatch.path_pair_id) for name, pair, _ in visible)):
                 return False
             self.poll_snapshot()
+            with suppress(Exception):
+                native_poll.stamp(state.native_observation, "queue_refresh_ns")
             return owner.status_future is not None
         receipt = state.origin(epoch)
         if (receipt is None or receipt is not state.latest or not receipt.complete or receipt.unobserved
