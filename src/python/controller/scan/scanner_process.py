@@ -753,8 +753,11 @@ class ScannerProcess:
                     self.prioritize_scan(pair, require_successor=True)
 
         keys = frozenset((pair, root) for root in roots)
-        if self.__inline_scan_active.is_set() and self.__readers.start_batch(keys, scan):
-            return True
+        if self.__inline_scan_active.is_set():
+            if caller == "transfer-retirement":
+                self.__scan_target_queue.prefer_queued_recovery(pair, roots)
+            if self.__readers.start_batch(keys, scan):
+                return True
         self.prefer_roots(pair, frozenset(roots))
         return False
 

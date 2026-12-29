@@ -11,9 +11,98 @@ from common.breadcrumb_trace import BreadcrumbTraceCollector, opaque_trace_corre
 from controller.scan import LocalScanner, MultiPathLocalScanner, ScannerProcess
 from controller.scan.dispatch import scan_retired_roots
 from controller.scan.execution import execute_scan
+from controller.scan.schedule import ScanSchedule
 from model import ModelFile
 from system import SystemScanner
 from tests.unittests.test_controller.test_scan.test_partial_coverage import _during_local_scan
+
+
+@pytest.mark.parametrize("event", ["moved", "explicit", "other_caller", "queue_reader", "late", "io_error"])
+def test_queued_recovery_visits_a_newly_retired_root_before_a_slow_sibling(tmp_path, event, caplog):
+    final = tmp_path / "one"
+    stage = final / "incomplete"
+    stage.mkdir(parents=True)
+    (final / "hold").write_bytes(b"held")
+    trace = Mock()
+    trace.is_effectively_enabled.return_value = True
+    scanner = LocalScanner(str(final), True, staging_path=str(stage), path_pair_id="one")
+    process = ScannerProcess(MultiPathLocalScanner([scanner]), 0, False, source="local", breadcrumb_trace=trace)
+    process.run_init()
+    try:
+        process.force_scan("one", caller="final_move")
+        read = SystemScanner.scan_single_if_present
+        caller = "final_move" if event == "other_caller" else "failed_completion_move"
+        # Hold only the current ordinary reader, leaving the selected reader free.
+        with _during_local_scan(process, "hold"), patch.object(SystemScanner, "scan_single_if_present", read):
+            if event != "late":
+                process.force_scan("one", caller=caller, first=("hold",) if event == "explicit" else ())
+            (stage / "retired").write_bytes(b"ready")
+            if event == "queue_reader":
+                assert process.prioritize_roots("one", ("retired",), caller="queue-local")
+            else:
+                scan_retired_roots(process, [("retired", "one", None)])
+            process.join(2)
+            assert not process.is_alive() and process.generation == 2
+            if event == "late":
+                process.force_scan("one", caller=caller)
+        assert any(row.is_scan_final and row.generation == 2 and not row.failed for row in process.pop_results())
+        if event == "io_error":
+            def deny(owner, name):
+                if name == "retired":
+                    raise OSError(5, "read failed")
+                return read(owner, name)
+
+            with patch.object(SystemScanner, "scan_single_if_present", deny):
+                process.run_loop()
+            failed = process.pop_latest_result()
+            assert failed.failed and failed.failure_origin["failure_site"] == "filesystem_error"
+            return
+        with _during_local_scan(process, "hold"):
+            assert process.root_scan_authority_snapshot("one")[1:] == (3, 3)
+            (stage / "retired").rename(final / "retired")
+        result = process.pop_latest_result()
+        missing = [call.args[2] for call in trace.record.call_args_list if call.args[1] == "staging_visit_missing"]
+        assert process.generation == result.generation == 3
+        if event != "moved":
+            visit, = missing
+            assert visit["trigger"] == caller and visit["operation"] == "temporary_stat"
+            assert visit["preferred"] == (event == "explicit")
+            assert result.failed and result.failure_origin["failure_site"] == "missing_staging_root"
+            return
+        assert not missing and "Failed to scan local path" not in caplog.text
+        assert not result.failed and result.completed_path_pair_ids == {"one"}
+        # The pre-move snapshot cannot claim Final. Only a later scan observes it.
+        assert {file.name: file.is_staging for file in result.files} == {"hold": False, "retired": True}
+        process.force_scan("one", caller="final_move")
+        process.run_loop()
+        later = process.pop_latest_result()
+        assert later.generation == 4 and not later.failed
+        assert {file.name: file.is_staging for file in later.files} == {"hold": False, "retired": False}
+    finally:
+        process.close_queues()
+
+
+@pytest.mark.parametrize("replacement", ["priority", "full", "unrelated"])
+def test_recovery_preference_expires_with_its_request(replacement):
+    schedule = ScanSchedule()
+    names = tuple(str(i) for i in range(schedule.MAX_RECOVERY_ROOTS + 1))
+    schedule.request("one", caller="failed_completion_move")
+    schedule.prefer_queued_recovery("one", names)
+    if replacement == "full":
+        assert schedule.request(None) == "full_replaced"
+        assert schedule.take() == (None, False)
+    else:
+        target = "two" if replacement == "unrelated" else "one"
+        schedule.prioritize(target, None, successor=True)
+        assert schedule.take() == ({target}, True)
+        assert not schedule.visit_origin(target, names[0])[1]
+    if replacement == "unrelated":
+        assert schedule.take() == ({"one"}, False)
+        assert schedule.visit_order("one", ["first", *names]) == [*names[:-1], "first", names[-1]]
+    assert schedule.empty()
+    schedule.request("one", caller="failed_completion_move")
+    assert schedule.take() == ({"one"}, False)
+    assert schedule.visit_order("one", ["first", *names]) == ["first", *names]
 
 
 @pytest.mark.parametrize("event", [

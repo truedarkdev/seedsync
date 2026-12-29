@@ -37,6 +37,7 @@ class ScanSchedule:
     # Give a completed local result a turn to reach the builder on rapid scans.
     COMPLETION_WINDOW_MS = 600
     MAX_PENDING_FOLDERS = 32
+    MAX_RECOVERY_ROOTS = 32
 
     def __init__(self) -> None:
         self.mutex = Lock()
@@ -46,6 +47,7 @@ class ScanSchedule:
         self._waiting_roots: dict[str | None, set[str]] = {}
         self._first_roots: dict[str | None, set[str]] = {}
         self._waiting_folders: dict[str, set[str]] = {}
+        self._recovery_roots: dict[str, set[str]] = {}
         self._settling: dict[str | None, set[str]] = {}
         self._completion_until: dict[str, float] = {}
 
@@ -75,6 +77,16 @@ class ScanSchedule:
             folders = self._waiting_folders.setdefault(pair, set())
             if len(folders) < self.MAX_PENDING_FOLDERS:
                 folders.add(name)
+
+    def prefer_queued_recovery(self, pair: str, roots: tuple[str, ...]) -> None:
+        """A queued recovery may overtake the retirement reader before placement."""
+        with self.mutex:
+            if self.queue.get(pair) == "failed_completion_move":
+                waiting = self._recovery_roots.setdefault(pair, set())
+                for root in roots[:self.MAX_RECOVERY_ROOTS]:
+                    if len(waiting) >= self.MAX_RECOVERY_ROOTS:
+                        break
+                    waiting.add(root)
 
     def next_delay(self, configured: frozenset[str | None] | None, cadence: float) -> float:
         """Wait only until the first pair is due. Explicit requests always wake the scanner."""
@@ -144,6 +156,15 @@ class ScanSchedule:
             folders = targets if targets is not None else set(self._waiting_folders)
             self._settling = {pair: self._waiting_folders.pop(pair) for pair in folders
                               if pair in self._waiting_folders}
+            # A full replacement or priority admission consumes the request
+            # without inheriting its preferences. Explicit roots always win.
+            if targets is None:
+                self._recovery_roots.clear()
+            else:
+                for pair in targets:
+                    recovery = self._recovery_roots.pop(pair, None)
+                    if recovery and self._admitted_callers.get(pair) == "failed_completion_move":
+                        self._settling.setdefault(pair, set()).update(recovery)
             return targets, bool(priority)
 
     def visit_order(self, pair: str | None, names: list[str]) -> list[str]:
