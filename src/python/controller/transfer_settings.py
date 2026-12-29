@@ -18,8 +18,8 @@ if TYPE_CHECKING:
 
 
 class TransferSettings:
-    def __init__(self, exclude_patterns: str = "") -> None:
-        self.lock = Lock()
+    def __init__(self, exclude_patterns: str = "", *, lock=None) -> None:
+        self.lock = Lock() if lock is None else lock
         self.requested = False
         self.exclude_patterns = exclude_patterns
         self._revision = self._accepted = 0

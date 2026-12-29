@@ -18,6 +18,7 @@ from transfer.observation import poll_transfers
 
 from .lftp_operation_settlement import LftpOperation, LftpSettlementActions, SettledQueueOperation, drain_lftp_operations
 from .lftp_status_intake import LftpStatusResult, LftpStatusState
+from .lock_observation import status_entry
 from .queue_admission import RootQueueGuard
 
 if TYPE_CHECKING:
@@ -150,11 +151,11 @@ class LftpQueueEvents:
 class LftpOperationOwner:
     """The controller thread changes ownership; executor callbacks wake it."""
 
-    def __init__(self, wake: Callable[[], None]):
+    def __init__(self, wake: Callable[[], None], *, start_fence=None):
         self._wake = wake
         self._executor: Executor | None = None
         self._closing = False
-        self._start_fence = Lock()
+        self._start_fence = Lock() if start_fence is None else start_fence
         self._shutdown_started = False
         self._operations: list[LftpOperation] = []
         self._guard_submitted = False
@@ -236,7 +237,7 @@ class LftpOperationOwner:
         def start_command() -> object:
             # Future.running() can become true before this invocation enters.
             # Only the worker that crossed this fence may run while closing.
-            with self._start_fence:
+            with status_entry(timing, self._start_fence), self._start_fence:
                 if self._closing:
                     raise CancelledError("LFTP operation closed before execution")
             result = command.run()

@@ -88,7 +88,7 @@ from .queue_status_reconciliation import QueueStatusReconciler, retire_missing_q
 from .queue_readiness import QueueReadiness, QueueScanState
 from .queue_retry_scheduler import QueueRetryScheduler
 from .queue_collision_admission import COLLISION_CLAIM_SCAN_LIMIT as _COLLISION_CLAIM_SCAN_LIMIT
-from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
+from .observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock, command_queue
 from .owner_decisions import OwnerDecisions
 from .pair_activity import CommandActivity, PairActivityReader, PairRelocations, PlacementActivity
 from .pair_work import PairWork
@@ -428,7 +428,8 @@ class Controller:
         self._queue_resets = QueueResets(self.wake_process)
         self.__folder_writes = FolderWrites[_FolderWriteCommand, Controller.Command](persist, self.wake_process, self.logger)
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
-        self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process())
+        status_start = ObservedLock("status_start", self.logger)
+        self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process(), start_fence=status_start)
         self._lftp_status = self.__lftp_owner.status
         # Diagnostic-only lineage for the current PTY status poll.
         self._poll_trace = PollTrace()
@@ -445,7 +446,8 @@ class Controller:
         self.__queue_executor_info_emitter = executor_trace.emitter_for(trace)
 
         # The command queue
-        self.__command_queue = Queue()
+        queue_lock = ObservedLock("command_queue", self.logger)
+        self.__command_queue = command_queue(queue_lock)
         self._command_sequence = CommandSequence()
         self.__command_flow_lock = ObservedLock("command_flow", self.logger)
         # Runtime-only Queue intents waiting for collision comparison or a
@@ -468,16 +470,19 @@ class Controller:
         self.__model_lock = ObservedLock("model", self.logger, reentrant=True)
         self.__bind_model_reads()
         self.__persist_state_lock = persist.state_lock_for_monitor(self.logger)
+        refresh = ObservedLock("path_refresh", self.logger)
+        settings = ObservedLock("transfer_settings", self.logger)
+        moves = ObservedLock("move_reservations", self.logger)
         self.__lock_monitor = ControllerLockMonitor(
             (self.__work_state_lock, self.__model_lock, listeners_lock, self.__command_flow_lock,
-             self.__persist_state_lock, self.decisions.admission),
+             self.__persist_state_lock, self.decisions.admission, refresh, settings, moves, queue_lock, status_start),
             getattr(context, "performance_diagnostics", None),
         )
         self.lock_observations = self.__lock_monitor.observations
         self.__progress_publication_epoch = 0
         self.download_starts = DownloadStartLifecycle()
-        self._path_pair_refresh = PathPairRefreshRequests()
-        self._transfer_settings = TransferSettings()
+        self._path_pair_refresh = PathPairRefreshRequests(refresh)
+        self._transfer_settings = TransferSettings(lock=settings)
 
         # Model builder
         self.__model_builder = ModelBuilder(publish_rendered_roots=False)
@@ -507,7 +512,7 @@ class Controller:
         self.__pending_completion_progress = PendingCompletionProgress()
         self._root_retries = RootMoveRetries()
         self.__child_retries = ChildPlacementRetries(self.__MOVE_RETRY_DELAYS)
-        self._move_attempts = MoveReservations()
+        self._move_attempts = MoveReservations(lock=moves)
         self._retain_runtime = retain_runtime
         self.__malformed_status_only_file_ids = set()
         self._auto_purge = AutoPurgeCandidates()

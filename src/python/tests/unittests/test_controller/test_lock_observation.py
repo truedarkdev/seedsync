@@ -6,7 +6,7 @@ from time import monotonic_ns
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from controller.lock_observation import accepted_poll, direct_publication, writer_turn
+from controller.lock_observation import accepted_poll, direct_publication, status_entry, writer_turn
 from controller.observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
 
 
@@ -23,7 +23,9 @@ class TestLockObservation(TestCase):
         return self.history.snapshot(1, self.polls, HOLD_LIMIT_NS)
 
     def test_writer_and_bystander_have_different_effects(self):
-        for writer in (True, False):
+        # Start with the bystander, before the writer intentionally fills
+        # the secondary ring with probes on a potentially coarse clock.
+        for writer in (False, True):
             with self.subTest(writer=writer):
                 self._held(writer)
 
@@ -86,7 +88,8 @@ class TestLockObservation(TestCase):
                         probe = Thread(target=lambda: self.lock.acquire(False))
                         probe.start()
                         probe.join(2)
-                    self.assertEqual("waiting", self.snapshot()["waits"][0]["result"])
+                    still_waiting = self.snapshot()
+                    self.assertEqual([row["sequence"]], still_waiting["active_wait_sequences"])
             thread.join(2)
         self.assertTrue(resumed.is_set())
         sample = self.snapshot()
@@ -99,6 +102,13 @@ class TestLockObservation(TestCase):
         self.assertGreater(progress["ready_to_harvest_us"], 0)
         self.assertEqual(completed["wait_us"] if writer else 0, progress["ready_to_harvest_wait_us"])
         self.assertEqual([completed["sequence"]] if writer else [], progress["ready_to_harvest_wait_sequences"])
+        if writer:
+            self.assertIsNone(progress["handoff_probes"])  # Unrelated history overflowed.
+        else:
+            self.assertEqual(1, progress["handoff_other_waits"])
+            self.assertEqual(0, progress["handoff_probes"])
+            self.assertEqual(progress["ready_to_harvest_us"], progress["handoff_unattributed_us"])
+        self.assertIsNone(progress["worker_fence_wait_us"])
         self.assertEqual([], progress["direct_wait_sequences"])
         self.assertEqual(0, progress["direct_wait_us"])
         self.assertEqual(0, progress["accepted_to_direct_wait_us"])
@@ -211,3 +221,57 @@ class TestLockObservation(TestCase):
         current, = self.history.snapshot(2, [], HOLD_LIMIT_NS)["render_publications"]
         self.assertIsNone(current["submitted_ns"])
         self.assertEqual(["failed", "reset", "new"], applied)
+
+    def test_native_entry_missing_disabled_and_failed_clocks_preserve_execution(self):
+        for timing in (None, {}, {"submitted_ns": "outside", "generation": 1}):
+            with status_entry(timing, self.lock), self.lock:
+                self.assertTrue(self.lock._is_owned())
+            self.assertFalse(self.lock._is_owned())
+        receipt = {"generation": 1, "submitted_ns": "12"}
+        with patch("controller.lock_observation.monotonic_ns", side_effect=OSError):
+            with self.assertRaisesRegex(ValueError, "original"):
+                with status_entry(receipt, self.lock), self.lock:
+                    raise ValueError("original")
+        self.assertNotIn("worker_entry_ns", receipt)
+        self.assertTrue(self.lock.acquire(False))
+        self.lock.release()
+
+    def test_worker_wait_can_belong_to_a_render_without_a_status_harvest(self):
+        fence = ObservedLock("status_start", Mock())
+        history = ControllerLockMonitor((self.lock, fence), self.metrics).observations
+        timing = dict(generation=1, submitted_ns=str(monotonic_ns()))
+        waiting = Event()
+        original = history.start
+
+        def observe(*args):
+            wait = original(*args)
+            waiting.set()
+            return wait
+
+        def run():
+            with status_entry(timing, fence), fence:
+                pass
+
+        with patch.object(history, "start", side_effect=observe):
+            with fence:
+                thread = Thread(target=run)
+                thread.start()
+                self.assertTrue(waiting.wait(2))
+                Event().wait(.03)
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+        with writer_turn(self.lock):
+            with history.render_publication(timing):
+                pass
+            with history.render_publication(dict(timing, worker_fence_end_ns="invalid")):
+                pass
+        sample = history.snapshot(1, [], HOLD_LIMIT_NS)
+        self.assertEqual([], sample["progress"])
+        wait, = sample["waits"]
+        complete, incomplete = sample["render_publications"]
+        self.assertEqual("status_worker", wait["role"])
+        self.assertGreater(wait["wait_us"], 0)
+        self.assertEqual(wait["wait_us"], complete["worker_fence_wait_us"])
+        self.assertEqual([wait["sequence"]], complete["worker_fence_wait_sequences"])
+        self.assertIsNone(incomplete["worker_fence_wait_sequences"])
+        self.assertIsNone(incomplete["worker_fence_wait_us"])

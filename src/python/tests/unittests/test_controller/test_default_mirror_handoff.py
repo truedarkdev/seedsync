@@ -212,6 +212,7 @@ def test_controller_joins_real_native_harvest_and_counter_attempt(tmp_path):
         snapshot = owner.lock_observations.snapshot(generation, polls, HOLD_LIMIT_NS)
         assert set(snapshot["holds"]) == {
             "work_state", "model", "model_listeners", "command_flow", "persist_state", "turn_admission",
+            "path_refresh", "transfer_settings", "move_reservations", "command_queue", "status_start",
         }
         progress = snapshot["progress"][-1]
         assert progress["accepted_ns"] == polls[-1]["accepted_ns"]

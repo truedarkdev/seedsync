@@ -23,6 +23,7 @@ from common.breadcrumb_trace import (
     trace_session_digest,
 )
 from common.performance_diagnostics import FixedDurationRecorder, PerformanceDiagnosticsCollector
+from ..observed_lock import ObservedLock
 from ..process_wake import queue_busy
 from system import SystemFile
 
@@ -425,7 +426,12 @@ class ScannerProcess:
         # coordinator is recycling a worker.  Keep it process-owned until a
         # scan admission atomically transfers it to the scanner copied by that
         # worker.  In particular, never mutate a scanner while it is scanning.
-        self.__scan_admission_lock = threading.RLock()
+        # Admission spans worker startup. A controller draining remote
+        # fingerprints can block here before it harvests a ready result.
+        side = source if type(source) is str and source in ("active", "local", "remote") else "unknown"
+        self.__scan_admission_lock = ObservedLock(
+            "scanner_admission_" + side, self.logger, reentrant=True, writer_callback=True,
+        )
         self.__latest_admitted_generation_by_pair: dict[str, int] = {}
         self.__full_scan_generation_floor = 0
         self.__pending_accepted_root_fingerprints: object = {}

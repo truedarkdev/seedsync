@@ -23,8 +23,8 @@ from .retry_root_proof import (
 class MoveReservations:
     """Fence overlapping logical scopes. Never hold the lock during filesystem work."""
 
-    def __init__(self) -> None:
-        self.lock = Lock()
+    def __init__(self, *, lock=None) -> None:
+        self.lock = Lock() if lock is None else lock
         self.entries: dict[str, object] = {}
 
     @staticmethod

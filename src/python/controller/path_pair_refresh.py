@@ -19,13 +19,14 @@ from .path_pair_activation import PathPairActivation, PathPairRuntimeRestoreErro
 from .path_pair_runtime import PathPairProgressHandoff, PathPairRuntime
 
 if TYPE_CHECKING:
+    from .observed_lock import ObservedLock
     from model import Model, ModelFile
     from .process_shutdown import ProcessShutdown
 
 
 
 class PathPairRefreshRequests:
-    def __init__(self, lock: LockType | RLock | None = None) -> None:
+    def __init__(self, lock: LockType | RLock | ObservedLock | None = None) -> None:
         self.lock = Lock() if lock is None else lock
         self._changed = Condition(self.lock)
         self.requested = False

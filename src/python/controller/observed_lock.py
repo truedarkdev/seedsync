@@ -2,8 +2,9 @@
 
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from queue import Queue
 import sys
-from threading import Event, Lock, RLock, Thread, get_ident, local
+from threading import Condition, Event, Lock, RLock, Thread, get_ident, local
 from time import monotonic_ns
 
 from .lock_diagnostics import owner_location
@@ -40,6 +41,9 @@ class _Hold:
 
 def lock_caller_site() -> str:
     caller = sys._getframe(2)
+    # Condition.__enter__ and Queue.qsize/put/get otherwise hide the caller.
+    while caller.f_back is not None and caller.f_globals.get("__name__") in ("threading", "queue"):
+        caller = caller.f_back
     return f"{caller.f_code.co_qualname}:{caller.f_lineno}"
 
 
@@ -58,6 +62,12 @@ class ObservedLock:
 
     def current_hold(self):
         return self._hold
+
+    def _is_owned(self):
+        # Condition.notify/wait must not probe a held non-reentrant lock
+        # through acquire(False) and manufacture a contention event.
+        owner = self._hold
+        return owner is not None and owner.thread_id == get_ident()
 
     def set_logger(self, logger):
         self._logger = logger
@@ -167,6 +177,16 @@ class ObservedLock:
         except Exception:
             # Diagnostic delivery is independent from lock ownership.
             pass
+
+
+def command_queue(mutex: ObservedLock) -> Queue:
+    """Bind all three conditions to one mutex before the queue escapes."""
+    queue = Queue()
+    queue.mutex = mutex
+    queue.not_empty = Condition(mutex)
+    queue.not_full = Condition(mutex)
+    queue.all_tasks_done = Condition(mutex)
+    return queue
 
 
 class ControllerLockMonitor:

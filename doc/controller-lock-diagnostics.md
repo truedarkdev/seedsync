@@ -5,8 +5,9 @@ with performance diagnostics enabled. Read `controller_locks` and
 `peer_placement.native_polls` from the same response. The live view is
 bounded and local to the process. Save it before reset or replacement.
 
-1. For a stalled controller inspect `waits` for `result=waiting` and a
-   non-null `writer_turn_ns`. Check the waiter site, elapsed `wait_us`,
+1. For a stall, match `active_wait_sequences` to `waits[].sequence`.
+   Inspect `role` for a waiting `writer`, `status_worker` or `other` caller.
+   Check the waiter site, elapsed `wait_us`,
    initial owner site and thread, and the current `holds` entry for that
    lock. Owner handoff can occur during one acquisition. Use the existing
    contention log and the one-second hold alarm for the owner's code
@@ -37,8 +38,24 @@ bounded and local to the process. Save it before reset or replacement.
    A long handoff with short writer waits still calls for examining the
    mandatory turn, rendering, command dispatch, CPU pressure or other work.
 
+## Reading a late update
+
+| Field on the progress row | Interpretation |
+| --- | --- |
+| `worker_dispatch_us` | Native submission to worker entry. Serial executor backlog and scheduling can both contribute. This interval precedes the measured worker mutex. |
+| `worker_fence_wait_us` of `worker_fence_us` | Blocking on the status worker start fence. Match `worker_fence_wait_sequences` to the wait rows and check their native `submitted_ns`. Closing the executor also takes this fence. |
+| `ready_to_harvest_wait_us` | Time the controller writer actually spent in contended acquisitions after the result was ready and before harvest. |
+| `handoff_other_waits` and `handoff_probes` | Overlapping waits by other callers and failed nonblocking probes during the same handoff. Neither count is writer blocking time. |
+| `handoff_unattributed_us` | The remaining handoff time. Check mandatory work, rendering, scheduling and unmeasured waits. Zero measured writer wait leaves the whole interval unattributed. |
+
+A null field means unknown. Coverage for worker and bystander samples starts
+at `worker_covered_from_ns` and `other_covered_from_ns` respectively.
+An active worker may already have a wait row before it has an accepted
+result. An unmatched request must remain separate from the latest poll.
+
 Each generation retains up to 64 turns, 64 render publication attempts,
-64 writer contentions and 64 other contentions. Sampling probes cannot evict a writer wait. An unfinished wait
+64 writer or native status contentions and 64 other contentions.
+Sampling probes cannot evict a writer wait. An unfinished wait
 has a null end. A null duration means a missing or reversed boundary, an
 unfinished attempt, or timing before `covered_from_ns`. Check `last_gap_ns`
 for disabled or busy collection and compare the oldest retained turn and
@@ -56,6 +73,8 @@ accepted poll. Each attempt to publish counters has its own `sequence` and
 for the model call itself. `ready_to_render_wait_us` covers the portion of
 writer waits between the native completion callback and this attempt.
 It is unknown if either native stamp is missing or the order is invalid.
+Each attempt also carries the worker dispatch and start-fence fields,
+including requests that never appear in the ordinary accepted poll list.
 Intervals can overlap a later harvest or retry. Do not add them together.
 
 Match `submitted_ns` to `peer_placement.render_previews` in the same process
@@ -72,7 +91,12 @@ a revision while the writer waits to notify a stream. The wait establishes
 delay to synchronous notification and subsequent work. Check consumer
 evidence separately for actual browser delivery. These are classes of
 per-stream mutexes. No stream identity, pair or subscriber is retained.
-The fixed `holds` map covers the six permanent locks only.
+The fixed `holds` map covers the eleven permanent locks only.
+Likewise, `scanner_admission_remote`, `scanner_admission_local`,
+`scanner_admission_active` and `scanner_admission_unknown` waits carry
+their own initial owner. A scanner can hold admission while starting
+a worker. Check the wait site to distinguish a blocking fingerprint
+update from a failed nonblocking proof check.
 
 ## Coverage
 
@@ -81,8 +105,9 @@ The fixed `holds` map covers the six permanent locks only.
 | Controller work state, model, command flow, persistence state and turn admission | Monitored holds and contention. A rejected concurrent turn or other probe contributes zero blocking time. |
 | Live model listener registry and download snapshot commit | Monitored as `model_listeners`. Detached builder models retain private locks. Listener callbacks run outside this registry lock. |
 | Scoped and summary SSE listeners | Writer waits on the per-stream callback mutex are measured separately from the registry. A callback for another scope can return without touching this lock. |
-| Status worker start fence and shutdown, scanner admission and publication, filesystem gates | Separate worker or scanner ownership. Inspect native worker and scan clocks. These ordinary locks have no individual wait records here. |
-| Pair reservations, download starts, path refresh, move and collision ownership, transfer settings, queue and cleanup | Ordinary short locks and logical reservations can defer work. No per-lock timing in this view. |
+| Command queue, transfer settings, path refresh, move reservations | The command drain and configuration turn can block before the model update. The queue conditions share one mutex. Time asleep on a condition and the lifetime of a logical reservation are separate from lock ownership. |
+| Native status worker start fence | A submitted status request is linked by its submission stamp. Other commands, probes and shutdown do not acquire a status identity. |
+| Pair relocation reservations, download start registration, scan schedule and result queues, collision ownership, private frame capture and cleanup | Separate control paths. This view cannot measure waits on these mutexes. |
 | Model query registrations, lazy child guards, event internals and downstream consumers | Reader-side waits, network writes and browser work remain outside this measurement. Check model versions and consumer timing. |
 
 A zero means no measured blocking in that covered interval on the monitored
