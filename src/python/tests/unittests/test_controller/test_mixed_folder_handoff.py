@@ -621,6 +621,103 @@ def test_folder_tracks_held_child_copy_after_retirement(tmp_path, monkeypatch, l
                 assert (final / name).read_bytes() == (remote / name).read_bytes()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires descriptor-anchored child placement")
+@pytest.mark.parametrize("fallback", [False, True])
+def test_preparing_child_defers_only_blocked_sibling_publication(tmp_path, monkeypatch, fallback):
+    import errno
+    from threading import Event
+    from controller import placement_publication
+    from controller.stage_execution import StageExecution
+
+    if fallback:
+        monkeypatch.setattr(placement_publication, "strict_placement_rename",
+                            lambda *_: OSError(errno.EXDEV, "copy required"))
+    device = tmp_path if fallback else "/dev/shm"
+    with tempfile.TemporaryDirectory(dir=device) as output, _controller(tmp_path, Path(output)) as (owner, scan):
+        owner._Controller__explicit_staging_path_configured = True
+        final = Path(output) / "one" / "series"
+        stage = tmp_path / "one" / "stage" / "series"
+        remote = tmp_path / "one" / "remote" / "series"
+        for root in (remote, final, stage):
+            root.mkdir()
+        children = ("copying", "sibling1", "sibling2")
+        for name in ("in-final", *children, "last"):
+            (remote / name).write_bytes(name.encode().ljust(4096, b"x"))
+        shutil.copy2(remote / "in-final", final / "in-final")
+        key = ModelFile.build_file_id("series", "one")
+        entered, release = Event(), Event()
+        native = placement_publication.copy_regular_file_to_temporary
+        anchored = StageExecution.anchored
+        attempts = []
+
+        def hold(*args, **kwargs):
+            entered.set()
+            assert release.wait(8)
+            return native(*args, **kwargs)
+
+        def observe(self, scope, *args, **kwargs):
+            attempts.append(scope.child)
+            return anchored(self, scope, *args, **kwargs)
+
+        def tick():
+            owner._lftp_status.next_poll_at = None
+            owner._Controller__local_scan_process.run_loop()
+            owner._Controller__active_scan_process.run_loop()
+            owner.process()
+
+        monkeypatch.setattr(placement_publication, "copy_regular_file_to_temporary", hold)
+        with _denied(final.parent / "unrelated"):
+            _queue(owner, scan, key, "series", 20480, 20352)
+            for name in children:
+                shutil.copy2(remote / name, stage / name)
+            (stage / "last").write_bytes(b"x" * 2048)
+            try:
+                _retire(owner)
+                scan()
+                _drive(owner, entered.is_set)
+                copying = owner.placement_continuity.copies.copying_child("one", "series")
+                assert copying in {"series/" + name for name in children}
+                siblings = {"series/" + name for name in children} - {copying}
+                monkeypatch.setattr(StageExecution, "anchored", observe)
+                for _ in range(3):
+                    tick()
+                assert attempts == []
+                assert all((stage / name).exists() and not (final / name).exists() for name in children)
+                # Even a busy lane cannot hide an existing destination.
+                collision = sorted(siblings)[0]
+                destination = final.parent / collision
+                destination.write_bytes(b"occupied")
+                try:
+                    owner._finalize_staging_child("series", destination.name, "one")
+                    assert attempts == [collision]
+                    assert destination.read_bytes() == b"occupied"
+                finally:
+                    destination.unlink()
+                attempts.clear()
+                # A changed owner must not suppress ordinary admission.
+                with monkeypatch.context() as change:
+                    epochs = owner.transfer_lifecycle.epochs
+                    identity = ModelFile.build_file_id(copying, "one")
+                    change.setitem(epochs, identity, epochs.get(identity, 0) + 1)
+                    tick()
+                    assert siblings.issubset(attempts)
+                attempts.clear()
+            finally:
+                release.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not all((final / name).exists() for name in children):
+                scan()
+                owner.process()
+                time.sleep(0.005)
+            assert siblings.issubset(attempts)
+            assert owner._Controller__lftp.queue.call_count == 1
+            for name in children:
+                assert (final / name).read_bytes() == (remote / name).read_bytes()
+                assert not (stage / name).exists()
+            assert (stage / "last").stat().st_size == 2048
+            assert not (final / "last").exists()
+
+
 @pytest.mark.parametrize("risk", ["match", "wrong_move", "short", "sidecar", "extra", "missing", "collision"])
 def test_handoff_requires_exact_stage_remainder(risk):
     def tree(names, staged, size=3):

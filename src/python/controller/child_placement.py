@@ -112,6 +112,7 @@ class AnchoredChild:
     paths: tuple[str, str, str, str]
     parents: tuple[int, int]
     source_stat: os.stat_result
+    final_absent: bool
 
     def still_matches(self, remote: tuple[int, int]) -> bool:
         current = os.lstat(self.paths[2])
@@ -152,8 +153,9 @@ def _prepare(
     try:
         if stat.S_ISLNK(os.lstat(destination).st_mode):
             return unavailable
+        final_absent = False
     except FileNotFoundError:
-        pass
+        final_absent = True
     try:
         info = os.lstat(source)
     except FileNotFoundError:
@@ -165,7 +167,7 @@ def _prepare(
         return MoveFromStagingResult.DEFERRED
     if not stat.S_ISREG(info.st_mode):
         return MoveFromStagingResult.FAILED
-    return AnchoredChild((staging, final, source, destination), (src, dst), info)
+    return AnchoredChild((staging, final, source, destination), (src, dst), info, final_absent)
 
 
 @dataclass(frozen=True)
@@ -608,6 +610,16 @@ class ChildPlacement:
                     retirement = binding, anchor.source_stat
                 if self.merge is not None and retirement is None:
                     return MoveFromStagingResult.DEFERRED
+                # Both fresh native intents and private copies need this folder's
+                # lane. Keep the first source bind and existing Final checks above.
+                # A wake after preparation retries with fresh anchors and controls.
+                if (self.native is not None and sys.platform.startswith("linux") and scope.pair_id is not None
+                        and self.merge is None and self.resume is None and anchor.final_absent and copy is not None):
+                    # Uncertain ownership or journal state needs normal admission.
+                    with suppress(Exception):
+                        if (copy.preparing_sibling(scope.pair_id, scope.root)
+                                and (retirement is None or not retirement_journal.path_exists(retirement[0].path))):
+                            return MoveFromStagingResult.DEFERRED
                 activity = None
                 # A native rename can still fall back to a private copy.
                 # Only a submitted copy consumes this presentation identity.

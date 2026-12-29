@@ -67,6 +67,12 @@ class MoveCopyAttempt:
     def owns(self, key: tuple[object, ...], *, preparing: bool = False) -> bool:
         return self._current() and self._lane.owns_target(self._target, key, preparing=preparing)
 
+    def preparing_sibling(self, pair: str, root: str) -> bool:
+        """Only defer on the selected lane. Check controller authority outside its lock."""
+        work = self._lane.preparing_peer(self._target)
+        return (isinstance(work, ChildCopyActivity) and work.pair == pair and work.root == root
+                and self._current() and work.current())
+
     def prepare(
             self, key: tuple[object, ...], admission: MoveCopyAdmission,
             copy_file: Callable[[str, str], str], source_is_current: Callable[[], bool], *,

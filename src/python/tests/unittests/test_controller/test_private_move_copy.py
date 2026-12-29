@@ -160,7 +160,8 @@ def test_copy_errors_are_reported_once_and_leave_owned_cleanup(layout):
         raise OSError(errno.ENOSPC, "synthetic full filesystem")
 
     def request(target):
-        return owner.request(target, (target,), str(source), source.stat(), str(final), failure)
+        return owner.request(target, (target,), str(source), source.stat(), str(final), failure,
+                             publication_source=(target,))
 
     try:
         assert request("one") is None
@@ -170,8 +171,16 @@ def test_copy_errors_are_reported_once_and_leave_owned_cleanup(layout):
         assert not owner.owns_target("one", ("one",), preparing=True)
         assert not owner.take_ready_signal("one")
         assert not list(final.glob("*.lftp-pget-status"))
+        release.clear()
+        entered.clear()
         assert request("two") is None
+        assert entered.wait(2)
+        assert owner.preparing_peer("one") is None
+        assert owner.preparing_peer("two") is None
+        assert owner.preparing_peer("three") == ("two",)
+        release.set()
         wait_for(lambda: owner.take_ready_signal("two"))
+        assert owner.preparing_peer("three") is None
         for target in ("one", "two"):
             with pytest.raises(OSError):
                 request(target)

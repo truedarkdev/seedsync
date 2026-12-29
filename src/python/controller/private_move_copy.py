@@ -893,6 +893,15 @@ class PrivateMoveCopy:
             return (job is not None and job.target == target and job.key[:len(binding)] == binding
                     and job.publication_source == publication_source)
 
+    def preparing_peer(self, target: str) -> tuple[object, ...] | None:
+        """Snapshot the work blocking a new target, leaving prior failures observable."""
+        with self._lock:
+            job = self._publishing_copy_locked(submitted=True)
+            if (job is None or job.thread is None or job.ready or job.target in (None, target)
+                    or self._cleanup_blocked or target in self._failures):
+                return None
+            return job.publication_source
+
     def current_publication_source(self) -> tuple[object, ...] | None:
         """Snapshot only. Never check controller ownership while holding the lane lock."""
         with self._lock:
