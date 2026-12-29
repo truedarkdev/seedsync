@@ -66,12 +66,14 @@ def test_waiting_mirror_retains_measurement_over_initial_active_zero(tmp_path, e
             os.utime(remote / folder, (1_600_000_000,) * 2)
             owner._Controller__remote_scan_process.run_loop()
         versions.clear()
-        if event == "verified":
+        if event not in ("zero", "expired"):
             build = builder.build_model
 
             def finish(*args, **kwargs):
                 result = build(*args, **kwargs)
-                owner._Controller__local_scan_process._ScannerProcess__run_inline_scan()
+                owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
+                if event == "verified":
+                    owner._Controller__local_scan_process._ScannerProcess__run_inline_scan()
                 return result
             with patch.object(builder, "build_model", finish):
                 _turn(owner, *peers)
@@ -79,6 +81,10 @@ def test_waiting_mirror_retains_measurement_over_initial_active_zero(tmp_path, e
             _turn(owner, *peers, active=event == "zero")
         if event == "stopped":
             assert _record(owner, key)["state"] != "downloading"
+            with patch.object(DeleteCommand, "start_worker") as launch:
+                _submit(owner, Controller.Command.Action.DELETE_REMOTE, key)
+                owner._Controller__process_commands()
+                assert launch.call_count == 1
             return
         assert key in owner._pending_completions and key in owner._pending_completions.folders
         assert all(_record(owner, job.file_id)["view"]["status"] == "downloading" for job in peers)
@@ -90,6 +96,10 @@ def test_waiting_mirror_retains_measurement_over_initial_active_zero(tmp_path, e
                 _turn(owner, *peers)
             assert key not in owner._pending_completions.folders
             assert _record(owner, key)["view"]["transferred"] == 0
+            with patch.object(DeleteCommand, "start_worker") as launch:
+                _submit(owner, Controller.Command.Action.DELETE_REMOTE, key)
+                owner._Controller__process_commands()
+                assert launch.call_count == 1
             return
         if event == "new_job":
             replacement = LftpJobStatus(7, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, folder, "")
@@ -97,6 +107,12 @@ def test_waiting_mirror_retains_measurement_over_initial_active_zero(tmp_path, e
             replacement.total_transfer_state = LftpJobStatus.TransferState(450, 3000, 15, 50, 2)
             _turn(owner, replacement, peers[0])
             assert _record(owner, key)["view"]["percent"] == 15
+            assert key not in owner._pending_completions.folders
+            with patch.object(DeleteCommand, "start_worker") as launch:
+                reply = _submit(owner, Controller.Command.Action.DELETE_REMOTE, key)
+                owner._Controller__process_commands()
+                assert len(reply) == 1 and reply[0][1] == 409
+                launch.assert_not_called()
             return
         if event == "cached":
             with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
@@ -135,7 +151,7 @@ def test_waiting_mirror_retains_measurement_over_initial_active_zero(tmp_path, e
         rows = [entry.record() for _, _, entry in versions]
         render_model_records({"records": rows})
         for row in rows:
-            assert row["view"]["visible_status"] == ("moving" if event == "verified" else "downloading"), row["view"]
+            assert row["view"]["visible_status"] == "moving", row["view"]
             assert row["transferred_size"] == 2987 and row["view"]["percent"] == 100
             assert not row["view"]["actions"] and row["downloading_speed"] is None and row["eta"] is None
-            assert row["complete_local_coverage"] == row["final_move_pending"] == (event == "verified")
+            assert row["complete_local_coverage"] == row["final_move_pending"] is True

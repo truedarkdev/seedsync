@@ -9,6 +9,7 @@ import threading
 from collections import deque
 from datetime import datetime, timezone
 from functools import partial
+from itertools import islice
 from typing import Callable, List, Literal, Optional, cast
 import queue
 import uuid
@@ -947,20 +948,75 @@ class ScannerProcess:
             if isinstance(metric, str):
                 diagnostics.observe_duration_aggregate(metric, aggregate, expected_generation=token[2])
 
-    def published_local_directory(self, pair: str, name: str, baseline: tuple[str, int]) -> SystemFile | None:
-        """Read a newer complete Local root for display without consuming any scan event."""
+    def _unread_results(self) -> tuple[ScannerResult | _ScannerQueueReleaseMarker, ...] | None:
         results = self.__queue
-        generation = self.__scan_generation
-        if (baseline[0] != self.__session_token or generation <= baseline[1] or self.__terminate_event.is_set()
-                or not isinstance(results, queue.Queue) or not results.mutex.acquire(blocking=False)):
+        if not isinstance(results, queue.Queue) or not results.mutex.acquire(blocking=False):
             return None
         try:
             # Only snapshot the bounded queue references here. The ordinary
             # scan intake still owns every result and its reconciliation.
-            events = tuple(results.queue)
+            return tuple(results.queue)
         finally:
             results.mutex.release()
-        for result in reversed(events):
+
+    def published_active_directory(
+            self, pair: str, name: str, retired_at: datetime, local: "ScannerProcess",
+    ) -> SystemFile | None:
+        """Peek at the latest complete Active scan started after this retirement."""
+        generation = self.__scan_generation
+        events = self._unread_results()
+        if not events:
+            return None
+        result = events[-1]
+        if (not isinstance(result, ScannerResult) or result.producer != "active"
+                or result.failed or not result.is_scan_final or result.unknown_path_pair_ids
+                or result.generation != generation or result.session_token != self.__session_token
+                or result.scan_started_at is None or result.scan_started_at <= retired_at
+                or len(result.files) > 128):
+            return None
+        matches = [root for root in result.files if root.path_pair_id == pair and root.name == name]
+        # A newer Local reading can already contradict this snapshot. Only
+        # compare the exact target and leave both queues for normal intake.
+        observations = local._unread_results()
+        if observations is None or len(matches) != 1:
+            return None
+        for event in reversed(observations):
+            if not isinstance(event, ScannerResult) or pair not in event.scanned_path_pair_ids:
+                continue
+            if event.failed or pair in event.unknown_path_pair_ids or event.session_token != local.session_token:
+                return None
+            if event.scan_started_at is not None and event.scan_started_at < result.scan_started_at:
+                continue
+            outcomes = event.root_scan_outcomes_by_pair.get(pair, {})
+            if name not in outcomes and not event.is_scan_final:
+                continue
+            if outcomes.get(name) != (True, True) or len(event.files) > 128:
+                return None
+            roots = [root for root in event.files if root.path_pair_id == pair and root.name == name]
+            if (len(roots) != 1 or roots[0].size != matches[0].size or roots[0].scan_incomplete
+                    or not roots[0].is_staging or roots[0].has_staging_collision
+                    or roots[0].timestamp_created != matches[0].timestamp_created):
+                return None
+            leaves = tuple(islice(roots[0].iter_children(), 64))
+            seen = tuple(islice(matches[0].iter_children(), 64))
+            if (len(leaves) >= 64 or len(leaves) != len(seen)
+                    or any(node.is_dir or not node.is_staging or node.has_staging_collision
+                           or node.scan_incomplete or node.status_sidecar_ready
+                           or node.name != prior.name or node.size != prior.size
+                           or node.timestamp_created != prior.timestamp_created or node.mtime_ns != prior.mtime_ns
+                           for node, prior in zip(leaves, seen))):
+                return None
+            break
+        if not matches[0].is_dir or generation != self.__scan_generation or self.__terminate_event.is_set():
+            return None
+        return matches[0]
+
+    def published_local_directory(self, pair: str, name: str, baseline: tuple[str, int]) -> SystemFile | None:
+        """Read a newer complete Local root for display without consuming any scan event."""
+        generation = self.__scan_generation
+        if baseline[0] != self.__session_token or generation <= baseline[1] or self.__terminate_event.is_set():
+            return None
+        for result in reversed(self._unread_results() or ()):
             if (not isinstance(result, ScannerResult) or result.generation != generation
                     or pair not in result.scanned_path_pair_ids):
                 continue

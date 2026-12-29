@@ -764,6 +764,12 @@ class SystemScanner:
                     entry_stat.st_dev, entry_stat.st_ino, mode, entry_stat.st_nlink,
                     "temporary_ctime" if temporary else "named_ctime",
                 )
+                # An unread Active result may preview a finished mirror before
+                # Local catches up. Preserve refusals lost in parsed size alone.
+                if (not sys_file.is_dir and not temporary and not sidecar_present
+                        and isinstance(entry, os.DirEntry) and not entry.is_symlink()
+                        and getattr(entry_stat, "st_blocks", -1) * 512 >= entry_stat.st_size):
+                    sys_file.mark_active_named_payload()
         return sys_file
 
     @property

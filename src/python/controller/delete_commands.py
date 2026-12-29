@@ -284,4 +284,14 @@ class DeleteExecution:
         if delete.verify_remote(
                 lambda token: token == self.effects.lifecycle(file) and self.effects.remote_delete_eligible(file),
         ):
+            # A mirror may retire before either scanner reports its leaves.
+            # A stale default row cannot release the only verified copy.
+            root = file.full_path.partition("/")[0]
+            key = ModelFile.build_file_id(root, file.path_pair_id)
+            pending = self.completions().pending
+            if (key in pending.folders and pending.folders.mirror(key) is not None
+                    and pending.contains_scope(root, file.path_pair_id)
+                    and not has_persist_marker(self.persist.stopped_file_names, root, file.path_pair_id)):
+                delete.refuse("Transfer is still pending or active; Delete Remote was rejected")
+                return
             self.launch_worker(delete, proof=None)

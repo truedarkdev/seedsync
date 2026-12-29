@@ -24,6 +24,7 @@ class SystemFileData(TypedDict):
 class _ScanEvidence(NamedTuple):
     active_stat: tuple[int, int, int, int, str] | None = None
     coverage: tuple[int, int] | None = None
+    named_payload: bool = False
 
 
 class SystemFile:
@@ -254,6 +255,15 @@ class SystemFile:
     @active_stat_witness.setter
     def active_stat_witness(self, value: tuple[int, int, int, int, str] | None) -> None:
         self.__scan_evidence = _ScanEvidence(value, self.status_sidecar_coverage)
+
+    @property
+    def active_named_payload(self) -> bool:
+        return self.__scan_evidence is not None and self.__scan_evidence.named_payload
+
+    def mark_active_named_payload(self) -> None:
+        """Only for the original Active scan, never copied into placement evidence."""
+        assert self.__scan_evidence is not None
+        self.__scan_evidence = self.__scan_evidence._replace(named_payload=True)
 
     @property
     def status_sidecar_coverage(self) -> tuple[int, int] | None:

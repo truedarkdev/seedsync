@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 from enum import Enum, auto
+from itertools import islice
 from time import monotonic
 from typing import Callable, NamedTuple, Protocol
 
@@ -16,7 +17,7 @@ from .final_leaf_inventory import children_by_identity, exact_scan_name, matches
 from .pending_completion_floor import completion_job_identity
 from .placement_completion import MoveBinding
 from .scan.authority import ScanToken, read_scan_token
-from .staging_leaf_proof import matches_staging_leaf_metadata
+from .staging_leaf_proof import matches_staging_leaf_metadata, verified_complete_transfer_tree
 
 
 class FolderScans(Protocol):
@@ -210,20 +211,31 @@ def staged_partial_folders(candidate, pending_ids, allowed, resolve) -> set[str]
     return staged
 
 
-def same_active_directory(builder, file: ModelFile, resolve) -> bool:
-    """Recheck only the exact Stage directory. This is not a completion proof."""
+def verified_active_mirror(builder, file: ModelFile, remote: SystemFile | None, active: SystemFile | None) -> bool:
+    """Preview a bounded flat mirror from the original unread Active snapshot only."""
+    if (active is None or remote is None or remote.path_pair_id != file.path_pair_id
+            or active.size != remote.size or remote.size != file.remote_size or not remote.is_dir
+            or active.name != file.name or active.path_pair_id != file.path_pair_id):
+        return False
     custody = builder.active_staging_custody(file.file_id)
-    if not custody or custody[0][0] != () or not callable(resolve):
+    if (not custody or custody[0][0] != () or active.active_stat_witness != custody[0][1]
+            or custody[0][1][-1] != "named_ctime"):
         return False
-    witness = custody[0][1]
-    paths = resolve(file.full_path, file.path_pair_id)
-    if not isinstance(paths, tuple) or len(paths) != 4:
+    children = tuple(islice(active.iter_children(), 64))
+    if (not children or len(children) == 64 or len(tuple(islice(remote.iter_children(), 64))) != len(children)):
         return False
-    try:
-        current = os.lstat(paths[2])
-    except OSError:
+    observed = {}
+    for child in children:
+        witness = child.active_stat_witness
+        if (not child.active_named_payload or child.is_dir or witness is None
+                or witness[3:] != (1, "named_ctime") or child.status_sidecar_ready):
+            return False
+        observed[(child.name,)] = witness[:3]
+    if any(observed.get(path) != witness[:3] for path, witness in custody[1:]):
         return False
-    return stat.S_ISDIR(current.st_mode) and (current.st_dev, current.st_ino, current.st_mode) == witness[:3]
+    # Staging flags are set at adoption. Never mutate the queued input.
+    staged = active.copy(children=[child.copy(is_staging=True) for child in children], is_staging=True)
+    return verified_complete_transfer_tree(remote, staged) is not None
 
 
 def retains_activity(

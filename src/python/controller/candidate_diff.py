@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from contextlib import closing, suppress
-from datetime import datetime
 
 from functools import partial
 from typing import Callable, Optional, Sequence, TYPE_CHECKING
@@ -29,7 +28,7 @@ from .model_diff_publication import (
 )
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
-from .pending_folder import FolderEvidence, credit_moving_checkpoint, retains_activity, same_active_directory
+from .pending_folder import FolderEvidence, credit_moving_checkpoint, retains_activity, verified_active_mirror
 from .regular_handoff import deferred_regular_row, project_regular_handoff, unchanged_stage
 from .pending_completion_proof import (
     CompletionRoute,
@@ -126,28 +125,6 @@ class CandidateDiff:
                 or retired.baseline[0] != controller._Controller__local_scan_process.session_token):
             return None
         remote, local = self.candidate.source_roots(new)
-        if active_zero:
-            # An unchanged zero from Active can predate every measured byte.
-            # Preserve only a bound retirement, never a new zero observation.
-            record = controller._Controller__pending_completion_progress.record(key)
-            provenance = record.provenance()
-            if (local is not None or self.candidate.scan_wave.drain.active is not None
-                    or (pair, new.name) in self.candidate.scan_wave.result.remote_touched
-                    or not provenance.committed or provenance.identity != retired.identity or provenance.publication is None
-                    or provenance.publication.job_identity != retired.identity
-                    or not same_active_directory(self.candidate.model_builder, new, self.moves.resolve_folder)):
-                return None
-            rows = self.candidate.transfer.rows
-            if (not old.is_stoppable and old.downloading_speed is None and old.eta is None
-                    and old.download_progress == 100 and old.transferred_size
-                    and key not in rows.raw_index and key not in self.candidate.evidence.poll.active
-                    and new.name not in self.candidate.evidence.poll.unscoped
-                    and controller._lftp_status.refreshing_current(
-                        rows.intake, rows.epoch, controller._Controller__progress_publication_epoch, datetime.now(),
-                    )):
-                # An in-flight poll can leave an already detached row alone.
-                # It cannot detach a writer or begin a move.
-                return old
         published = self.candidate.retired_publication(new, retired.identity)
         if published is None:
             return None
@@ -155,17 +132,32 @@ class CandidateDiff:
         verified = (terminal and proof is not None and proof[0] is local and proof[1] == retired.baseline[0]
                     and proof[2] > retired.baseline[1] and verified_complete_transfer_tree(remote, local) is not None)
         if not verified:
-            process = controller._Controller__local_scan_process
             scans = self.candidate.folders.local_scans()
-            if (isinstance(process, ScannerProcess) and scans is not None
-                    and not scans.has_root_move_invalidation(pair, new.name)
+            if (scans is not None and not scans.has_root_move_invalidation(pair, new.name)
                     and (pair in self.candidate.evidence.remote_pairs or controller.scans.remote_covered(new))):
-                staged = process.published_local_directory(pair, new.name, retired.baseline)
-                verified = (staged is not None and staged.size == new.remote_size
-                            and verified_complete_transfer_tree(remote, staged) is not None)
-        if initial and not verified and not (active_zero and published.download_progress == 100 and published.transferred_size):
+                if active_zero:
+                    process = controller._Controller__active_scan_process
+                    provenance = controller._Controller__pending_completion_progress.record(key).provenance()
+                    receipt = provenance.publication
+                    if (isinstance(process, ScannerProcess) and local is None
+                            and self.candidate.scan_wave.drain.active is None
+                            and (pair, new.name) not in self.candidate.scan_wave.result.remote_touched
+                            and provenance.committed and provenance.identity == retired.identity
+                            and receipt is not None and receipt.job_identity == retired.identity
+                            and receipt.retired_at is not None):
+                        staged = process.published_active_directory(
+                            pair, new.name, receipt.retired_at, controller._Controller__local_scan_process,
+                        )
+                        verified = verified_active_mirror(self.candidate.model_builder, new, remote, staged)
+                else:
+                    process = controller._Controller__local_scan_process
+                    if isinstance(process, ScannerProcess):
+                        staged = process.published_local_directory(pair, new.name, retired.baseline)
+                        verified = (staged is not None and staged.size == new.remote_size
+                                    and verified_complete_transfer_tree(remote, staged) is not None)
+        if initial and not verified:
             return None
-        if not (verified or active_zero or published.is_stoppable or published.downloading_speed is not None
+        if not (verified or published.is_stoppable or published.downloading_speed is not None
                 or published.eta is not None):
             return None
         # The current census excludes any overlapping owner. Descendants
@@ -228,8 +220,6 @@ class CandidateDiff:
                 and new_file.file_id in pending.folders
                 and new_file.file_id not in self.moves.parked and new_file.file_id not in self.moves.recovering):
             row = self._deferred_mirror(old_file, new_file)
-            if row is old_file:
-                return None
             if row is not None:
                 return PreparedDiff("not_called", False, False, presentation_only=row)
         if new_file is not None and new_file.file_id in self.omitted:
@@ -432,6 +422,8 @@ class CandidateDiff:
 
             def retiring_checkpoint(diff):
                 file = diff.new_file
+                if file is not None and file.is_dir and file.file_id in retiring:
+                    return pending_completions.folders.mirror(file.file_id) is not None
                 return (file is not None and file.file_id in retiring and not file.is_dir
                         and file.state == ModelFile.State.DOWNLOADING and file.resume_checkpoint_present
                         and pending_completions.regular.record(file.file_id) is not None)
