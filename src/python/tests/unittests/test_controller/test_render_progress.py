@@ -1022,3 +1022,195 @@ def test_optional_render_refusals_bind_to_the_exact_read(tmp_path, case):
         assert ".bin" not in json.dumps([rows, requests])
         diagnostics.reset()
         assert not records.snapshot(diagnostics.duration_generation())["render_admissions"]
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("case", [
+    "advance", "epoch", "cancel", "retired", "dispatch", "session", "scan", "expiry",
+    "stopped", "changed_job", "other_target", "incomplete", "regressed", "terminal",
+])
+def test_current_regular_peer_survives_queue_epoch_turnover(tmp_path, pair, case):
+    from common import PerformanceDiagnosticsCollector
+    from controller.peer_observation import PeerObservations
+
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair, single=True)
+        key, = keys
+        engine = controller._Controller__lftp
+        model = controller._Controller__model
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        updater = controller._Controller__updater
+        controller._Controller__context.performance_diagnostics = metrics = PerformanceDiagnosticsCollector(lambda: True)
+        generation = metrics.duration_generation()
+        controller.peer_observations = records = PeerObservations()
+        owner.request_observer = records.request
+        name = "next.bin"
+        target = ModelFile.build_file_id(name, pair)
+        epoch = controller._Controller__progress_publication_epoch
+        original = state.rows[0]
+        assert updater._continues_regular_counter(original, False)
+        state.next_poll_at = datetime.now() + timedelta(seconds=5)
+        sent = Event()
+        with patch.object(engine, "queue", side_effect=lambda *a, **k: sent.set() or True) as terminal:
+            answer = _submit(controller, Controller.Command.Action.QUEUE, target)
+            with patch.object(controller, "_get_lftp_status_snapshot", return_value=None):
+                _drive(controller, lambda: answer)
+            assert answer == ["ok"] and sent.is_set()
+            terminal.assert_called_once()
+        assert controller._Controller__progress_publication_epoch == epoch + 1
+        assert state.adopted is None and state.latest is None
+        assert updater._continues_regular_counter(original, False)
+        assert updater._continues_regular_counter(original, True)
+        assert owner.status_future is None
+        lines = command.return_value.splitlines(keepends=True)
+        other = [line.replace("[3]", "[4]").replace("other.bin", name).replace("/one/", f"/{pair}/")
+                 for line in lines[2:]]
+        lines.extend(other[1:])
+        lines.insert(3, other[0].replace("Now executing: ", "-"))
+        amount = {"regressed": 10, "terminal": 100}.get(case, 40)
+        frame = _frame_with_count("".join(lines), amount)
+        if case == "changed_job":
+            frame = frame.replace("[3]", "[6]")
+        if case == "other_target":
+            frame = frame.replace("next.bin", "unlisted.bin")
+        if case == "incomplete":
+            frame = frame.replace("@host", "@other", 1)
+        hold, started = Event(), Event()
+
+        def delayed(*args, **kwargs):
+            started.set()
+            assert hold.wait(3)
+            return frame
+
+        command.side_effect = delayed
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        stream = _stream(controller, "one")
+        try:
+            with _blocked(controller) as turn:
+                pending = owner.status_future
+                assert pending is not None and started.wait(1)
+                dispatches = controller._Controller__pending_queues
+                assert dispatches[target].awaiting_file
+                if case == "epoch":
+                    controller._Controller__invalidate_transfer_status_locked()
+                elif case == "cancel":
+                    owner.discard_status(cancel=True)
+                elif case == "retired":
+                    controller.transfer_lifecycle.advance(key, explicit_stop=True)
+                elif case == "dispatch":
+                    dispatches.next_sequence(target)
+                elif case == "session":
+                    controller._Controller__active_scan_process._ScannerProcess__session_token = "new-session"
+                elif case == "scan":
+                    controller._Controller__active_scan_process.run_loop()
+                elif case == "expiry":
+                    state.expires_at = datetime.min
+                elif case == "stopped":
+                    controller._Controller__persist.stopped_file_names.add(key)
+                hold.set()
+                result = pending.result(timeout=2)
+                assert not controller._completion_custody().census_current()
+                if case == "advance":
+                    assert result.complete and result.healthy and result.positive and not result.exits
+                    assert len(result.statuses) == 2 and result.statuses[0].file_id == key
+                    assert updater._continues_regular_counter(result.statuses[0], True)
+                    assert listener.ready.wait(.5), records.snapshot(generation)["render_admissions"]
+                    assert listener.records[-1][1] == 40 and not turn.done()
+                    assert owner.status_future is pending and state.latest is None and state.adopted is None
+                    event = json.loads(next(stream).split("data: ", 1)[1])
+                    assert next(row for row in event["records"] if row["file_id"] == key)["transferred_size"] == 40
+                else:
+                    if case == "incomplete":
+                        assert not result.complete
+                    assert not listener.ready.wait(.12)
+                    assert model.published_file(key).transferred_size == 20
+            assert command.call_count == 1
+            if case != "advance":
+                assert not records.snapshot(generation)["render_previews"]
+                return
+            assert model.published_file(key).transferred_size == 40
+            from tests.unittests.test_controller.test_progress_lock_coverage import _reader
+            data = _reader(controller, metrics)()["peer_placement"]
+            preview, = data["render_previews"]
+            assert any(r["reason"] == "queue_peer" and r["submitted_ns"] == preview["submitted_ns"]
+                       for r in data["render_admissions"])
+            assert preview["owner_accepted_ns"] is None and preview["epoch"] == epoch + 1
+            assert not preview["continuing"]
+            consume = state.consume
+
+            def settle(*args, **kwargs):
+                result = consume(*args, **kwargs)
+                if result.fresh_healthy:
+                    state.next_poll_at = datetime.now() + timedelta(seconds=5)
+                return result
+
+            with patch.object(state, "consume", settle):
+                controller.runtime_turn.run()
+            assert state.latest is state.adopted and state.adopted.statuses is result.statuses
+            assert owner.status_future is None and command.call_count == 1
+            assert all(value == 40 for _, value in listener.records)
+        finally:
+            hold.set()
+            stream.close()
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_automatic_post_queue_poll_advances_the_current_peer(tmp_path, pair):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair, single=True)
+        key, = keys
+        engine = controller._Controller__lftp
+        model = controller._Controller__model
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        epoch = controller._Controller__progress_publication_epoch
+        target = ModelFile.build_file_id("next.bin", pair)
+        initial = command.return_value
+        lines = initial.splitlines(keepends=True)
+        other = [line.replace("[3]", "[4]").replace("other.bin", "next.bin").replace("/one/", f"/{pair}/")
+                 for line in lines[2:]]
+        lines.extend(other[1:])
+        lines.insert(3, other[0].replace("Now executing: ", "-"))
+        advanced = _frame_with_count("".join(lines), 40)
+        sent, entered, release = Event(), Event(), Event()
+        original = ModelBuilder.build_model
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        command.side_effect = lambda *a, **k: advanced if sent.is_set() else initial
+
+        def held(builder, **kwargs):
+            if controller._Controller__progress_publication_epoch == epoch + 1 and owner.status_future is not None:
+                entered.set()
+                assert release.wait(4)
+            return original(builder, **kwargs)
+
+        def advance():
+            end = monotonic() + 2
+            while not entered.is_set() and monotonic() < end:
+                controller._Controller__model_builder.request_rebuild()
+                controller.runtime_turn.run()
+                Event().wait(.005)
+
+        with patch.object(engine, "queue", side_effect=lambda *a, **k: sent.set() or True) as terminal, \
+                patch.object(ModelBuilder, "build_model", held), ThreadPoolExecutor(max_workers=1) as pool:
+            answer = _submit(controller, Controller.Command.Action.QUEUE, target)
+            turn = pool.submit(advance)
+            try:
+                assert entered.wait(1), (answer, sent.is_set(), command.call_count)
+                pending = owner.status_future
+                assert pending is not None and pending.result(timeout=2).complete
+                assert pending.result().statuses[0].total_transfer_state.size_local == 40
+                end = monotonic() + 1
+                while (not listener.records or listener.records[-1][1] != 40) and monotonic() < end:
+                    Event().wait(.005)
+                assert listener.records and listener.records[-1][1] == 40, (answer, listener.records, command.call_count)
+                assert model.published_file(key).transferred_size == 40 and not turn.done()
+                assert owner.status_future is pending and state.latest is None
+                terminal.assert_called_once()
+            finally:
+                release.set()
+                turn.result(timeout=3)
+            assert answer == ["ok"]
+            assert model.published_file(key).transferred_size == 40

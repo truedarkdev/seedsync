@@ -109,7 +109,7 @@ class PeerObservations:
         }
 
 
-def observe_render_preview(controller: Controller, timing, receipt, correlation, source, count, intact):
+def observe_render_preview(controller: Controller, timing, receipt, correlation, source, count, intact, *, epoch):
     """Measure a projection separately. Only normal intake records poll adoption."""
     if timing is None:
         return
@@ -121,7 +121,7 @@ def observe_render_preview(controller: Controller, timing, receipt, correlation,
                                               "preview_published_ns") if key in timing}
         controller.peer_observations.append_preview(generation, {
             **fields, "utc_ms": time.time_ns() // 1_000_000, "observed_ns": str(time.monotonic_ns()),
-            "owner_accepted_ns": str(receipt.accepted_ns), "epoch": receipt.epoch,
+            "owner_accepted_ns": str(receipt.accepted_ns) if receipt is not None else None, "epoch": epoch,
             "poll_correlation": safe_lftp_poll_correlation(correlation),
             "fresh_build": source == "fresh_healthy", "render_source": source if source in LFTP_STATUS_SOURCES else "unknown",
             "changed": count, "continuing": intact,

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
+import posixpath
 from time import monotonic
 
 from common import native_poll
@@ -62,6 +63,10 @@ class RenderProgress:
             return None
         receipt = owner.status.origin(epoch)
         if receipt is None:
+            if source == "cached_inflight":
+                lane = cls.after_queue(controller, builder, transfer, owner, continues, trace)
+                if lane is not None:
+                    return lane
             trace.record("capture", "no_origin")
             return None
         if not receipt.complete or receipt.unobserved:
@@ -169,6 +174,40 @@ class RenderProgress:
         trace.record("capture", reason, eligible=len(roots))
         return lane
 
+    @classmethod
+    def after_queue(cls, controller, builder, transfer, owner, continues, trace):
+        """A disjoint Queue may carry a file witness, never the old census."""
+        epoch = transfer.rows.epoch
+        state = owner.status
+        dispatches = controller._Controller__pending_queues
+        if (len(dispatches) != 1 or state.latest is not None or state.adopted is not None
+                or not state.rows or len(state.rows) != 1 or state.queue_refresh is not None
+                or owner.placement_turn_due or owner.pending_read(epoch) is None):
+            return None
+        target, = dispatches
+        prior, = state.rows
+        key = prior.file_id
+        if (key == target or prior.type is not TransferKind.SEGMENTED
+                or prior.state is not TransferStatus.State.RUNNING or not prior.path_pair_id
+                or not prior.name or "/" in prior.name or builder.get_lftp_status(key) is not prior
+                or key in controller._pending_completions or not continues(prior, True)
+                or not dispatches.owns_file_check(target, dispatches[target].operation_sequence)):
+            return None
+        consumed = [row.file_id for row in transfer.rows.consumed]
+        if consumed.count(key) != 1 or set(consumed) - {key, target} or consumed.count(target) > 1:
+            return None
+        shown = controller._Controller__model.published_file(key)
+        if (shown is None or not shown.is_stoppable or shown.is_dir
+                or shown.state != ModelFile.State.DOWNLOADING or not builder.preview_regular(prior, prior, shown)):
+            return None
+        roots = {key: _Root(prior, shown, controller.transfer_lifecycle.epoch(key), prior)}
+        lane = cls(controller, builder, transfer, owner, None, roots, {target}, continues)
+        lane.trace = trace
+        if not lane.current():
+            return None
+        trace.record("capture", "queue_peer", eligible=1)
+        return lane
+
     def __init__(self, controller, builder, transfer, owner, receipt, roots, queued, continues):
         self.controller = controller
         self.model = controller._Controller__model
@@ -176,6 +215,8 @@ class RenderProgress:
         self.transfer = transfer
         self.owner = owner
         self.receipt = receipt
+        self.epoch = transfer.rows.epoch
+        self.bound = owner.pending_read(self.epoch) if receipt is None else None
         self.roots = roots
         self.continues = continues
         self.refresh = controller._path_pair_refresh.generation
@@ -201,7 +242,7 @@ class RenderProgress:
 
     def owner_current(self):
         controller, state = self.controller, self.owner.status
-        epoch = self.receipt.epoch
+        epoch = self.epoch
         if self.owner.closing:
             reason = "closing"
         elif self.owner.operation_count():
@@ -224,11 +265,18 @@ class RenderProgress:
             reason = "malformed"
         elif state.origin(epoch) is not self.receipt:
             reason = "origin"
+        elif self.receipt is None and (
+                state.adopted is not None or state.latest is not None or state.expires_at != self.expiry
+                or self.bound is None or self.owner.pending_read(epoch) is not self.bound
+                or not state.rows or len(state.rows) != 1
+                or state.rows[0] is not next(iter(self.roots.values())).active
+                or state.queue_refresh is not None or self.owner.placement_turn_due):
+            reason = "queue_read"
         elif state.retry_active:
             reason = "retry"
         elif state.expires_at is None or datetime.now() >= state.expires_at:
             reason = "expired"
-        elif state.healthy_lease != (state.expires_at, epoch):
+        elif state.healthy_lease != (state.expires_at, epoch if self.receipt is not None else epoch - 1):
             reason = "lease"
         else:
             return True
@@ -241,8 +289,26 @@ class RenderProgress:
                 and all(key in self.queued and self.dispatches.get(key) is item
                         and queued.owns_file_check(key, item.operation_sequence) for key, item in queued.items()))
 
+    def matches_queue(self, statuses):
+        """Match both real running rows; only the separately witnessed peer may publish."""
+        if (len(statuses) != 2 or any(type(row.id) is not int or row.id < 0 for row in statuses)
+                or statuses[0].id == statuses[1].id):
+            return False
+        rows = {row.file_id: row for row in statuses}
+        if rows.keys() != self.queued | self.roots.keys():
+            return False
+        target, = self.queued
+        waiting = rows[target]
+        dispatch = self.dispatches[target]
+        paths = self.controller._placement_paths
+        remote, stage = paths.remote(dispatch.path_pair_id), paths.stage(dispatch.path_pair_id)
+        return (waiting.state is TransferStatus.State.RUNNING and waiting.type is TransferKind.SEGMENTED
+                and bool(remote) and bool(stage)
+                and waiting.remote_path == posixpath.join(remote, dispatch.name)
+                and waiting.local_path == stage.rstrip("/") + "/")
+
     def observe(self, poll):
-        if not self.current() or self.owner.pending_read(self.receipt.epoch) is not poll:
+        if not self.current() or self.owner.pending_read(self.epoch) is not poll:
             self.trace.record("observe", "superseded")
             return False
         result = poll.read()
@@ -258,7 +324,9 @@ class RenderProgress:
         if result.staged_display:
             self.trace.record("observe", "stage_observation")
             return False
-        if result.rows != self.receipt.census[0] or len(result.statuses) != len(result.rows):
+        if (len(result.statuses) != len(result.rows)
+                or (not self.matches_queue(result.statuses) if self.receipt is None
+                    else result.rows != self.receipt.census[0])):
             self.trace.record("observe", "census_changed")
             return False
         timing = self.owner.status.native_observation
@@ -274,7 +342,7 @@ class RenderProgress:
             root = self.roots.get(key)
             if root is None:
                 continue
-            if not self.continues(row, False):
+            if not self.continues(row, self.receipt is None):
                 self.trace.record("observe", "checkpoint")
                 return False
             if (self.builder.get_lftp_status(key) is not root.active
@@ -317,7 +385,7 @@ class RenderProgress:
             interval = nullcontext()
         with interval:
             changed, outcome = self.model.publish_active_lftp_root_counters(
-                accepted, jobs, lambda key: self.current() and self.continues(self.roots[key].active, False),
+                accepted, jobs, lambda key: self.current() and self.continues(self.roots[key].active, self.receipt is None),
                 self.controller.transfer_lifecycle.epoch, retire_omitted=False, isolate_listeners=True, require_all=True,
             )
         if outcome != "accepted":
@@ -331,9 +399,9 @@ class RenderProgress:
             native_poll.stamp(timing, "preview_published_ns")
         # A mirror carries child observations, and an unreadable regular
         # row may carry a reset. Leave that whole result for normal intake.
-        intact = len(accepted) + len(self.queued) == len(result.statuses)
+        intact = self.receipt is not None and len(accepted) + len(self.queued) == len(result.statuses)
         observe_render_preview(self.controller, timing, self.receipt, poll.correlation,
-                               self.transfer.rows.intake.source, len(changed), intact)
+                               self.transfer.rows.intake.source, len(changed), intact, epoch=self.epoch)
         self.trace.record("observe", "continuing" if intact else "needs_intake", eligible=len(accepted))
         return intact
 
@@ -364,9 +432,9 @@ class RenderProgress:
         """
         owner = self.owner
         state = owner.status
-        if (not self.current() or owner.pending_read(self.receipt.epoch) is not poll
-                or state.latest is not None or state.origin(self.receipt.epoch) is not self.receipt
-                or owner.take_status(poll, self.receipt.epoch) != "accepted"):
+        if (self.receipt is None or not self.current() or owner.pending_read(self.epoch) is not poll
+                or state.latest is not None or state.origin(self.epoch) is not self.receipt
+                or owner.take_status(poll, self.epoch) != "accepted"):
             return False
         state.latest = self.receipt
         state._poll_started_ns = None
@@ -385,7 +453,7 @@ class RenderProgress:
 
     def serve(self, future):
         controller, owner = self.controller, self.owner
-        poll = owner.pending_read(self.receipt.epoch)
+        poll = owner.pending_read(self.epoch)
         deadline = None
         if self.deadline is not None:
             deadline = monotonic() + max(0., (self.deadline - datetime.now()).total_seconds())
@@ -404,7 +472,7 @@ class RenderProgress:
                 if (self.current() and owner.status.latest is self.receipt and owner.status_future is None
                         and owner.status.next_poll_at == self.deadline):
                     controller._get_lftp_status_snapshot()
-                    poll = owner.pending_read(self.receipt.epoch)
+                    poll = owner.pending_read(self.epoch)
                     self.trace.record("serve", "issued" if poll is not None else "not_submitted")
                 else:
                     self.trace.record("serve", "deadline_fence")
@@ -420,7 +488,7 @@ class RenderProgress:
                     else:
                         poll = None
                 elif monotonic() >= deadline:
-                    if (not self.current() or owner.pending_read(self.receipt.epoch) is not poll
+                    if (not self.current() or owner.pending_read(self.epoch) is not poll
                             or future.done()):
                         poll = None
                         deadline = None
@@ -431,13 +499,13 @@ class RenderProgress:
                         controller._get_lftp_status_snapshot()
                         if self.current() and owner.status.latest is not None:
                             controller._get_lftp_status_snapshot()
-                        poll = owner.pending_read(self.receipt.epoch)
+                        poll = owner.pending_read(self.epoch)
                         deadline = None
             if future.done():
                 break
             timeout = max(0., deadline - monotonic()) if deadline is not None else 1.
             controller.wait_for_process_wake(observed, timeout)
-        if self.deadline is not None and owner.pending_read(self.receipt.epoch) is not None:
+        if self.deadline is not None and owner.pending_read(self.epoch) is not None:
             # The next fresh full must get its entire placement opportunity.
             owner.placement_turn_due = True
         self.trace.record("release", "superseded" if superseded else "render_finished")
@@ -461,7 +529,7 @@ class RenderProgress:
         if (superseded or controller._Controller__lftp_owner is not self.owner
                 or controller._Controller__model_builder is not self.builder
                 or controller._Controller__model is not self.model
-                or controller._Controller__progress_publication_epoch != self.receipt.epoch
+                or controller._Controller__progress_publication_epoch != self.epoch
                 or self.builder.pending_invalidation_token_ids() != self.tokens):
             raise RenderSuperseded()
         self.builder.adopt_render(private)
