@@ -1,6 +1,7 @@
 """The real admin reader must distinguish a rejected census from stale authority."""
 
 from dataclasses import replace
+from functools import partial
 import json
 from threading import Event
 from unittest.mock import MagicMock
@@ -9,6 +10,7 @@ import pytest
 from webtest import TestApp as Client
 
 from common.performance_diagnostics import PerformanceDiagnosticsCollector
+from controller import ModelBuilder, render_costs
 from controller.peer_observation import PeerObservations
 from lftp.job_status_parser import LftpJobStatusParser
 from tests.integration.test_web.test_web_app import BaseTestWebApp
@@ -17,14 +19,33 @@ from tests.unittests.test_lftp import test_lftp, test_status_census as frames
 from web import WebAppBuilder
 
 
-@pytest.mark.parametrize("mode", ["enabled", "disabled", "broken", "complete", "mismatch", "during_build", "stamp_error"])
+@pytest.mark.parametrize("mode", [
+    "enabled", "disabled", "broken", "complete", "mismatch", "during_build", "stamp_error",
+    "costs", "costs_error", "costs_disabled",
+])
 def test_poll_observation(tmp_path, monkeypatch, mode):
     web = BaseTestWebApp()
     web.setUp()
     try:
+        populated = mode.startswith("costs")
+        hold_build = populated or mode in ("during_build", "stamp_error")
+        if populated:
+            monkeypatch.setattr("tests.unittests.test_controller.test_private_copy_controller_isolation.ModelBuilder",
+                                partial(ModelBuilder, publish_rendered_roots=False))
         with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+            if populated:
+                for name, size in (("private-covered", 10), ("private-short", 5)):
+                    for directory, count in ((tmp_path / "one" / "remote", 10), (tmp_path / "final" / "one", size)):
+                        (directory / name).mkdir()
+                        (directory / name / "leaf").write_bytes(b"x" * count)
+                (tmp_path / "final" / "two" / "private-single").write_bytes(b"x")
             scan()
-            enabled = mode != "disabled"
+            if populated:
+                # The first scan also commits markers. Warm the resulting
+                # steady inputs before submitting the held worker.
+                owner._Controller__model_builder.request_rebuild()
+                owner.process()
+            enabled = mode not in ("disabled", "costs_disabled")
             collector = PerformanceDiagnosticsCollector(lambda: enabled)
             web.context.performance_diagnostics = owner._Controller__context.performance_diagnostics = collector
             owner.peer_observations = PeerObservations()
@@ -49,7 +70,7 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
             state = owner._lftp_status
             state.refresh_at()
             release = Event()
-            if mode in ("during_build", "stamp_error"):
+            if hold_build:
                 if mode == "stamp_error":
                     monkeypatch.setattr("common.native_poll.stamp", MagicMock(side_effect=RuntimeError))
                 native = backend._Lftp__run_command
@@ -70,16 +91,25 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
             try:
                 assert owner._get_lftp_status_snapshot() is None
                 future = owner._Controller__lftp_owner.status_future
-                if mode in ("during_build", "stamp_error"):
+                if hold_build:
                     callback = Event()
                     future.add_done_callback(lambda _: callback.set())
                     builder.request_rebuild()
                     with monkeypatch.context() as held:
                         held.setattr(builder, "build_model", finish)
+                        if mode in ("costs_disabled", "costs_error"):
+                            unavailable = MagicMock(side_effect=RuntimeError("optional timer unavailable"))
+                            held.setattr(render_costs, "thread_time_ns", unavailable)
                         owner.process()
+                    if mode in ("costs_disabled", "costs_error"):
+                        assert unavailable.called is enabled
                     assert release.is_set() and callback.wait(2)
                     assert owner._Controller__lftp_owner.status_future is future
-                    assert state.latest is None and not client.get(endpoint).json["peer_placement"]["native_polls"]
+                    assert state.latest is None
+                    if populated:
+                        assert owner._Controller__model.file_count == 3
+                    if enabled:
+                        assert not client.get(endpoint).json["peer_placement"]["native_polls"]
             finally:
                 release.set()
             result = future.result(3)
@@ -92,7 +122,10 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
             saved = tmp_path / "sample.json"
             saved.write_bytes(response.body)
             assert b"third file" not in response.body
-            if mode == "disabled":
+            if populated:
+                assert b"private-" not in response.body
+                assert owner._Controller__model.file_count == 5
+            if not enabled:
                 assert "peer_placement" not in response.json
                 return
             payload = json.loads(saved.read_bytes())
@@ -106,15 +139,31 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
             stamps = [int(event[k]) for k in ("submitted_ns", "start_ns", "end_ns", "accepted_ns")]
             assert stamps == sorted(stamps)
             assert event["adopted"] and event["complete"] is result.complete
-            if mode == "during_build":
+            if mode == "during_build" or populated:
                 assert event["cached_builds"] == 1 and event["cached_route"] == "full"
                 times = [int(event[k]) for k in ("submitted_ns", "pending_ns", "cached_start_ns", "end_ns",
                                                  "worker_return_ns", "cached_rendered_ns", "cached_published_ns",
                                                  "harvest_ns", "accepted_ns")]
                 assert times == sorted(times)
                 assert int(event["callback_ns"]) >= int(event["worker_return_ns"])
+                fields = {k: v for k, v in event.items() if k.startswith("render_")}
+                if mode == "costs_error":
+                    assert fields == {"render_detail": "unavailable"}
+                elif mode == "costs":
+                    assert fields.pop("render_detail") == "complete"
+                    assert all(type(v) is int and v >= 0 for v in fields.values())
+                    assert fields["render_regular"] == 1 and fields["render_folder"] == 2
+                    assert fields["render_reused_children"] == fields["render_paired_children"] == 1, fields
+                    assert fields["render_uncovered_children"] == 1 and fields["render_active_children"] == 0
+                    for clock in ("wall", "cpu"):
+                        assert all(f"render_{clock}_{p}_us" in fields for p in render_costs._PHASES)
+                    elapsed = sum(fields["render_wall_" + p + "_us"] for p in render_costs._PHASES)
+                    assert 0 < elapsed * 1000 <= int(event["cached_rendered_ns"]) - int(event["cached_start_ns"])
             elif mode == "stamp_error":
                 assert "worker_return_ns" not in event and "harvest_ns" not in event
+                assert "render_detail" not in event
+            else:
+                assert not any(key.startswith("render_") for key in event)
             if mode == "complete":
                 assert event["absence"] and "reason" not in event
                 return

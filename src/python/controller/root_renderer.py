@@ -9,6 +9,7 @@ from model import ModelFile
 from system import SystemFile
 
 from .child_renderer import ChildObserver, ChildRenderer
+from . import render_costs
 from .child_source_plan import ChildSourcePlan
 from .effective_local_source import effective_local_covers_completion
 from .file_state_policy import (
@@ -79,6 +80,7 @@ class RootRenderer:
         self.active_sources = active_sources
         self.retention = retention
         self._current_source = current_source
+        self._costs = render_costs.current()
 
     def render(
             self, selected: RootRenderInput, facts: RootLocalFacts,
@@ -92,6 +94,8 @@ class RootRenderer:
             observe_completion: Callable[[ChildSourcePlan, ModelFile, RootCompletionProjection], None] | None = None,
             observe_child: ChildObserver | None = None,
     ) -> RootRenderResult:
+        if self._costs is not None:
+            self._costs.end_lookup()
         file_id, remote, local, status = selected
         # Child placement can leave only empty Stage directories. After a
         # verified download these cannot stand in for a removed Final payload.
@@ -132,6 +136,8 @@ class RootRenderer:
         if root_witness is not None and root_witness.credit is not None:
             root_witness.credit.live = root_credit.owns_counter
             root_witness.credit.root_bytes = row.transferred_size if root_credit.owns_counter else None
+        if self._costs is not None and shape.is_dir:
+            self._costs.split("folder")
         children = self.children.render(
             row, sources, status, root_credit.owns_counter, root_file_id=file_id,
             settled=settled_children if origin == "final" and transfer.displayed is None else None,
@@ -140,6 +146,8 @@ class RootRenderer:
                 remote, local, has_status=status is not None, explicitly_stopped=facts.stopped,
             ),
         )
+        if self._costs is not None and shape.is_dir:
+            self._costs.children(selected, facts, settled_children, children.seen_file_ids, row.complete_local_coverage)
         estimate_eta(row)
         completion = settle_root_completion(
             row, remote, local, children.completion,
@@ -181,6 +189,8 @@ class RootRenderer:
                 and status.fresh_queue_size == row.remote_size and facts.scanned is None and not facts.child_owned):
             row.fresh_queue = True
         hidden_reason = self._hidden_reason(row, selected, facts)
+        if self._costs is not None:
+            self._costs.row(shape.is_dir)
         return RootRenderResult(
             row=row, local_origin=origin, final_mtime=final_mtime, retain_independent_stage=keep_stage,
             seen_file_ids=children.seen_file_ids, hidden_reason=hidden_reason, transfer=transfer, completion=completion,

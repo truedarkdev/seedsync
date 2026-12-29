@@ -10,6 +10,7 @@ from model import ModelFile
 from system import SystemFile
 
 from .child_renderer import ChildRenderer
+from . import render_costs
 from .local_render_sources import _LocalScanAuthority, _LocalScanScope, selected_local_source_current
 from .local_scan_sources import LocalScanSources
 from .rendered_lifecycle import FileLifecycleRows
@@ -76,6 +77,7 @@ class LocalRender:
         self._timestamps = transfers.timestamps
         self._marked = lifecycle.finalized.union(self._downloaded, self._timestamps)
         self.reused = 0
+        self._costs = render_costs.current()
 
     def _markers(self, ids: frozenset[str]) -> frozenset[tuple[str, bool, bool, float | None]]:
         # Compare actual child membership, not just counts or the root's
@@ -86,6 +88,8 @@ class LocalRender:
         )
 
     def inputs(self, selected: RootRenderInput, facts: RootLocalFacts) -> LocalInput | None:
+        if self._costs is not None:
+            self._costs.start_lookup()
         key, remote, local, status = selected
         if (status is not None or local is None or local is not facts.scanned
                 or local.path_pair_id is None or not local.is_dir or not local.has_children
@@ -118,25 +122,48 @@ class LocalRender:
 
     def restore(self, key: str, inputs: LocalInput) -> tuple[ModelFile, set[str]] | None:
         cached = self._previous.get(key)
-        if (cached is None or cached.inputs.refresh != inputs.refresh
-                or not cached.children.isdisjoint(self._changing)):
+        if cached is None:
+            if self._costs is not None:
+                self._costs.miss = "cold"
+            return None
+        if cached.inputs.refresh != inputs.refresh:
+            if self._costs is not None:
+                self._costs.miss = "refresh"
+            return None
+        if not cached.children.isdisjoint(self._changing):
+            if self._costs is not None:
+                self._costs.miss = "changing"
             return None
         if cached.refresh_sources is not None:
             local, remote = cached.refresh_sources
             if local is not inputs.source or remote is not inputs.remote:
+                if self._costs is not None:
+                    self._costs.miss = "identity"
                 return None
         try:
-            if cached.inputs != inputs or cached.markers != self._markers(cached.children):
+            if cached.inputs != inputs:
+                if self._costs is not None:
+                    self._costs.miss = "inputs"
+                return None
+            if cached.markers != self._markers(cached.children):
+                if self._costs is not None:
+                    self._costs.miss = "markers"
                 return None
             if inputs.remote is None and inputs.refresh is None:
                 row = cached.template._copy_local_template()
             else:
                 row = cached.template.copy_render_tree()
         except RecursionError:
+            if self._costs is not None:
+                self._costs.miss = "recursion"
             return None
         self._current[key] = cached
         if inputs.remote is None and inputs.refresh is None:
             self.reused += 1
+            if self._costs is not None:
+                self._costs.local_hit(cached.children)
+        elif self._costs is not None:
+            self._costs.miss = "unused"
         return row, set(cached.children)
 
     def _capture(self, key: str, inputs: LocalInput) -> LocalInput:
@@ -154,6 +181,13 @@ class LocalRender:
         )
 
     def remember(self, key: str, inputs: LocalInput, result: RootRenderResult) -> None:
+        if self._costs is not None:
+            self._costs.split("bookkeeping")
+        self._remember(key, inputs, result)
+        if self._costs is not None:
+            self._costs.split("remember")
+
+    def _remember(self, key: str, inputs: LocalInput, result: RootRenderResult) -> None:
         # Never reuse progress or a placement decision. Lifecycle and coverage
         # of a transfer must still pass through the normal gate on every build.
         if key in self._current or (not inputs.scoped and inputs.refresh is None
@@ -172,6 +206,8 @@ class LocalRender:
             # Only paired templates rerun the root lifecycle and coverage
             # checks. Keep Local-only marked descendants on the full path.
             if markers and inputs.remote is None:
+                if self._costs is not None:
+                    self._costs.counts["marked_children"] += len(ids)
                 return
             try:
                 captured = self._capture(key, inputs)
@@ -183,3 +219,5 @@ class LocalRender:
             except RecursionError:
                 # Deep trees remain supported by the iterative renderer.
                 return
+        elif self._costs is not None:
+            self._costs.counts["dynamic_children"] += len(ids)

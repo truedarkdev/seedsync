@@ -65,6 +65,7 @@ from .transfer_progress_publication import (
     ProgressAuthority, ProgressPoll, ProgressPublication, healthy_mirror_sources,
 )
 from .peer_observation import observe_cached_build, observe_deferred_rebuild, observe_native_poll
+from . import render_costs
 from .transfer_poll import PollMembership, PollScope, QueueProjection, RunningOwners, idle_completions
 from .extract.observations import ExtractionBatch, trace_results
 from .final_folder_presentation import ChildScanWait, FinalFolderPresentationHolds
@@ -2346,10 +2347,11 @@ class ModelUpdater:
                 timing = observe_cached_build(
                     controller, transfer.rows.intake.source, choice.route.value, scan_wave.drain.active is not None,
                 )
-            candidate = CandidatePublication.render(
-                folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
-                self.__retirement_history,
-            )
+            with render_costs.measure(timing):
+                candidate = CandidatePublication.render(
+                    folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
+                    self.__retirement_history,
+                )
             with suppress(Exception):
                 native_poll.stamp(timing, "cached_rendered_ns")
             publish_candidate(

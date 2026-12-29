@@ -48,6 +48,7 @@ from .active_scan_sources import ActiveScanSources, collect_active_file_ids
 from .archive_trace import ArchiveTrace
 from .child_renderer import ChildArbitration, ChildMarkers, ChildRenderer, ChildTransfers
 from .local_folder_rows import LocalFolderRows
+from . import render_costs
 from .effective_local_source import (
     effective_local_covers_completion, has_staging_collision_descendant,
 )
@@ -3112,11 +3113,14 @@ class ModelBuilder:
             local = effective_local_files.get(file_id)
             if local is None or self.__superseded_stage(file_id, local, final_source):
                 effective_local_files[file_id] = final_source
+        render_costs.split("prepare")
         roots = self.__render_model_roots(
             root_plan, effective_local_files, input_witness, root_trace, local_scan_authority,
             private_selection, private_selected_callback, model_publication_trace_enabled,
         )
+        render_costs.split("bookkeeping")
         self.__publish_model_rows(model, roots, model_publication_trace_enabled)
+        render_costs.split("publish")
         self.__cached_model = model
         self.__cached_model_local_scan_authority = local_scan_authority
         self.__rendered_unknown_pairs = frozenset(self.__lifecycle.unknown_pairs)
@@ -3266,11 +3270,7 @@ class ModelBuilder:
             ))
         if local_rows is not None and local_rows.reused:
             self.__render_trace.reused_local_rows(local_rows.reused)
-        if renderer.children.settled_rows and self.__performance_diagnostics is not None:
-            try:
-                self.__performance_diagnostics.increment("settled_paired_child_rows_reused", renderer.children.settled_rows)
-            except Exception:
-                pass
+        render_costs.report_settled(self.__performance_diagnostics, renderer.children.settled_rows)
         return roots
 
     def __choose_render_transfer(
