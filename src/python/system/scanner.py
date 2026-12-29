@@ -231,6 +231,7 @@ class SystemScanner:
         self.exclude_prefixes: list[str] = []
         self.exclude_suffixes: list[str] = [SystemScanner.__LFTP_STATUS_FILE_SUFFIX]
         self.__staging = staging
+        self.__manifest_stage: os.stat_result | None = None
         # A local unlink may leave a temporary directory entry until the
         # last reader closes. Keep raw and remote enumeration unchanged.
         self.__skip_unlinked_fuse = staging or local_library
@@ -361,6 +362,8 @@ class SystemScanner:
         if not os.path.isdir(self.path_to_scan):
             raise SystemScannerError("Path is not a directory: {}".format(self.path_to_scan))
 
+        if self.__staging and self.__lftp_temp_file_suffix:
+            self.__manifest_stage = os.lstat(self.path_to_scan)
         names: set[str] = set()
         for entry in os.scandir(self.path_to_scan):
             if diagnostic_observer is not None:
@@ -593,6 +596,8 @@ class SystemScanner:
                     if target_directory else target_basename
                 return lftp_sidecar_target_identity(self.path_to_scan, target_identity_name)
 
+            retired_sidecar = None
+            sidecar_payload = None
             try:
                 # isfile() also returns False when metadata access was denied.
                 try:
@@ -601,10 +606,23 @@ class SystemScanner:
                     sidecar_present = False
                 if sidecar_present:
                     parser_coverage = "known"
-                    with open(lftp_status_file_path, "rb") as f:
-                        sidecar_payload = f.read(MAX_LFTP_PGET_STATUS_BYTES + 1)
-                        parsed_status = parse_lftp_pget_status_bytes(sidecar_payload)
-                        parsed_size = parsed_status.covered_size if parsed_status is not None else None
+                    try:
+                        stream = open(lftp_status_file_path, "rb")
+                    except FileNotFoundError as error:
+                        # A progressive Stage visit can see the checkpoint
+                        # retire between stat and open. Only the checked
+                        # rename below can resolve that failed read.
+                        if (temp_witness is None or temp_witness.st_nlink != 1
+                                or not isinstance(entry, PseudoDirEntry) or self.__active_root_name != entry.name
+                                or not self.__same_manifest_stage()):
+                            raise
+                        retired_sidecar = error
+                    else:
+                        with stream:
+                            sidecar_payload = stream.read(MAX_LFTP_PGET_STATUS_BYTES + 1)
+                if sidecar_payload is not None:
+                    parsed_status = parse_lftp_pget_status_bytes(sidecar_payload)
+                    parsed_size = parsed_status.covered_size if parsed_status is not None else None
                     sidecar_classification = "valid" if parsed_size is not None else "malformed"
                     if parsed_status is None:
                         sidecar_shape = "invalid"
@@ -621,6 +639,8 @@ class SystemScanner:
                         )
                     if parsed_size is not None:
                         file_size = parsed_size
+                elif retired_sidecar is not None:
+                    sidecar_classification = "unknown"
                 elif self.__lftp_temp_file_suffix is not None and \
                         entry.path.endswith(self.__lftp_temp_file_suffix):
                     sidecar_classification = "absent"
@@ -682,12 +702,18 @@ class SystemScanner:
                                 except FileNotFoundError:
                                     confirmed = os.lstat(sibling)
                                     if stat.S_ISREG(confirmed.st_mode) and identity(confirmed) == identity(temp_witness):
-                                        return self.__create_system_file(PseudoDirEntry(
+                                        result = self.__create_system_file(PseudoDirEntry(
                                             name=os.path.basename(sibling), path=sibling,
                                             is_dir=False, stat=confirmed,
                                         ))
+                                        if retired_sidecar is None or self.__confirmed_stage_rename(
+                                                entry.path, lftp_status_file_path, sibling, confirmed):
+                                            return result
                     except (OSError, AttributeError):
-                        pass
+                        if retired_sidecar is not None:
+                            raise
+                if retired_sidecar is not None:
+                    raise retired_sidecar
                 # Temp files can be sparse or preallocated before LFTP writes
                 # the status sidecar, so do not trust the raw on-disk size.
                 file_size = 0
@@ -774,6 +800,27 @@ class SystemScanner:
             except Exception:
                 pass
         _record_scandir_permission_denied(self.__breadcrumb_trace, self.__scan_role, error)
+
+    def __confirmed_stage_rename(self, temporary: str, sidecar: str, sibling: str, witness: os.stat_result) -> bool:
+        for path in (temporary, sidecar):
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            return False
+        after = os.lstat(sibling)
+        if (not os.path.samestat(witness, after) or after.st_nlink != 1 or not stat.S_ISREG(after.st_mode)
+                or after.st_size != witness.st_size or after.st_mtime_ns != witness.st_mtime_ns
+                or after.st_ctime_ns != witness.st_ctime_ns):
+            return False
+        return self.__same_manifest_stage()
+
+    def __same_manifest_stage(self) -> bool:
+        before = self.__manifest_stage
+        if before is None or before.st_ino <= 0 or not stat.S_ISDIR(before.st_mode):
+            return False
+        current = os.lstat(self.path_to_scan)
+        return stat.S_ISDIR(current.st_mode) and os.path.samestat(before, current)
 
     def __entries(self, path: str, *, hidden: bool) -> Iterator[os.DirEntry[str]]:
         try:
