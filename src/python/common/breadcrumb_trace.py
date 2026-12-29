@@ -217,7 +217,9 @@ def is_critical_breadcrumb(
         "scan.missing_root", "scan.failure", "scan.terminal_publication",
     }:
         return True
-    if category_text == "completion.gate" and message_text in {"downloaded_marker_added", "completion_mirror_preview"}:
+    if category_text == "completion.gate" and message_text in {
+        "downloaded_marker_added", "completion_mirror_preview", "completion_mirror_children",
+    }:
         return True
     # A scanner failure/authority marker that predates the more specific
     # category names still has an exact message boundary.  Do not use a broad

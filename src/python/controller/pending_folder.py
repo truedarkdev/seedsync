@@ -243,13 +243,40 @@ def staged_partial_folders(candidate, pending_ids, allowed, resolve) -> set[str]
     return staged
 
 
-def credit_retired_children(row: ModelFile, remote: SystemFile | None, local: SystemFile) -> None:
+def retain_queued_measurement(old: ModelFile, row: ModelFile, custody: tuple) -> None:
+    """Keep the same byte-based projection when a retired zero scan replays a rounded-down percent."""
+    if old.child_count >= 64 or row.child_count >= 64:
+        return
+    before = {child.name: child for child in old.iter_children()}
+    measured = {path for path, _ in custody}
+    if len(before) != old.child_count:
+        return
+    for child in row.iter_children():
+        prior = before.get(child.name)
+        if (prior is not None and (child.name,) in measured
+                and prior.state == ModelFile.State.QUEUED and prior.download_progress is None
+                and child.state == ModelFile.State.DOWNLOADING and child.download_progress is not None
+                and not (prior.is_dir or child.is_dir or prior.explicitly_stopped or child.explicitly_stopped)
+                and child.file_id == prior.file_id and child.remote_size == prior.remote_size
+                and child.remote_modified_timestamp == prior.remote_modified_timestamp
+                and child.local_size == prior.local_size == 0
+                and child.local_created_timestamp == prior.local_created_timestamp
+                and child.local_modified_timestamp == prior.local_modified_timestamp
+                and child.transferred_size == prior.transferred_size and child.transferred_size
+                and child.remote_size and child.transferred_size < child.remote_size
+                and (200 * child.transferred_size + child.remote_size) // (2 * child.remote_size)
+                > child.download_progress):
+            child.download_progress = None
+
+
+def credit_retired_children(row: ModelFile, remote: SystemFile | None, local: SystemFile) -> str:
     """Return matching Stage leaves to the ordinary scan-only projection."""
     if (remote is None or row.child_count >= 64 or local.size != row.local_size or remote.size != row.remote_size
             or remote.path_pair_id != row.path_pair_id or local.path_pair_id != row.path_pair_id
             or len(tuple(islice(local.iter_children(), 64))) >= 64
             or verified_complete_transfer_tree(remote, local) is None):
-        return
+        return "local_mismatch"
+    changed = unmatched = False
     sources, observed = children_by_identity(remote), children_by_identity(local)
     for child in row.iter_children():
         if (child.is_dir or child.state != ModelFile.State.DOWNLOADING or child.is_stoppable
@@ -262,39 +289,54 @@ def credit_retired_children(row: ModelFile, remote: SystemFile | None, local: Sy
                 or child.remote_modified_timestamp != source.timestamp_modified
                 or child.local_modified_timestamp != staged.timestamp_modified
                 or child.local_created_timestamp != staged.timestamp_created):
+            unmatched = True
             continue
         child.state = ModelFile.State.DEFAULT
         child.transferred_size = child.download_progress = None
+        changed = True
+    if unmatched:
+        return "partial_credit" if changed else "child_row_mismatch"
+    return "credited" if changed else "no_matching_measurement"
 
 
 def verified_active_mirror(
         custody: tuple | None, file: ModelFile, remote: SystemFile | None, active: SystemFile | None,
 ) -> bool:
+    return active_mirror_decision(custody, file, remote, active) == "verified"
+
+
+def active_mirror_decision(
+        custody: tuple | None, file: ModelFile, remote: SystemFile | None, active: SystemFile | None,
+) -> str:
     """Compare a bounded flat mirror against the writer's original Stage membership."""
     if (active is None or remote is None or remote.path_pair_id != file.path_pair_id
             or active.size != remote.size or remote.size != file.remote_size or not remote.is_dir
             or active.name != file.name or active.path_pair_id != file.path_pair_id):
-        return False
-    if (not custody or custody[0][0] != () or active.active_stat_witness != custody[0][1]
-            or custody[0][1][-1] != "named_ctime"):
-        return False
+        return "active_root_mismatch"
+    if not custody or custody[0][0] != () or custody[0][1][-1] != "named_ctime":
+        return "missing_custody"
+    if active.active_stat_witness != custody[0][1]:
+        current = active.active_stat_witness
+        return "directory_attributes" if current and current[:2] == custody[0][1][:2] else "directory_identity"
     children = tuple(islice(active.iter_children(), 64))
     if (not children or len(children) == 64 or len(tuple(islice(remote.iter_children(), 64))) != len(children)):
-        return False
+        return "child_inventory"
     observed = {}
     for child in children:
         witness = child.active_stat_witness
         if (not child.active_named_payload or child.is_dir or witness is None
                 or witness[3:] != (1, "named_ctime") or child.status_sidecar_ready):
-            return False
+            return "unverified_payload"
         observed[(child.name,)] = witness[:3]
-    if any(observed.get(path) != witness[:3] for path, witness in custody[1:]):
-        return False
+    for path, witness in custody[1:]:
+        current = observed.get(path)
+        if current != witness[:3]:
+            return "child_attributes" if current and current[:2] == witness[:2] else "child_identity"
     if active.is_staging:
-        return verified_complete_transfer_tree(remote, active) is not None
+        return "verified" if verified_complete_transfer_tree(remote, active) is not None else "active_metadata"
     # Staging flags are set at adoption. Never mutate the queued input.
     staged = active.copy(children=[child.copy(is_staging=True) for child in children], is_staging=True)
-    return verified_complete_transfer_tree(remote, staged) is not None
+    return "verified" if verified_complete_transfer_tree(remote, staged) is not None else "active_metadata"
 
 
 def retains_activity(

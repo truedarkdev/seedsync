@@ -31,6 +31,7 @@ from .model_diff_publication import (
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
 from .pending_folder import FolderEvidence, MirrorRetirement, credit_moving_checkpoint, retains_activity, verified_active_mirror
+from .pending_folder import retain_queued_measurement
 from .regular_handoff import deferred_regular_row, project_regular_handoff, unchanged_stage
 from .pending_completion_proof import (
     CompletionRoute,
@@ -241,6 +242,10 @@ class CandidateDiff:
             item.is_stoppable = False
             pending.extend(item.iter_children())
         if verified:
+            if (initial and not active_zero and retired.custody
+                    and retired.matches_source(remote, controller.scans.evidence().remote_progressive,
+                                               controller._Controller__remote_scan_process)):
+                retain_queued_measurement(old, row, retired.custody)
             row.local_size = new.remote_size
             row.local_present = True
             row.complete_local_coverage = row.final_move_pending = True
@@ -365,6 +370,9 @@ class CandidateDiff:
                 )
                 if row is not None:
                     return PreparedDiff(floor_disposition, floor_reset, False, presentation_only=row)
+                restored = self._recovered_children(old_file, new_file)
+                if restored is not None:
+                    return PreparedDiff(floor_disposition, floor_reset, False, presentation_only=restored)
             return None
         if (self.moves.pending.join is not None and new_file is not None
                 and new_file.file_id == self.moves.pending.file_id and self.moves.attempts.pre_admitted(new_file.file_id)):
@@ -382,6 +390,24 @@ class CandidateDiff:
             floor_disposition, floor_reset,
             folder_missing_from_scan and folder_evidence is not FolderEvidence.ABSENT,
         )
+
+    def _recovered_children(self, old: ModelFile, new: ModelFile) -> ModelFile | None:
+        if (not old.is_dir or old.file_id != new.file_id or not old.final_move_pending
+                or not new.final_move_pending or not old.complete_local_coverage or not new.complete_local_coverage
+                or old.explicitly_stopped or new.explicitly_stopped or old.final_move_succeeded
+                or new.final_move_succeeded or new.current_child_active or new.is_stoppable or old.child_count >= 64
+                or not new.is_dir or not new.remote_present or new.state != ModelFile.State.DOWNLOADED
+                or new.child_count != old.child_count or new.local_size != old.local_size
+                or old.remote_modified_timestamp != new.remote_modified_timestamp or old.remote_size != new.remote_size
+                or self.candidate.choice.pair.build is not None or self.moves.controller._path_pair_refresh.requested
+                or self.pending.folders.mirror(old.file_id) is None
+                or any(c.is_dir for c in old.iter_children())
+                or any(c.is_dir or c.explicitly_stopped or c.is_stoppable or c.current_child_active
+                       or not c.complete_local_coverage for c in new.iter_children())
+                or not any(c.state == ModelFile.State.DOWNLOADING for c in old.iter_children())):
+            return None
+        row = old.detached_snapshot()
+        return row if self.candidate.folders.retired_children(row, recovery=True) else None
 
     def metadata(self, change: ModelDiff.Change, file: ModelFile, floor: str):
         if change == ModelDiff.Change.ADDED:
@@ -505,6 +531,25 @@ class CandidateDiff:
         for key, old, new, row in display_rows(self.candidate):
             self.omitted[key] = row
             previews.append(ModelDiff(ModelDiff.Change.UPDATED, old, new))
+        # A census can recover without a structural change. Recheck the
+        # unchanged pending row on this build, without asking for another
+        # scan or entering the move lifecycle on a display-only difference.
+        if self.candidate.choice.pair.build is None and pending_candidate_file_ids:
+            for key in pending_candidate_file_ids:
+                if (key in self.omitted or key in self.moves.parked or key in self.moves.recovering
+                        or pending_completions.folders.mirror(key) is None):
+                    continue
+                try:
+                    old = model.get_file(key)
+                    new = self.candidate.new_model.get_file(key)
+                except ModelError:
+                    continue
+                if (old.file_id == key and old.final_move_pending and old.child_count < 64
+                        and not any(child.is_dir for child in old.iter_children()) and old == new):
+                    row = self._recovered_children(old, new)
+                    if row is not None:
+                        self.omitted[key] = row
+                        previews.append(ModelDiff(ModelDiff.Change.UPDATED, old, new))
         if previews:
             model_diff = previews + [diff for diff in model_diff
                                      if diff.new_file is None or diff.new_file.file_id not in self.omitted]

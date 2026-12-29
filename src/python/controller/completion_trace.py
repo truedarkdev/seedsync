@@ -12,6 +12,7 @@ from model import ModelFile
 
 
 _SIGNATURE_FIELDS = {
+    "completion_mirror_children": ("decision", "retired_job_correlation"),
     "completion_mirror_preview": ("decision", "previous_local", "remote_covered", "retired_job_correlation"),
     "completion_retirement_not_detected": (
         "decision", "reason", "previous_active", "current_active", "poll_source",

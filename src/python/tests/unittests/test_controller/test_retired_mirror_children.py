@@ -1,17 +1,22 @@
 """A retired mirror can own staged children after the scan wait ends."""
 
+import json
 import os
 import shutil
 import sys
 from contextlib import ExitStack
+from datetime import datetime
 from unittest.mock import patch
 
 import pytest
 
+from common.breadcrumb_trace import BreadcrumbTraceCollector, is_critical_breadcrumb, opaque_trace_correlation
 from controller import Controller
 from controller.command_cleanup import DeleteCommand
+from controller.pending_folder import retain_queued_measurement
+from controller.update_scans import FolderPublication
 from lftp import LftpJobStatus
-from model import ActiveProgressOverlay
+from model import ActiveProgressOverlay, ModelFile
 from tests.unittests.test_controller.test_default_mirror_handoff import _default_mirror_controller
 from tests.unittests.test_controller.test_deferred_regular_handoff import _record, _running
 from tests.unittests.test_controller.test_independent_download_updates import _submit
@@ -46,9 +51,14 @@ def _remote(owner, target, allowed):
 @pytest.mark.parametrize("event", [
     "plain", "overlay", "replacement", "modified", "sidecar", "split", "overlay_split", "rerender",
     "missing", "empty", "wrong_final", "stale", "sparse", "malformed", "temporary", "swapped",
+    "zero", "mode", "dir_mode", "late_poll", "late_equal",
 ])
 def test_retired_mirror_children(tmp_path, event):
-    with _default_mirror_controller(tmp_path) as (owner, remote, stage, final, active, local, sources, poll, _):
+    _exercise_retirement(tmp_path, event)
+
+
+def _exercise_retirement(tmp_path, event, trace=None):
+    with _default_mirror_controller(tmp_path, trace) as (owner, remote, stage, final, active, local, sources, poll, _):
         folder = "folder"
         (remote / folder).mkdir()
         for name in "abc":
@@ -64,6 +74,8 @@ def test_retired_mirror_children(tmp_path, event):
         def mirror(names, job_id=1):
             job = LftpJobStatus(job_id, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, folder, "")
             job.path_pair_id = "one"
+            if event == "late_equal":
+                job.path_pair_name = "one"
             job.total_transfer_state = LftpJobStatus.TransferState(2987, 3000, 100, 8, 1)
             for name in names:
                 amount = 680 if name == "c" else 989
@@ -85,7 +97,7 @@ def test_retired_mirror_children(tmp_path, event):
         for name in "abc":
             (stage / folder / (name + ".lftp")).write_bytes(b"x" * 1000)
             (stage / folder / (name + ".lftp.lftp-pget-status")).write_text(
-                "size=1000\n0.pos={}\n".format(66 if name == "c" else 0))
+                "size=1000\n0.pos={}\n".format(66 if name == "c" and event != "zero" else 0))
         active.run_loop()
         poll([mirror("abc"), peer, queued])
         builder = owner._Controller__model_builder
@@ -121,6 +133,9 @@ def test_retired_mirror_children(tmp_path, event):
         elif event == "swapped":
             (stage / folder).rename(tmp_path / "displaced")
             shutil.copytree(remote / folder, stage / folder)
+        if event in ("mode", "dir_mode"):
+            path = stage / folder / "a" if event == "mode" else stage / folder
+            os.chmod(path, (path.stat().st_mode & 0o777) ^ 0o040)
         build = builder.build_model
 
         def finish(*args, **kwargs):
@@ -141,10 +156,23 @@ def test_retired_mirror_children(tmp_path, event):
             assert not any(c["view"]["actions"] for c in preview.values())
             active.run_loop()
             samples = []
-            for _ in range(3):
-                poll([peer, successor])
+            for i in range(3):
+                if event.startswith("late_") and i == 0:
+                    # The accepted poll can expire between building and
+                    # installing the delta. The next actual poll renews it.
+                    observe = FolderPublication.retired_children
+
+                    def expire(folders, row, **kwargs):
+                        if row.file_id == key:
+                            owner._lftp_status.expires_at = datetime.min
+                        return observe(folders, row, **kwargs)
+
+                    with patch.object(FolderPublication, "retired_children", expire):
+                        poll([peer, successor])
+                else:
+                    poll([peer, successor])
                 samples.append(children())
-                if event == "rerender":
+                if event in ("rerender", "late_poll", "late_equal"):
                     builder.request_rebuild()
             assert key in pending and key not in pending.folders and pending.folders.mirror(key) is not None
             if event in ("modified", "sidecar", "malformed", "sparse", "temporary", "swapped"):
@@ -154,7 +182,17 @@ def test_retired_mirror_children(tmp_path, event):
             assert preview["b"]["view"]["percent"] == 99 and preview["c"]["view"]["percent"] == 68
             assert all((stage / folder / n).is_file() and not (final / folder / n).exists() for n in "abc")
             assert stale["file_id"] == samples[-1]["b"]["file_id"]
-            for page in samples:
+            if event == "zero":
+                assert preview["b"]["file_id"] == previous["b"]["file_id"]
+                assert preview["b"]["transferred_size"] == previous["b"]["transferred_size"]
+                assert preview["b"]["state"] == "downloading" and preview["b"]["download_progress"] is None
+            if event in ("mode", "dir_mode"):
+                assert all(page["b"]["state"] == "downloading" for page in samples)
+                _refuse_pending(owner, stale["file_id"])
+                return
+            if event.startswith("late_"):
+                assert samples[0]["b"]["state"] == "downloading"
+            for page in samples[int(event.startswith("late_")):]:
                 for name in "abc":
                     row = page[name]
                     assert row["complete_local_coverage"] and row["local_size"] == row["remote_size"] == 1000
@@ -221,3 +259,99 @@ def test_retired_mirror_children(tmp_path, event):
         assert all(c["view"]["status"] == "downloaded" and c["view"]["percent"] == 100
                    and "delete_remote" in c["view"]["actions"] for c in current.values())
         _remote(owner, stale["file_id"], True)
+
+
+_MESSAGE = "completion_mirror_children"
+
+
+@pytest.mark.parametrize("change", ["stop", "prior_stop", "remote", "local", "measurement", "pair", "active", "custody"])
+def test_preview_does_not_inherit_a_changed_child_measurement(change):
+    root = ModelFile("folder", True)
+    root.path_pair_id = "one"
+    prior = ModelFile("payload", False)
+    prior.path_pair_id = "one"
+    root.add_child(prior)
+    prior.state = ModelFile.State.QUEUED
+    prior.remote_size, prior.local_size, prior.transferred_size = 1000, 0, 989
+    row = root.detached_snapshot()
+    child = next(row.iter_children())
+    child.state = ModelFile.State.DOWNLOADING
+    child.download_progress = 98
+    if change == "stop":
+        child.explicitly_stopped = True
+    elif change == "prior_stop":
+        prior.explicitly_stopped = True
+    elif change == "remote":
+        child.remote_modified_timestamp = datetime(2026, 1, 1)
+    elif change == "local":
+        child.local_created_timestamp = datetime(2026, 1, 1)
+    elif change == "measurement":
+        child.transferred_size = 988
+    elif change == "pair":
+        child.path_pair_id = "other"
+    elif change == "active":
+        prior.state = ModelFile.State.DOWNLOADING
+    name = "other" if change == "custody" else prior.name
+    retain_queued_measurement(root, row, (((name,), ()),))
+    assert child.download_progress == 98
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Stage identity")
+@pytest.mark.parametrize("event,decision", [
+    ("zero", "credited"), ("plain", "no_matching_measurement"), ("sparse", "unverified_payload"),
+    ("modified", "active_metadata"), ("swapped", "directory_identity"), ("mode", "child_attributes"),
+    ("dir_mode", "directory_attributes"), ("late_poll", "census_unavailable"),
+])
+def test_child_receipt_trace(tmp_path, event, decision):
+    spool = tmp_path / "trace"
+    trace = BreadcrumbTraceCollector(
+        lambda: True, durable_enabled=True, durable_path=str(spool),
+        policy={"default": "off", "rules": {"completion.gate": "info"}},
+    )
+    try:
+        _exercise_retirement(tmp_path, event, trace)
+        assert trace.flush_durable(2)
+        corr = "completion:" + opaque_trace_correlation(ModelFile.build_file_id("folder", "one"))
+        memory = [e for e in trace.query_events(category="completion.gate", corr_id=corr)["events"]
+                  if e["message"] == _MESSAGE]
+    finally:
+        trace.close()
+    durable = [json.loads(line) for line in (spool / "breadcrumbs.jsonl").read_text().splitlines()]
+    events = [e for e in durable if e.get("message") == _MESSAGE]
+    assert events and [(e["version"], e["details"]) for e in events] == [
+        (e["version"], e["details"]) for e in memory
+    ]
+    assert [e["details"]["decision"] for e in events] == (
+        [decision, "credited"] if event == "late_poll" else [decision]
+    )
+    assert is_critical_breadcrumb("model_updater", _MESSAGE, category="completion.gate")
+    for entry in events:
+        details = entry["details"]
+        assert details["schema"] == "completion_mirror_children.v1"
+        assert entry["corr_id"] == corr and details["retired_job_correlation"] == opaque_trace_correlation("1:mirror")
+        assert entry["flow_id"] == details["poll_correlation"]
+        assert 0 < details["scope_version_before"] <= details["model_version_before"]
+        assert details["has_custody"] is True
+        assert type(details["stage_adopted"]) is bool
+        assert "folder" not in json.dumps(entry) and str(tmp_path) not in json.dumps(entry)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Stage identity")
+@pytest.mark.parametrize("enabled", [False, True])
+def test_child_receipt_is_independent_of_trace(tmp_path, enabled):
+    trace = BreadcrumbTraceCollector(lambda: enabled, policy={"default": "info" if enabled else "off"})
+    attempts = []
+    record = trace.record
+
+    def fail(source, message, *args, **kwargs):
+        if message == _MESSAGE:
+            attempts.append(message)
+            raise RuntimeError("trace write refused")
+        return record(source, message, *args, **kwargs)
+
+    try:
+        with patch.object(trace, "record", fail):
+            _exercise_retirement(tmp_path, "zero", trace)
+        assert bool(attempts) is enabled
+    finally:
+        trace.close()

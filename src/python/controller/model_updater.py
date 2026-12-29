@@ -2309,7 +2309,8 @@ class ModelUpdater:
         local_inventory_revision_before = inventory_revision_getter() if callable(inventory_revision_getter) else None
         persist = controller._Controller__persist
         model = controller._Controller__model
-        folders = FolderPublication(controller, model, self.__final_folder_presentations, self._completed_folder_move_binding)
+        folders = FolderPublication(controller, model, self.__final_folder_presentations,
+                                    self._completed_folder_move_binding, self.completion_trace)
         stage_timer.switch(DURATION_MODEL_UPDATE_SCAN_INTAKE)
         if resumed is None:
             baseline = ScanPublicationBaseline.capture(controller)

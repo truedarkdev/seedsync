@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import suppress
 from functools import cache
 from typing import Callable, Optional, TYPE_CHECKING
 
-from common.breadcrumb_trace import trace_session_digest
+from common.breadcrumb_trace import opaque_trace_correlation, trace_session_digest
 from model import Model, ModelFile
 from system import SystemFile
 
@@ -16,7 +17,8 @@ from . import private_observation
 from .child_finalization import ChildFinalizationCandidate
 from .final_folder_presentation import FinalFolderPresentationHolds, final_presentation_sources
 from .model_builder import ModelBuilder
-from .pending_folder import credit_retired_children, verified_active_mirror
+from .completion_trace import CompletionTrace
+from .pending_folder import MirrorRetirement, active_mirror_decision, credit_retired_children
 from .placement_commands import retry_paths_overlap
 from .scan.contract import ScannerResult
 from .scan.scanner_process import ScannerProcess
@@ -60,6 +62,7 @@ class FolderPublication:
     model: Model
     holds: FinalFolderPresentationHolds
     binding: Callable[[str, str | None], MoveBinding | None]
+    trace: CompletionTrace | None = None
 
     def local_scans(self) -> Optional[_ProgressiveScanAccumulator]:
         scans = getattr(self.controller, "_Controller__progressive_local_scan_state", None)
@@ -113,36 +116,70 @@ class FolderPublication:
         return (not file.current_child_active and not file.is_stoppable
                 and self.controller.placement_continuity.preparing_copy(file) is True)
 
-    def _retired_children(self, file: ModelFile) -> None:
+    def retired_children(self, file: ModelFile, *, recovery: bool = False) -> bool:
+        if not file.final_move_pending or file.state != ModelFile.State.DOWNLOADED:
+            return False
+        retired = self.controller._pending_completions.folders.mirror(file.file_id)
+        if retired is None:
+            return False
+        decision = self._retired_children(file, retired)
+        with suppress(Exception):
+            if self.trace is not None and self.trace.enabled():
+                receipt = self.controller._lftp_status.adopted
+                self.trace.record(file.file_id, "completion_mirror_children", {
+                    "schema": "completion_mirror_children.v1",
+                    "decision": decision,
+                    "retired_job_correlation": opaque_trace_correlation("{}:{}".format(*retired.identity)),
+                    "model_version_before": self.model.version,
+                    "scope_version_before": self.model.scope_version(file.path_pair_id),
+                    "has_custody": retired.custody is not None,
+                    "stage_adopted": retired.stage_adopted,
+                    "recovery": recovery,
+                }, poll_correlation=receipt.poll if receipt else None)
+        return decision in ("credited", "partial_credit")
+
+    def _retired_children(self, file: ModelFile, retired: MirrorRetirement) -> str:
         """A delta can install the new Local tree just before the builder adopts it."""
         key, pair = file.file_id, file.path_pair_id
         controller = self.controller
         pending = controller._pending_completions
-        retired = pending.folders.mirror(key)
-        if (retired is None or pair is None or not pending.contains_scope(file.name, pair)
+        if file.current_child_active or file.is_stoppable:
+            return "transfer_active"
+        if not file.complete_local_coverage:
+            return "incomplete"
+        if (pair is None or not pending.contains_scope(file.name, pair)
                 or retired.binding != move_publication_binding(controller, key, pair)
-                or controller._Controller__is_explicitly_stopped(file.name, pair)
-                or not controller._completion_custody().census_current()):
-            return
+                or controller._Controller__is_explicitly_stopped(file.name, pair)):
+            return "owner_changed"
+        if not controller._completion_custody().census_current():
+            return "census_unavailable"
         status = controller._lftp_status
         receipt = status.origin(controller._Controller__progress_publication_epoch)
-        if (receipt is None or receipt is not status.latest or receipt.unobserved
-                or any(job.path_pair_id in (None, pair) and retry_paths_overlap(job.name, file.name)
-                       for job in receipt.statuses)):
-            return
+        if receipt is None or receipt is not status.latest or receipt.unobserved:
+            return "census_unbound"
+        if any(job.path_pair_id in (None, pair) and retry_paths_overlap(job.name, file.name)
+               for job in receipt.statuses):
+            return "overlap"
         state = controller.scans.evidence()
         scans, scanner = state.progressive, state.local_scan
-        if (scans is None or scanner is None or state.builder is None
-                or scans.has_root_move_invalidation(pair, file.name) or scans.failure_pending(pair, file.name)):
-            return
+        if scans is None or scanner is None or state.builder is None:
+            return "local_unavailable"
+        if scans.has_root_move_invalidation(pair, file.name):
+            return "local_invalidated"
+        if scans.failure_pending(pair, file.name):
+            return "local_failed"
         source = scans.current_root_scan_source_with_proof(pair, file.name)
-        if (source is None or source[1] != retired.baseline[0] or source[2] <= retired.baseline[1]
-                or current_pair_scan_cohort(scanner, pair, source[1:]) is None):
-            return
+        if source is None:
+            return "local_proof_missing"
+        if source[1] != retired.baseline[0] or source[2] <= retired.baseline[1]:
+            return "local_stale"
+        if current_pair_scan_cohort(scanner, pair, source[1:]) is None:
+            return "local_superseded"
         remote = state.builder.get_remote_source_root(key)
-        if (retired.matches_source(remote, state.remote_progressive, controller._Controller__remote_scan_process)
-                and verified_active_mirror(retired.custody, file, remote, state.builder.get_active_source_root(key))):
-            credit_retired_children(file, remote, source[0])
+        if not retired.matches_source(remote, state.remote_progressive, controller._Controller__remote_scan_process):
+            return "remote_unverified"
+        decision = active_mirror_decision(retired.custody, file, remote, state.builder.get_active_source_root(key))
+        return credit_retired_children(file, remote, source[0]) if decision == "verified" else decision
 
     def annotate(self, scans: UpdateScans, file: ModelFile, previous: Optional[ModelFile] = None) -> None:
         file.final_move_active = False
@@ -150,9 +187,7 @@ class FolderPublication:
                 or not file.remote_present or file.explicitly_stopped or file.final_move_succeeded
                 or getattr(getattr(self.controller, "_path_pair_refresh", None), "requested", False)):
             return
-        if (file.final_move_pending and file.complete_local_coverage and not file.current_child_active
-                and not file.is_stoppable and file.state == ModelFile.State.DOWNLOADED):
-            self._retired_children(file)
+        self.retired_children(file)
         moving = (getattr(getattr(self.controller, "placement_continuity", None), "has_active", None) or getattr(self.controller, "_has_active_root_copy", None))
         if callable(moving):
             file.final_move_active = moving(
