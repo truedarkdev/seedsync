@@ -1012,7 +1012,7 @@ def test_optional_render_refusals_bind_to_the_exact_read(tmp_path, case):
         elif case in ("missing", "placement"):
             assert rows[0]["reason"] == ("no_origin" if case == "missing" else "placement_turn")
         else:
-            row, = [r for r in rows if r["phase"] == "observe"]
+            row, = [r for r in rows if r["phase"] == "observe" and r["reason"] != "needs_intake"]
             assert row["submitted_ns"] == requests[0]["submitted_ns"]
             assert row["reason"] == ("census_changed" if case == "stale" else "projection")
             if case == "projection":
@@ -1021,7 +1021,12 @@ def test_optional_render_refusals_bind_to_the_exact_read(tmp_path, case):
                 row["evidence"]["sidecar"] = True
                 again = records.snapshot(generation)["render_admissions"]
                 assert next(r for r in again if r["phase"] == "observe")["evidence"]["sidecar"] is False
-            assert owner.status_future is pending and not data["render_previews"]
+                preview, = data["render_previews"]
+                assert preview["submitted_ns"] == row["submitted_ns"] and not preview["continuing"]
+                assert [controller._Controller__model.published_file(k).transferred_size for k in keys] == [40, 20]
+            else:
+                assert not data["render_previews"]
+            assert owner.status_future is pending
         assert ".bin" not in json.dumps([rows, requests])
         diagnostics.reset()
         assert not records.snapshot(diagnostics.duration_generation())["render_admissions"]
@@ -1329,7 +1334,7 @@ def test_cached_active_scan_preserves_a_newer_regular_measurement(tmp_path, pair
 @pytest.mark.parametrize("pair", ["one", "two"])
 @pytest.mark.parametrize("case", [
     "zero", "mixed", "positive", "rescan", "inode", "session", "epoch", "replacement", "reset", "changed_stage",
-    "expired", "unready", "new_scan_during_publication",
+    "expired", "unready", "new_scan_during_publication", "busy_scan",
 ])
 def test_ready_on_initial_sidecar(tmp_path, pair, case):
     from common import Constants
@@ -1341,7 +1346,7 @@ def test_ready_on_initial_sidecar(tmp_path, pair, case):
         active._MultiPathActiveScanner__use_temp_file = True
         for scanner in active._MultiPathActiveScanner__scanners.values():
             scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
-        coverage = (20, 20) if case == "positive" else (20, 0) if case == "mixed" else (0, 0)
+        coverage = (20, 20) if case == "positive" else (20, 0) if case in ("mixed", "busy_scan") else (0, 0)
 
         def initial(rows):
             active.set_active_files([(n, p, p) for p, n in rows])
@@ -1411,23 +1416,187 @@ def test_ready_on_initial_sidecar(tmp_path, pair, case):
                 return publish(*args, **kwargs)
 
             model.publish_active_lftp_root_counters = Mock(side_effect=after_scan)
+        if case == "busy_scan":
+            release = Event()
+            peer = _Subscriber(model, keys[0])
+            model.add_listener(peer)
+
+            def wait_for_lock(*args, **kwargs):
+                assert release.wait(3)
+                return response
+
+            command.side_effect = wait_for_lock
         admitted = case in ("zero", "positive", "mixed")
         with patch("controller.render_progress._ACTIVE_POLL_INTERVAL", timedelta(seconds=5)), _blocked(controller):
             pending = owner.status_future
             assert pending is not None
+            if case == "busy_scan":
+                with controller._Controller__active_scan_process.root_scan_admission_lock:
+                    release.set()
+                    assert peer.ready.wait(1) and not listener.ready.is_set()
             result = pending.result(timeout=2)
             if case != "epoch":
                 assert state.adopted.statuses is first.statuses
             assert listener.ready.wait(1 if admitted else .4) is admitted
             if case == "new_scan_during_publication":
                 model.publish_active_lftp_root_counters.assert_called_once()
-            assert [model.published_file(k).transferred_size for k in keys] == ([34, 34] if admitted else [27, 27])
+            expected = [34, 27] if case in ("inode", "unready", "busy_scan") else [27, 27]
+            assert [model.published_file(k).transferred_size for k in keys] == ([34, 34] if admitted else expected)
         assert command.call_count == 2 and owner.status_future is pending
-        if admitted or case == "reset":
+        if admitted or case in ("reset", "busy_scan"):
             with patch.object(state, "consume", once):
                 controller.runtime_turn.run()
             assert state.adopted.statuses is result.statuses and command.call_count == 2
-            assert [model.published_file(k).transferred_size for k in keys] == ([34, 34] if admitted else [0, 0])
+            assert [model.published_file(k).transferred_size for k in keys] == ([0, 0] if case == "reset" else [34, 34])
             if case == "reset":
                 owners = controller._Controller__updater._checkpoint_ownership
                 assert all(owners._committed[key].initial is None for key in keys)
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("excluded", [0, 1])
+@pytest.mark.parametrize("checkpoint", ["temporarily_unready", "ahead"])
+def test_held_preview_isolates_checkpoint(tmp_path, pair, excluded, checkpoint):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair)
+        refused, eligible = keys[excluded], keys[1 - excluded]
+        scope = pair if excluded == 0 else "one"
+        model = controller._Controller__model
+        builder = controller._Controller__model_builder
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        prior = state.adopted
+        frame = command.return_value
+        listen = _Subscriber(model, eligible)
+        model.add_listener(listen)
+        stream = _stream(controller, scope)
+        second, release = Event(), Event()
+
+        def read(*args, **kwargs):
+            if command.call_count == 1:
+                return _frame_with_count(frame, 40)
+            second.set()
+            assert release.wait(4)
+            return _frame_with_count(frame, 55)
+
+        command.side_effect = read
+        try:
+            with _blocked(controller) as turn:
+                assert second.wait(1)
+                assert [model.published_file(k).transferred_size for k in keys] == [40, 40]
+                before = controller.get_model_summary(max_age_seconds=0)
+                next(stream)
+                old = model.active_progress_overlay(refused)
+                assert old is not None
+                leaf = builder.get_local_source_root(refused)
+                if checkpoint == "temporarily_unready":
+                    leaf.status_sidecar_ready = False
+                else:
+                    leaf.status_sidecar_coverage = (65, 100)
+                listen.ready.clear()
+                pending = owner.status_future
+                release.set()
+                result = pending.result(timeout=2)
+                assert result.healthy and result.complete
+                assert [r.total_transfer_state.size_local for r in result.statuses] == [55, 55]
+                assert listen.ready.wait(1) and not turn.done()
+                assert model.active_progress_overlay(refused) is old
+                assert model.published_file(refused).transferred_size == 40
+                update = controller.get_model_root_updates(scope, [eligible])
+                summary = controller.get_model_summary(max_age_seconds=0)
+                assert update["records"][0]["transferred_size"] == 55
+                assert update["_global_model_version"] == summary["model_version"] == listen.records[-1][0]
+                assert sum(item["transferred_size"] for item in summary["path_pairs"]) - sum(
+                    item["transferred_size"] for item in before["path_pairs"]) == 15
+                event = json.loads(next(stream).split("data: ", 1)[1])
+                assert next(row for row in event["records"] if row["file_id"] == eligible)["transferred_size"] == 55
+                assert state.adopted is prior and owner.status_future is pending and command.call_count == 2
+                # The private build shares immutable leaves. End the injected
+                # transient refusal before letting it consult its inputs.
+                if checkpoint == "temporarily_unready":
+                    leaf.status_sidecar_ready = True
+            assert [model.published_file(k).transferred_size for k in (eligible, refused)] == [55, 40]
+            consume = state.consume
+
+            def settle(*args, **kwargs):
+                intake = consume(*args, **kwargs)
+                state.refresh_at(datetime.now() + timedelta(seconds=5))
+                return intake
+
+            with patch.object(state, "consume", settle):
+                controller.runtime_turn.run()
+            assert state.adopted.statuses is result.statuses and command.call_count == 2
+            assert [model.published_file(k).transferred_size for k in keys] == [55, 55]
+        finally:
+            release.set()
+            stream.close()
+
+
+@pytest.mark.parametrize("scanner", ["active", "local"])
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_held_scanner_allows_progress_and_queue_dispatch(tmp_path, scanner, pair):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair)
+        frame = command.return_value
+        engine = controller._Controller__lftp
+        model = controller._Controller__model
+        begin, sent = Event(), Event()
+        listener = _Subscriber(model, keys[-1])
+        model.add_listener(listener)
+        lock = getattr(controller, "_Controller__" + scanner + "_scan_process").root_scan_admission_lock
+
+        def delayed(*args, **kwargs):
+            assert begin.wait(3)
+            return _frame_with_count(frame, 40)
+
+        command.side_effect = delayed
+        target = ModelFile.build_file_id("waiting.bin", "one")
+        try:
+            with patch.object(engine, "queue", side_effect=lambda *a, **k: sent.set() or True) as terminal, \
+                    patch("controller.render_progress._ACTIVE_POLL_INTERVAL", timedelta(seconds=5)), \
+                    _blocked(controller) as turn:
+                pending = controller._Controller__lftp_owner.status_future
+                assert pending is not None
+                with lock:
+                    begin.set()
+                    assert pending.result(timeout=2).complete
+                    assert listener.ready.wait(1)
+                    assert [model.published_file(k).transferred_size for k in keys] == [40, 40]
+                    assert command.call_count == 1
+                    _submit(controller, Controller.Command.Action.QUEUE, target)
+                    assert sent.wait(1) and not turn.done()
+                    terminal.assert_called_once()
+                    invocation = terminal.call_args
+                    assert (invocation.args[0] if invocation.args else invocation.kwargs["name"]) == "waiting.bin"
+        finally:
+            begin.set()
+
+
+@pytest.mark.parametrize("reason", ["overlap", "unknown", "reset", "replacement"])
+def test_partial_preview_still_requires_disjoint_positive_owners(tmp_path, reason):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "two")
+        model = controller._Controller__model
+        builder = controller._Controller__model_builder
+        first = _Subscriber(model, keys[0])
+        model.add_listener(first)
+        builder.get_local_source_root(keys[1]).status_sidecar_ready = False
+        pair = controller._Controller__path_pairs_by_id["two"]
+        frame = _frame_with_count(command.return_value, 40)
+        if reason == "overlap":
+            pair.local_path = str(tmp_path / "one" / "stage" / "other.bin")
+        elif reason == "unknown":
+            pair.enabled = False
+        elif reason == "reset":
+            frame = _frame_with_count(command.return_value, 0).replace("got 0 of 100 (0%)", "got 40 of 100 (40%)", 1)
+        else:
+            frame = frame.replace("[4]", "[7]")
+        command.return_value = frame
+        with _blocked(controller):
+            pending = controller._Controller__lftp_owner.status_future
+            assert pending is not None
+            result = pending.result(timeout=2)
+            assert result.complete and result.healthy and result.statuses[0].total_transfer_state.size_local == 40
+            assert not first.ready.wait(.3)
+            assert [model.published_file(k).transferred_size for k in keys] == [20, 20]
+            assert controller._Controller__lftp_owner.status_future is pending and command.call_count == 1

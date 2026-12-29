@@ -24,6 +24,8 @@ from .peer_observation import observe_render_preview
 from .process_wake import queue_busy
 from .render_admission import RenderAdmission
 from .render_diagnostics import render_observations
+from .stop_display_progress import queue_transfer_paths
+from .storage_geometry import configured_transfers_overlap
 from .transfer_status_runtime import TransferStatusRuntime
 
 
@@ -318,6 +320,18 @@ class RenderProgress:
                 and self.builder.get_local_source_root(row.file_id) is None
                 and self.continues(row, True, initial=root.initial))
 
+    def _disjoint(self, eligible, excluded):
+        paths = self.controller._placement_paths
+        resolved = {}
+        for row in (*eligible, *excluded):
+            route = queue_transfer_paths(self.roots[row.file_id].shown, paths)
+            if (route is None or row.remote_path != route[0]
+                    or row.local_path != posixpath.dirname(route[1]).rstrip("/") + "/"):
+                return False
+            resolved[row.file_id] = route
+        return not any(configured_transfers_overlap(resolved[row.file_id], resolved[other.file_id])
+                       for row in eligible for other in excluded)
+
     def observe(self, poll):
         if not self.current() or self.owner.pending_read(self.epoch) is not poll:
             self.trace.record("observe", "superseded")
@@ -342,26 +356,25 @@ class RenderProgress:
             return False
         timing = self.owner.status.native_observation
         native_poll.stamp(timing, "preview_started_ns")
-        accepted, eligible = {}, []
+        accepted, eligible, excluded, seen = {}, [], [], set()
         for row, identity in zip(result.statuses, result.rows, strict=True):
             key = row.file_id
-            if (key in accepted or key in self.controller._pending_completions
+            if (key in seen or key in self.controller._pending_completions
                     or identity != (key, row.path_pair_id, row.remote_path, row.local_path,
                                    row.type, row.state, row.job_correlation)):
                 self.trace.record("observe", "row_identity")
                 return False
             root = self.roots.get(key)
+            seen.add(key)
             if root is None:
                 continue
-            if not self._owns(root, row):
-                self.trace.record("observe", "checkpoint")
-                return False
-            if (self.builder.get_lftp_status(key) is not root.active
+            if (self.builder.get_lftp_status(key) is not root.active or row.id != root.active.id
                     or self.controller.transfer_lifecycle.epoch(key) != root.epoch):
                 self.trace.record("observe", "lifecycle")
                 return False
-            if not self.builder.preview_regular(row, root.row, root.shown, initial=root.initial):
-                self.trace.projection(self.builder, row, root.row, root.shown)
+            checkpoint = self._owns(root, row)
+            if not checkpoint and (root.initial is None or not self.continues(row, False)):
+                self.trace.record("observe", "checkpoint")
                 return False
             raw = row.total_transfer_state
             shown, job = self.model.published_file_with_job_identity(key)
@@ -370,6 +383,11 @@ class RenderProgress:
                     or type(shown.transferred_size) is not int
                     or type(shown.download_progress) is not int):
                 self.trace.record("observe", "published_state")
+                return False
+            if (type(raw.size_local) is not int or type(raw.size_remote) is not int or type(raw.percent_local) is not int
+                    or not 0 < raw.size_local < raw.size_remote or not 0 < raw.percent_local < 100
+                    or raw.percent_local != raw.size_local * 100 // raw.size_remote):
+                self.trace.projection(self.builder, row, root.row, root.shown)
                 return False
             if raw.percent_local < shown.download_progress:
                 self.trace.record("observe", "percent_regression")
@@ -380,8 +398,20 @@ class RenderProgress:
             if raw.size_local < shown.transferred_size or raw.size_local < root.active.total_transfer_state.size_local:
                 self.trace.record("observe", "bytes_regression")
                 return False
+            if not checkpoint or not self.builder.preview_regular(row, root.row, root.shown, initial=root.initial):
+                # This same-job reading lacks a file-local proof. Keep its
+                # overlay untouched and leave this poll for ordinary intake.
+                if not excluded:
+                    if checkpoint:
+                        self.trace.projection(self.builder, row, root.row, root.shown)
+                    else:
+                        self.trace.record("observe", "checkpoint")
+                excluded.append(row)
+                continue
             eligible.append(row)
             accepted[key] = ActiveProgressOverlay(raw.percent_local, raw.size_local, raw.speed, raw.eta)
+        if excluded and (not eligible or not self._disjoint(eligible, excluded)):
+            return False
         admission = admit_direct_root_counters(eligible, accepted,
                                                 self.model.active_progress_overlay_job_identities_snapshot())
         if admission.outcome != "accepted" or not self.current():

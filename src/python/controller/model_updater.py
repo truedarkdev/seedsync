@@ -179,11 +179,11 @@ def _completion_job_correlation(value: object) -> Optional[str]:
     return opaque_trace_correlation("{}:{}".format(identity[0], identity[1])) if identity else None
 
 
-def _checkpoint_scope(controller: object) -> CheckpointScope:
+def _checkpoint_scope(controller: object, *, read_generation: bool = True) -> CheckpointScope:
     scanner = controller._Controller__active_scan_process
     status = controller._lftp_status
     return CheckpointScope(
-        getattr(scanner, "session_token", None), getattr(scanner, "generation", None),
+        getattr(scanner, "session_token", None), getattr(scanner, "generation", None) if read_generation else None,
         getattr(controller, "_Controller__progress_publication_epoch", 0),
         read_lifecycle_epochs(controller), status.expires_at, status.retry_active,
         datetime.now(), controller._Controller__prev_downloading_file_names,
@@ -1393,7 +1393,7 @@ class ModelUpdater:
         controller = self._controller
         self._checkpoint_ownership.carry_queue_peers(
             target, controller._Controller__model, controller._placement_paths,
-            _checkpoint_scope(controller), controller._lftp_status.rows or (), previous_epoch,
+            _checkpoint_scope(controller, read_generation=False), controller._lftp_status.rows or (), previous_epoch,
         )
 
     def _filter_status(self, scope: PollScope, scan_wave: UpdateScans, membership: PollMembership,
@@ -1410,7 +1410,8 @@ class ModelUpdater:
         if intake.accepted_snapshot and membership.complete:
             malformed.intersection_update(membership.index)
         owners = self._checkpoint_ownership.reconcile(
-            _checkpoint_scope(controller), scope.prior, membership.index, previous,
+            _checkpoint_scope(controller, read_generation=scan_wave.drain.active is not None),
+            scope.prior, membership.index, previous,
             scan_wave.drain.active, intake.source, intake.accepted_snapshot,
         )
         return membership.filter(malformed, owners)
@@ -1819,7 +1820,8 @@ class ModelUpdater:
 
         try:
             presentation_children = self._checkpoint_ownership.presentation(
-                _checkpoint_scope(controller), transfer.rows.consumed, transfer.rows.filtered, transfer.rows.counts,
+                _checkpoint_scope(controller, read_generation=False),
+                transfer.rows.consumed, transfer.rows.filtered, transfer.rows.counts,
                 transfer.rows.epoch, transfer.rows.intake.source, transfer.rows.intake.accepted_snapshot,
             )
         except Exception:
@@ -2261,7 +2263,8 @@ class ModelUpdater:
             if isinstance(current_display_floors, dict):
                 controller._Controller__persist.display_progress_floors = current_display_floors
         self._checkpoint_ownership.stage(
-            _checkpoint_scope(controller), transfer.rows.filtered, transfer.rows.counts,
+            _checkpoint_scope(controller, read_generation=transfer.rows.intake.accepted_snapshot),
+            transfer.rows.filtered, transfer.rows.counts,
             transfer.rows.epoch, transfer.rows.intake.source, transfer.rows.intake.accepted_snapshot,
             builder=model_builder if type(model_builder) is ModelBuilder else None,
         )
@@ -2301,8 +2304,19 @@ class ModelUpdater:
         )
 
     def _continues_regular_counter(self, row: TransferStatus, require_current_scan: bool, *, initial=None) -> bool:
-        return self._checkpoint_ownership.continues(
-            _checkpoint_scope(self._controller), row, require_current_scan, initial=initial)
+        scope = _checkpoint_scope(self._controller, read_generation=False)
+        if require_current_scan:
+            # The preview cannot wait for scanner admission inside publication.
+            # Only startup and Queue turnover need the current generation.
+            scanner = self._controller._Controller__active_scan_process
+            lock = scanner.root_scan_admission_lock
+            if not lock.acquire(blocking=False):
+                return False
+            try:
+                scope = replace(scope, generation=scanner.generation)
+            finally:
+                lock.release()
+        return self._checkpoint_ownership.continues(scope, row, require_current_scan, initial=initial)
 
     def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace, *, resumed=None) -> bool:
         controller = self._controller
