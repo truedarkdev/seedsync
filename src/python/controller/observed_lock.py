@@ -7,7 +7,7 @@ from threading import Event, Lock, RLock, Thread, get_ident, local
 from time import monotonic_ns
 
 from .lock_diagnostics import owner_location
-from .lock_observation import LockObservations
+from .lock_observation import LockObservations, writer_observer
 
 
 HOLD_LIMIT_NS = 1_000_000_000
@@ -46,9 +46,10 @@ def lock_caller_site() -> str:
 class ObservedLock:
     """Record actual contention and retain the outermost acquisition site."""
 
-    def __init__(self, name, logger, *, reentrant=False):
+    def __init__(self, name, logger, *, reentrant=False, writer_callback=False):
         self.name = name
         self._logger = logger
+        self._writer_callback = writer_callback
         self._lock = RLock() if reentrant else Lock()
         self._hold = None
         self._depth = 0
@@ -80,9 +81,10 @@ class ObservedLock:
                 self.name, site, get_ident(), owner.site if owner else "unknown", owner.thread_id if owner else "unknown",
             )
             wait = None
-            if self.observations is not None:
-                with suppress(Exception):
-                    wait = self.observations.start(self.name, site, owner, blocking and timeout != 0)
+            with suppress(Exception):
+                observer = writer_observer() if self._writer_callback else self.observations
+                if observer is not None:
+                    wait = observer.start(self.name, site, owner, blocking and timeout != 0)
             if not blocking:
                 return False
             acquired = None

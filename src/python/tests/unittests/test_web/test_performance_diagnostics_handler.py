@@ -302,6 +302,120 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
 
 
 class TestPerformanceDiagnosticsHandler(unittest.TestCase):
+    def test_render_publication_distinguishes_held_sse_callbacks_from_unrelated_scope(self):
+        for kind in ("sse_scoped", "sse_summary", "other_scope"):
+            with self.subTest(kind=kind):
+                self._render_listener_control(kind)
+
+    def _render_listener_control(self, kind):
+        import gc
+        import weakref
+        from controller.controller import MODEL_LEGACY_SCOPE_ID
+        from controller.observed_lock import ControllerLockMonitor, ObservedLock
+        from controller.runtime_turn import CommandPhases, RuntimeTurn, RuntimeTurnWork
+        from model import ActiveProgressOverlay, ModelFile
+        from web.handler.model_api import ScopedModelListener, SummaryModelListener
+
+        context = MagicMock()
+        context.args.html_path = "/tmp"
+        context.config = Config()
+        context.breadcrumb_trace = None
+        metrics = context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
+        generation = metrics.duration_generation()
+        owner = _controller()
+        registry = ObservedLock("model_listeners", owner.logger)
+        model = owner._Controller__model = Model(listeners_lock=registry)
+        model.start_download_snapshots()
+        root = ModelFile("private-fixture", False)
+        root.state = ModelFile.State.DOWNLOADING
+        root.is_stoppable = True
+        model.add_file(root)
+        if kind == "sse_summary":
+            listener = SummaryModelListener()
+            lock = listener._SummaryModelListener__lock
+        else:
+            listener = ScopedModelListener(MODEL_LEGACY_SCOPE_ID if kind == "sse_scoped" else "other")
+            lock = listener._ScopedModelListener__lock
+        model.subscribe(listener)
+        history = owner.lock_observations = ControllerLockMonitor((owner.decisions.admission, registry), metrics).observations
+        auth = ApiKeyStore()
+        token = auth.create_api_key("test", ["admin"])["secret"]
+        app = WebApp(context, owner, auth_store=auth)
+        PerformanceDiagnosticsHandler(context, owner).add_routes(app)
+        client = TestApp(app, extra_environ={"HTTP_AUTHORIZATION": "Bearer " + token})
+
+        def report():
+            return client.get("/server/admin/performance-diagnostics/v1").json["controller_locks"]
+
+        def update(publications, replies):
+            timing = dict(generation=generation, submitted_ns=str(monotonic_ns()), callback_ns=str(monotonic_ns()))
+            with history.render_publication(timing):
+                result = model.publish_active_lftp_root_counters(
+                    {root.file_id: ActiveProgressOverlay(50, 500, None, None)},
+                    {root.file_id: (6, "pget")}, lambda _: True,
+                )
+            self.assertEqual(({root.file_id}, "accepted"), result)
+
+        turn = RuntimeTurn(
+            MagicMock(), CommandPhases(MagicMock(), MagicMock(), MagicMock()),
+            RuntimeTurnWork(MagicMock(), MagicMock(), update, MagicMock(), MagicMock()),
+            context=lambda: context, persist=lambda: owner._Controller__persist,
+            poll_correlation=lambda: None, logger=owner.logger, decisions=owner.decisions,
+        )
+        waiting = Event()
+        start = history.start
+
+        def observe(*args):
+            wait = start(*args)
+            waiting.set()
+            return wait
+
+        with patch.object(history, "start", side_effect=observe), ThreadPoolExecutor(1) as pool:
+            with lock:
+                future = pool.submit(turn.run)
+                if kind == "other_scope":
+                    future.result(3)
+                else:
+                    self.assertTrue(waiting.wait(3))
+                    live = report()
+                    self.assertFalse(future.done())
+                    self.assertIsNone(live["holds"]["model_listeners"])
+                    self.assertEqual("waiting", live["waits"][0]["result"])
+                    active, = live["render_publications"]
+                    self.assertEqual("running", active["result"])
+                    self.assertIsNone(active["render_wait_sequences"])
+                    self.assertIsNone(active["render_wait_us"])
+            future.result(3)
+        sample = report()
+        self.assertNotIn("private-fixture", json.dumps(sample))
+        self.assertEqual([], sample["progress"])
+        attempt, = sample["render_publications"]
+        self.assertNotIn("accepted_ns", attempt)
+        self.assertEqual("returned", attempt["result"])
+        self.assertEqual(0, attempt["ready_to_render_wait_us"])
+        if kind == "other_scope":
+            self.assertEqual([], sample["waits"])
+            self.assertEqual(0, attempt["render_wait_us"])
+        else:
+            wait, = sample["waits"]
+            self.assertEqual(kind, wait["lock"])
+            self.assertIn("model_version_", wait["site"])
+            self.assertIn("_render_listener_control:", wait["initial_owner"]["site"])
+            self.assertEqual(attempt["turn_ns"], wait["writer_turn_ns"])
+            self.assertEqual([wait["sequence"]], attempt["render_wait_sequences"])
+            self.assertEqual(wait["wait_us"], attempt["render_wait_us"])
+            self.assertGreater(wait["wait_us"], 0)
+            self.assertIsNotNone(listener.take_next_event())
+        self.assertEqual(500, model.published_file(root.file_id).transferred_size)
+        self.assertTrue(model.discard_listener(listener))
+        listener.close()
+        reference = weakref.ref(listener)
+        del listener
+        gc.collect()
+        self.assertIsNone(reference())
+        metrics.reset()
+        self.assertEqual([], report()["render_publications"])
+
     def test_writer_wait_visible_during_publication_and_after_release(self):
         from controller.lock_observation import direct_publication
         from controller.observed_lock import ControllerLockMonitor, ObservedLock

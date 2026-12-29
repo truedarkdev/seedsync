@@ -48,6 +48,12 @@ def writer_turn(admission):
                 observer.note_gap()
 
 
+def writer_observer() -> LockObservations | None:
+    """A stream listener never owns a controller or a diagnostic registration."""
+    turn = getattr(_current, "turn", None)
+    return turn.observer if turn is not None else None
+
+
 def accepted_poll(generation: int, accepted_ns: int) -> None:
     with suppress(Exception):
         turn = getattr(_current, "turn", None)
@@ -100,6 +106,24 @@ class _Wait:
     result: tuple[int, str] | None = None
 
 
+@dataclass
+class _RenderPublication:
+    sequence: int
+    generation: int
+    turn_ns: int
+    submitted: int | None
+    ready: int | None
+    started: int
+    result: tuple[int, str] | None = None
+
+
+def _native_stamp(timing, key):
+    value = timing.get(key)
+    if type(value) is str and re.fullmatch(r"[0-9]{1,20}", value):
+        return int(value)
+    return None
+
+
 class LockObservations:
     """One bounded record per contention. A waiter publishes its own result atomically."""
 
@@ -110,6 +134,8 @@ class LockObservations:
         self._waits: deque[_Wait] = deque(maxlen=64)
         self._writer_waits: deque[_Wait] = deque(maxlen=64)
         self._turns: deque[_Turn] = deque(maxlen=64)
+        self._render: deque[_RenderPublication] = deque(maxlen=64)
+        self._render_sequence = count(1)
         self._sequence = count(1)
         self._missed = 0
         for lock in locks:
@@ -125,6 +151,36 @@ class LockObservations:
         turn = _Turn(self, generation, monotonic_ns())
         self._turns.append(turn)
         return turn
+
+    @contextmanager
+    def render_publication(self, timing):
+        """One counter call during a private render, independent of status adoption."""
+        attempt = None
+        with suppress(Exception):
+            turn = getattr(_current, "turn", None)
+            if turn is not None and turn.observer is self:
+                # Multiple attempts may refer to a single native request. Never
+                # retain the timing dictionary or promote a prior status receipt.
+                submitted = ready = None
+                started = monotonic_ns()
+                if type(timing) is dict and timing.get("generation") == turn.generation:
+                    stamp = _native_stamp(timing, "submitted_ns")
+                    if stamp is not None and stamp <= started:
+                        submitted = stamp
+                        callback = _native_stamp(timing, "callback_ns")
+                        if callback is not None and submitted <= callback <= started:
+                            ready = callback
+                attempt = _RenderPublication(next(self._render_sequence), turn.generation, turn.started,
+                                             submitted, ready, started)
+                self._render.append(attempt)
+        result = "interrupted"
+        try:
+            yield
+            result = "returned"
+        finally:
+            if attempt is not None:
+                with suppress(Exception):
+                    attempt.result = (monotonic_ns(), result)
 
     def start(self, name, site, owner, blocking):
         try:
@@ -147,6 +203,7 @@ class LockObservations:
     def snapshot(self, generation: int, polls: list[dict], limit: int) -> dict:
         # Freeze the publication boundaries *before* copying the wait history.
         turns = [replace(turn) for turn in self._turns.copy() if turn.generation == generation]
+        attempts = [replace(item) for item in self._render.copy() if item.generation == generation]
         writer_waits = [wait for wait in self._writer_waits.copy() if wait.generation == generation]
         waits = writer_waits + [wait for wait in self._waits.copy() if wait.generation == generation]
         active = {lock.name: lock.current_hold() for lock in self._locks}
@@ -201,7 +258,19 @@ class LockObservations:
             attribute(row, "accepted_to_direct", turn.accepted, turn.direct_start)
             attribute(row, "direct", turn.direct_start, turn.direct_end)
             progress.append(row)
+        render = []
+        for attempt in attempts:
+            end, result = attempt.result or (None, "running")
+            row = dict(
+                sequence=attempt.sequence, turn_ns=str(attempt.turn_ns), submitted_ns=_stamp(attempt.submitted),
+                callback_ns=_stamp(attempt.ready), start_ns=str(attempt.started), end_ns=_stamp(end), result=result,
+                duration_us=(end - attempt.started) // 1000 if end is not None else None,
+            )
+            attribute(row, "ready_to_render", attempt.ready, attempt.started)
+            attribute(row, "render", attempt.started, end)
+            render.append(row)
         return dict(
+            render_publications=render, render_limit=self._render.maxlen,
             schema="seedsync.controller-locks.v1", sampled_ns=str(now), generation=generation,
             per_lane_limit=self._waits.maxlen, turn_limit=self._turns.maxlen, turn_count=len(turns),
             covered_from_ns=str(floor), last_gap_ns=_stamp(self._missed or None),

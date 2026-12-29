@@ -11,7 +11,8 @@ from dataclasses import dataclass
 import json
 import re
 import time
-from threading import Event, Lock
+from logging import getLogger
+from threading import Event
 from typing import Callable, Generator, Iterator, Optional
 
 import bottle
@@ -33,6 +34,7 @@ from controller.controller import (
     ModelPageBusyError,
 )
 from controller import private_observation
+from controller.observed_lock import ObservedLock
 from controller.model_read_trace import SCAN_AUTHORITY_PROJECTION
 from model import VersionOnlyModelListener
 from ..web_app import IHandler, StreamShutdown, WebApp
@@ -89,7 +91,7 @@ class ScopedModelListener(VersionOnlyModelListener):
         self.__reset_origin_global_version: Optional[int] = None
         self.__identity_bytes = 0
         self.__closed = False
-        self.__lock = Lock()
+        self.__lock = ObservedLock("sse_scoped", getLogger(__name__), writer_callback=True)
         self.wake_event = Event()
 
     def model_version_changed(
@@ -250,7 +252,7 @@ class SummaryModelListener(VersionOnlyModelListener):
         self.__scopes: OrderedDict[str, int] = OrderedDict()
         self.__reset = False
         self.__closed = False
-        self.__lock = Lock()
+        self.__lock = ObservedLock("sse_summary", getLogger(__name__), writer_callback=True)
         self.wake_event = Event()
 
     def model_version_changed(self, version: int, path_pair_id: Optional[str], file_id: str) -> None:

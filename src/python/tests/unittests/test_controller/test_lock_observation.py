@@ -168,3 +168,46 @@ class TestLockObservation(TestCase):
         self.assertEqual([], self.snapshot()["waits"])
         self.assertTrue(self.lock.acquire(False))
         self.lock.release()
+
+    def test_render_attempts_do_not_invent_adoptions_or_retain_native_payloads(self):
+        timing = dict(generation=1, submitted_ns="10", callback_ns="20", other="private")
+        with writer_turn(self.lock):
+            for _ in range(66):
+                with self.history.render_publication(timing):
+                    pass
+            with self.assertRaisesRegex(ValueError, "original"):
+                with self.history.render_publication(timing):
+                    raise ValueError("original")
+            for invalid in (None, dict(timing, generation=2), dict(timing, submitted_ns="private")):
+                with self.history.render_publication(invalid):
+                    pass
+        sample = self.snapshot()
+        self.assertEqual([], sample["progress"])
+        rows = sample["render_publications"]
+        self.assertEqual(64, len(rows))
+        self.assertEqual(list(range(7, 71)), [row["sequence"] for row in rows])
+        self.assertEqual("interrupted", rows[-4]["result"])
+        self.assertEqual("10", rows[-4]["submitted_ns"])
+        self.assertEqual([], rows[-4]["render_wait_sequences"])
+        self.assertIsNone(rows[-4]["ready_to_render_wait_us"])
+        self.assertNotIn("private", json.dumps(sample))
+        for row in rows[-3:]:
+            self.assertIsNone(row["submitted_ns"])
+            self.assertIsNone(row["callback_ns"])
+        self.assertEqual([], self.history.snapshot(2, [], HOLD_LIMIT_NS)["render_publications"])
+
+    def test_render_observer_failure_and_reset_cannot_change_publication(self):
+        applied = []
+        with writer_turn(self.lock):
+            with patch("controller.lock_observation.monotonic_ns", side_effect=RuntimeError):
+                with self.history.render_publication(None):
+                    applied.append("failed")
+            with self.history.render_publication(None):
+                self.metrics.observation_generation.return_value = 2
+                applied.append("reset")
+        with writer_turn(self.lock):
+            with self.history.render_publication(dict(generation=1, submitted_ns="10")):
+                applied.append("new")
+        current, = self.history.snapshot(2, [], HOLD_LIMIT_NS)["render_publications"]
+        self.assertIsNone(current["submitted_ns"])
+        self.assertEqual(["failed", "reset", "new"], applied)

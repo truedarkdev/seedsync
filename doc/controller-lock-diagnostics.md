@@ -37,8 +37,8 @@ bounded and local to the process. Save it before reset or replacement.
    A long handoff with short writer waits still calls for examining the
    mandatory turn, rendering, command dispatch, CPU pressure or other work.
 
-Each generation retains up to 64 turns, 64 writer contentions and 64 other
-contentions. Sampling probes cannot evict a writer wait. An unfinished wait
+Each generation retains up to 64 turns, 64 render publication attempts,
+64 writer contentions and 64 other contentions. Sampling probes cannot evict a writer wait. An unfinished wait
 has a null end. A null duration means a missing or reversed boundary, an
 unfinished attempt, or timing before `covered_from_ns`. Check `last_gap_ns`
 for disabled or busy collection and compare the oldest retained turn and
@@ -47,15 +47,43 @@ leave attribution unknown. An empty wait list alone proves nothing about
 the time before capture. The watcher's independent overdue logging remains
 active with performance sampling off.
 
+## Updates during a private render
+
+A controller can publish counters while a model build is still running.
+Look in `controller_locks.render_publications` even if `progress` has no new
+accepted poll. Each attempt to publish counters has its own `sequence` and
+`turn_ns`. Check `duration_us`, `render_wait_us` and `render_wait_sequences`
+for the model call itself. `ready_to_render_wait_us` covers the portion of
+writer waits between the native completion callback and this attempt.
+It is unknown if either native stamp is missing or the order is invalid.
+Intervals can overlap a later harvest or retry. Do not add them together.
+
+Match `submitted_ns` to `peer_placement.render_previews` in the same process
+and generation. A request can be revisited. Require a unique matching
+preview whose observation interval encloses the attempt before attributing
+its outcome. A running attempt can already show a waiting writer in
+`waits`, with durations finalized only when it returns or is interrupted.
+A returned call can reject counters or leave them unchanged. Neither the
+attempt nor the preview is a receipt of ordinary status adoption.
+
+For `sse_scoped` or `sse_summary` waits, inspect the callback site and
+`initial_owner` on the wait itself. The live model can already have committed
+a revision while the writer waits to notify a stream. The wait establishes
+delay to synchronous notification and subsequent work. Check consumer
+evidence separately for actual browser delivery. These are classes of
+per-stream mutexes. No stream identity, pair or subscriber is retained.
+The fixed `holds` map covers the six permanent locks only.
+
 ## Coverage
 
 | Shared boundary | Evidence and limits |
 | --- | --- |
 | Controller work state, model, command flow, persistence state and turn admission | Monitored holds and contention. A rejected concurrent turn or other probe contributes zero blocking time. |
 | Live model listener registry and download snapshot commit | Monitored as `model_listeners`. Detached builder models retain private locks. Listener callbacks run outside this registry lock. |
+| Scoped and summary SSE listeners | Writer waits on the per-stream callback mutex are measured separately from the registry. A callback for another scope can return without touching this lock. |
 | Status worker start fence and shutdown, scanner admission and publication, filesystem gates | Separate worker or scanner ownership. Inspect native worker and scan clocks. These ordinary locks have no individual wait records here. |
 | Pair reservations, download starts, path refresh, move and collision ownership, transfer settings, queue and cleanup | Ordinary short locks and logical reservations can defer work. No per-lock timing in this view. |
-| Model query registrations, lazy child guards, scoped and summary web listeners, SSE and downstream consumers | Reader and delivery synchronization, including callbacks invoked by the writer, remains outside this measurement. Check model versions and consumer timing. |
+| Model query registrations, lazy child guards, event internals and downstream consumers | Reader-side waits, network writes and browser work remain outside this measurement. Check model versions and consumer timing. |
 
 A zero means no measured blocking in that covered interval on the monitored
 writer locks. It cannot rule out other serial work, asynchronous dependencies,
