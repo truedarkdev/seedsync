@@ -17,8 +17,17 @@ from .placement_completion import MoveBinding
 from .regular_probes import RegularProbeWindow
 from .scan.contract import ScannerResult
 from .scan.scanner_process import ScannerProcess
-from .scan.authority import ScanToken, datetime_strictly_after, read_scan_token
-from .scan.intake import current_pair_scan_cohort
+from .scan.authority import ScanToken, datetime_strictly_after
+
+
+def _local_snapshot(process, pair):
+    """A busy scanner cannot delay peer publication or grant a restart."""
+    if not isinstance(process, ScannerProcess) or not process.root_scan_admission_lock.acquire(blocking=False):
+        return None
+    try:
+        return process.root_scan_authority_snapshot(pair)
+    finally:
+        process.root_scan_admission_lock.release()
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,11 +135,17 @@ class PendingRegular:
         baseline = self._local_baseline.get(key)
         evidence = scans.evidence()
         local, process = evidence.progressive, evidence.local_scan
-        if pair is None or baseline is None or local is None or process is None or evidence.builder is None:
+        if pair is None or local is None or process is None or evidence.builder is None:
+            return True
+        snapshot = _local_snapshot(process, pair)
+        if snapshot is None:
+            return True
+        if baseline is None or baseline[0] != snapshot[0]:
+            self._local_baseline[key] = snapshot[:2]
             return True
         token = local.completed_pair_token(pair)
         if (token is None or token[0] != baseline[0] or token[1] <= baseline[1]
-                or current_pair_scan_cohort(process, pair, token) is None):
+                or not snapshot[2] <= token[1] <= snapshot[1]):
             return True
         root = local.completed_pair_root(pair, record.name, token)
         return not (root is not None and root is evidence.builder.get_local_source_root(key)
@@ -178,10 +193,9 @@ class PendingRegular:
                *, local_process=None) -> None:
         identity = regular_job_identity(job)
         if identity is not None and self._register(file_id, name, pair_id, identity, binding) and self._session:
-            baseline = read_scan_token((getattr(local_process, "session_token", None),
-                                        getattr(local_process, "generation", None)), bounded=True)
+            baseline = _local_snapshot(local_process, pair_id)
             if baseline is not None:
-                self._local_baseline[file_id] = baseline
+                self._local_baseline[file_id] = baseline[:2]
             # This deadline controls the waiting row, never completion evidence.
             self._checking[file_id] = _FirstObservation(monotonic() + 10)
 
@@ -294,13 +308,22 @@ class PendingRegular:
         if check is not None:
             check.preview = active, proof["root"], proof["source_identity"], local_token
 
-    def matches_preview(self, key: str, active: SystemFile | None, proof: dict[str, object], local_token: object) -> bool:
+    def retain_preview(
+            self, key: str, active: SystemFile | None, proof: dict[str, object], local_token: object, *, fresh: bool,
+    ) -> bool:
         check = self._checking.get(key)
-        if check is None or check.preview is None or monotonic() >= check.deadline:
+        now = monotonic()
+        if check is None or check.preview is None or now >= check.deadline:
             return False
         checkpoint, root, identity, baseline = check.preview
-        return (active is checkpoint and proof["root"] is root and proof["source_identity"] == identity
-                and (local_token is None or baseline == local_token))
+        if (active is not checkpoint or proof["root"] is not root or proof["source_identity"] != identity
+                or (local_token is not None and baseline != local_token)):
+            return False
+        # Bound gaps in positive confirmation. A cached turn cannot renew
+        # this wait, and an expired or unverified wait cannot be revived.
+        if fresh:
+            check.deadline = now + 10
+        return True
 
     def _validate(
             self, file_id: str, authority: RegularAuthority, proof: dict[str, object] | None, generation: int,

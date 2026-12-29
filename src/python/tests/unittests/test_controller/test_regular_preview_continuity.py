@@ -3,6 +3,7 @@
 import os
 import shutil
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Event
@@ -22,7 +23,7 @@ from tests.unittests.test_controller.test_independent_download_updates import _d
 @pytest.mark.parametrize("event", [
     "real_stop", "missing_after", "blind_turnover", "blind_absence", "blind_partial", "blind_stale_partial",
     "blind_stop", "blind_DELETE_REMOTE", "blind_DELETE_LOCAL", "blind_QUEUE",
-    "repeat", "cached", "missing", "lost_identity", "settled", "expired", "session", "stopped", "changed", "replacement", "reset",
+    "busy_admission", "slow", "repeat", "cached", "missing", "lost_identity", "settled", "expired", "session", "stopped", "changed", "replacement", "reset",
     "DELETE_REMOTE", "QUEUE", "EXTRACT", "DELETE_LOCAL", "lost_DELETE_REMOTE", "lost_QUEUE",
     "lost_EXTRACT", "lost_DELETE_LOCAL", "unverified",
 ])
@@ -59,7 +60,7 @@ def test_held_active_peer_does_not_restore_retired_zero(tmp_path, event):
         def hold_peer(scanner, name, **kwargs):
             if name == peer.name:
                 entered.set()
-                assert release.wait(5)
+                assert release.wait(30)
             return read(scanner, name, **kwargs)
 
         def start_scan(*args, **kwargs):
@@ -73,7 +74,21 @@ def test_held_active_peer_does_not_restore_retired_zero(tmp_path, event):
         with ThreadPoolExecutor(max_workers=1) as worker, patch.object(
                 multi_path_active_scanner, "read_active_root", hold_peer):
             try:
+                def retire_with_contention(*args, **kwargs):
+                    with local.root_scan_admission_lock:
+                        with ThreadPoolExecutor(max_workers=1) as publisher:
+                            future = publisher.submit(retire, *args, **kwargs)
+                            try:
+                                future.result(timeout=1)
+                            finally:
+                                local.root_scan_admission_lock.release()
+                                future.result(timeout=2)
+                                local.root_scan_admission_lock.acquire()
+
                 with ExitStack() as initial:
+                    if event == "busy_admission":
+                        retire = pending.retire
+                        initial.enter_context(patch.object(pending, "retire", retire_with_contention))
                     initial.enter_context(patch.object(builder, "build_model", start_scan))
                     if blind or event == "unverified":
                         initial.enter_context(patch.object(active, "published_regular_probe", return_value=None))
@@ -83,6 +98,25 @@ def test_held_active_peer_does_not_restore_retired_zero(tmp_path, event):
                 assert first["view"]["status"] == ("downloading" if blind or event == "unverified" else "moving"), first
                 assert not pending.has_proof(key) and not active.has_pending_results()
                 assert active.published_regular_probe(key, pending.session)
+                if event == "slow":
+                    started = time.monotonic()
+                    saved = active.published_regular_probe(key, pending.session)
+                    seen = []
+                    while time.monotonic() - started < 11:
+                        time.sleep(.65)
+                        builder.request_rebuild()
+                        poll([_running(2, 60 + len(seen)), _running(3, 5 + len(seen))])
+                        assert active.published_regular_probe(key, pending.session)[1] is saved[1]
+                        assert not pending.has_proof(key) and target.stat().st_ino == saved[1]["source_identity"][1]
+                        assert _record(owner, peer.file_id)["transferred_size"] == 60 + len(seen)
+                        seen.append(_record(owner, key)["view"]["status"])
+                    with patch.object(DeleteCommand, "start_worker") as launch:
+                        reply = _submit(owner, Controller.Command.Action.DELETE_REMOTE, key)
+                        owner._Controller__process_commands()
+                        assert len(reply) == 1 and reply[0][1] == 409
+                        launch.assert_not_called()
+                    assert set(seen) == {"moving"}
+                    return
                 if event == "real_stop":
                     record = pending.record(key)
                     reply = _submit(owner, Controller.Command.Action.STOP, key)
@@ -206,7 +240,7 @@ def test_held_active_peer_does_not_restore_retired_zero(tmp_path, event):
                 if event != "cached":
                     assert _record(owner, peer.file_id)["transferred_size"] == 70
                     assert _record(owner, successor.file_id)["transferred_size"] == 8
-                if event not in ("repeat", "cached", "settled"):
+                if event not in ("busy_admission", "repeat", "cached", "settled"):
                     with patch.object(DeleteCommand, "start_worker") as launch, \
                             patch.object(DeleteCommand, "prepare_local", return_value=None) as prepare, \
                             patch.object(owner._auxiliary.starts, "offer", return_value=None) as offer:

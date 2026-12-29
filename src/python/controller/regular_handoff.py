@@ -114,9 +114,11 @@ def retains_unread_preview(
         return False
     proof = pending.presentation_probe(key, authority, controller._Controller__active_scan_process)
     builder = update.model_builder
-    return (proof is not None and pending.matches_preview(
-                key, builder.get_active_source_root(key), proof, scans.completed_pair_token(pair))
-            and builder.has_verified_pending_regular_source(key, proof["root"]) is True)
+    return (proof is not None and builder.has_verified_pending_regular_source(key, proof["root"]) is True
+            and pending.retain_preview(
+                key, builder.get_active_source_root(key), proof, scans.completed_pair_token(pair),
+                fresh=update.transfer.rows.intake.accepted_snapshot,
+            ))
 
 
 def unchanged_stage(previous: ModelFile, candidate: ModelFile) -> bool:
