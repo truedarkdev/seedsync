@@ -40,6 +40,8 @@ class PeerObservations:
         self._events: deque[tuple[int, dict]] = deque(maxlen=128)
         self._sequence = count(1)
         self._polls: deque[tuple[int, dict]] = deque(maxlen=64)
+        self._previews: deque[tuple[int, dict]] = deque(maxlen=64)
+        self._preview_sequence = count(1)
         self._display: deque[tuple[int, dict]] = deque(maxlen=128)
         self._rebuilds: deque[tuple[int, dict]] = deque(maxlen=64)
         self._rebuild_sequence = count(1)
@@ -59,6 +61,9 @@ class PeerObservations:
     def append_poll(self, generation: int, event: dict) -> None:
         self._polls.append((generation, event))
 
+    def append_preview(self, generation: int, event: dict) -> None:
+        self._previews.append((generation, dict(sequence=next(self._preview_sequence), **event)))
+
     def snapshot(self, generation: int) -> dict:
         return {
             "schema": "seedsync.peer-placement.v1",
@@ -69,9 +74,31 @@ class PeerObservations:
             "stage_display": [dict(row) for current, row in self._display.copy() if current == generation],
             "poll_limit": self._polls.maxlen,
             "native_polls": [dict(row) for current, row in self._polls.copy() if current == generation],
+            "preview_limit": self._previews.maxlen,
+            "render_previews": [dict(row) for current, row in self._previews.copy() if current == generation],
             "rebuild_limit": self._rebuilds.maxlen,
             "deferred_rebuilds": [dict(row) for current, row in self._rebuilds.copy() if current == generation],
         }
+
+
+def observe_render_preview(controller: Controller, timing, receipt, correlation, fresh, count, intact):
+    """Measure a projection separately. Only normal intake records poll adoption."""
+    if timing is None:
+        return
+    try:
+        generation = controller._Controller__context.performance_diagnostics.observation_generation()
+        if type(generation) is not int or timing.get("generation") != generation:
+            return
+        fields = {key: timing[key] for key in ("submitted_ns", "start_ns", "end_ns", "preview_started_ns",
+                                              "preview_published_ns") if key in timing}
+        controller.peer_observations.append_preview(generation, {
+            **fields, "utc_ms": time.time_ns() // 1_000_000, "observed_ns": str(time.monotonic_ns()),
+            "owner_accepted_ns": str(receipt.accepted_ns), "epoch": receipt.epoch,
+            "poll_correlation": safe_lftp_poll_correlation(correlation),
+            "fresh_build": fresh, "changed": count, "continuing": intact,
+        })
+    except Exception:
+        pass
 
 
 def observe_deferred_rebuild(controller: Controller, epoch: int, intake: LftpStatusIntake,

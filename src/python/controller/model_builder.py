@@ -3,8 +3,8 @@
 import os
 import logging
 from datetime import datetime, timezone
-from copy import copy
-from dataclasses import dataclass, field, replace
+from copy import copy, deepcopy
+from dataclasses import replace
 from functools import cache
 from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 import json
@@ -92,6 +92,7 @@ from .recent_transfer_evidence import (
 )
 from .render_arbitration_trace import ArbitrationDecision, rendered_row_details
 from .render_invalidations import RenderInvalidations
+from .render_inputs import _ActiveTransferRootBuild, _AuthoritativePairBuild, _terminalizable_collision_ids
 from .rendered_lifecycle import FileLifecycleRows
 from .retained_transfer_progress import (
     _RecentLiveTransferSnapshot, _TransferState, LiveTransferObservation, SourceVersion, completed_snapshot_handoffs,
@@ -115,54 +116,9 @@ from .transfer_retention import (
 from .validate import ValidateStatus
 
 
-@dataclass
-class _ActiveTransferRootBuild:
-    """Isolated render and runtime state for an active-transfer root delta."""
-    input_revision: int
-    model: Optional[Model]
-    recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot]
-    retained_stopped_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot]
-
-
-
-
-def _terminalizable_collision_ids(coverage: dict[str, bool]) -> set[str]:
-    return {file_id for file_id, complete in coverage.items() if complete}
-
-
-@dataclass
-class _AuthoritativePairBuild:
-    """Staged replacement for one fully-covered scan pair."""
-    path_pair_id: Optional[str]
-    previous_local_files: dict[str, SystemFile]
-    previous_remote_files: dict[str, SystemFile]
-    local_files: dict[str, SystemFile]
-    remote_files: dict[str, SystemFile]
-    unknown_local_path_pair_ids: set[Optional[str]]
-    downloaded_timestamp_overlay_generation: int
-    invalidation_tokens: frozenset[int] = frozenset()
-    source_changes: SourceChanges = field(default_factory=SourceChanges)
-    model: Optional[Model] = None
-    staging_collision_coverage: dict[str, bool] = field(default_factory=dict)
-    recent_live_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = field(default_factory=dict)
-    retained_stopped_transfer_snapshots: dict[str, _RecentLiveTransferSnapshot] = field(default_factory=dict)
-    complete_local_coverage_file_ids: set[str] = field(default_factory=set)
-    render: Optional[Callable[["_AuthoritativePairBuild"], None]] = None
-
-    @property
-    def terminalizable_staging_collision_file_ids(self) -> set[str]:
-        return _terminalizable_collision_ids(self.staging_collision_coverage)
-
-
 class ModelBuilder:
-    """
-    ModelBuilder combines all the difference sources of file system info
-    to build a model. These sources include:
-      * downloading file system as a Dict[name, SystemFile]
-      * local file system as a Dict[name, SystemFile]
-      * remote file system as a Dict[name, SystemFile]
-      * lftp status as Dict[name, TransferStatus]
-    """
+    """Combine active, Local, Remote and transfer sources into a model."""
+
     # Keep diagnostic dedupe state bounded independently from the breadcrumb
     # window.  A transfer workload can churn through many canonical file ids;
     # the oldest signatures are evicted deterministically once this cap is hit.
@@ -3037,6 +2993,50 @@ class ModelBuilder:
     def set_numeric_progress_trace(self, tracer: Optional[RootProgressTrace]) -> None:
         """Share diagnostic coalescing only; no model or transfer ownership."""
         self.__numeric_progress_trace = tracer
+
+    def fork_render(self) -> "ModelBuilder":
+        """Share immutable scan trees, isolate all mutable products of one full render."""
+        fork = copy(self)
+        fork.between_roots = None
+        fork.__render_trace = self.__render_trace.fork(self.logger)
+        fork.__render_trace.build_kind = self.__render_trace.build_kind
+        fork.__archive_trace = copy(self.__archive_trace)
+        fork.__local_folders = self.__local_folders.fork() if self.__local_folders else None
+        fork.__lftp_statuses = self.__lftp_statuses.copy()
+        fork.__invalidations = deepcopy(self.__invalidations)
+        fork.__lifecycle = copy(self.__lifecycle)
+        for name, value in vars(self.__lifecycle).items():
+            setattr(fork.__lifecycle, name, copy(value))
+        fork.__stage_placement = copy(self.__stage_placement)
+        fork.__stage_placement._verified = self.__stage_placement._verified.copy()
+        fork.__mirror_final_credit = copy(self.__mirror_final_credit)
+        fork.__mirror_final_credit._verified = self.__mirror_final_credit._verified.copy()
+        retained = self.__transfer_retention
+        fork.__transfer_retention = retained.copy_for_roots(
+            set(retained.recent.root_ids()) | retained.stopped.keys() | retained.revoked.keys())
+        fork.__pget_display = self.__pget_display.copy_for_roots(
+            set(self.__pget_display.floors), self.__lftp_statuses)
+        return fork
+
+    def adopt_render(self, fork: "ModelBuilder") -> None:
+        self.__cached_model = fork.__cached_model
+        self.__cached_model_local_scan_authority = fork.__cached_model_local_scan_authority
+        self.__rendered_unknown_pairs = fork.__rendered_unknown_pairs
+        self.__cached_staging_collision_coverage = fork.__cached_staging_collision_coverage
+        self.__invalidations = fork.__invalidations
+        self.__local_folders = fork.__local_folders
+        self.__stage_placement = fork.__stage_placement
+        self.__mirror_final_credit = fork.__mirror_final_credit
+        self.__transfer_retention = fork.__transfer_retention
+        self.__pget_display = fork.__pget_display
+        self.__render_trace = fork.__render_trace
+
+    def preview_regular(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile) -> bool:
+        key = row.file_id
+        return (key not in self.__invalidations.structural_blocked_active
+                and self.__active_transfer_delta_global_state_is_safe({key})
+                and self.__live_progress_sources().continues(row, prior, shown, self.__pget_local_source(key, key),
+                                                             self.__transfer_retention.recent.get(key), preview=True))
 
     def build_model(
             self, *, local_scan_session: object = None, local_scan_generation: object = None,

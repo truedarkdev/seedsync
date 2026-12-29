@@ -1,0 +1,719 @@
+"""Drive serialized native reads while a separate structural candidate is held."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+import json
+import shutil
+from threading import Event
+from time import monotonic
+from unittest.mock import patch
+from wsgiref.util import setup_testing_defaults
+
+import bottle
+import pytest
+
+from controller import Controller, ModelBuilder
+from controller.lftp_operation_settlement import LftpCompletion
+from model import ModelFile, VersionOnlyModelListener
+from tests.unittests.test_controller.test_independent_download_updates import _downloads, _drive, _submit
+from tests.unittests.test_controller.test_regular_rebuild_counters import _frame
+from web.handler.model_api import ModelApiHandler
+
+
+def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=False):
+    rows = [("one", "other.bin"), (pair, "second.bin")]
+    keys = [ModelFile.build_file_id(n, p) for p, n in rows]
+    model = controller._Controller__model
+    waiting = [("one", "waiting.bin"), (pair, "next.bin")]
+    for p, n in [*rows, *waiting]:
+        (root / p / "remote" / n).write_bytes(b"x" * 100)
+    controller._Controller__remote_scan_process.run_loop()
+    _drive(controller, lambda: all(model.has_root_file(k) for k in keys))
+    for key in keys + ([ModelFile.build_file_id(n, p) for p, n in waiting] if queued else []):
+        reply = _submit(controller, Controller.Command.Action.QUEUE, key)
+        _drive(controller, lambda: reply)
+        assert reply == ["ok"]
+    for p, n in rows:
+        stage = root / p / "stage" / n
+        stage.write_bytes(b"x" * 20)
+        stage.with_name(n + ".lftp-pget-status").write_bytes(b"size=100\n0.pos=20\n")
+    controller._Controller__local_scan_process.run_loop()
+    backend, command = _frame(controller, root, pair)
+    if counterless:
+        measured = command.return_value
+        command.return_value = measured.rsplit("\n", 2)[0] + "\n"
+    if queued:
+        lines = command.return_value.splitlines(keepends=True)
+        lines.insert(4, "\tCommands queued:\n" + "".join(
+            f"\t{i}. pget -c {root / p / 'remote' / n} -o {root / p / 'stage'}/\n"
+            for i, (p, n) in enumerate(waiting, 1)))
+        command.return_value = "".join(lines)
+    if mirror:
+        lines = command.return_value.splitlines(keepends=True)
+        job = f"[5] mirror -c {root / 'one' / 'remote' / 'peer'} {root / 'one' / 'stage'}/"
+        lines.insert(4, f"\t-{job} -- 40/100 (40%)\n")
+        lines.append(f" {job}  -- 40/100 (40%)\n")
+        lines.append("\\transfer `payload.bin'\n`payload.bin', got 40 of 100 (40%)\n")
+        command.return_value = "".join(lines)
+    state = controller._lftp_status
+
+    def initial():
+        result = backend.poll_transfers()
+        assert result.complete and result.healthy
+        assert [row.file_id for row in result.statuses if row.file_id in keys] == keys
+        assert len(result.statuses) == 2 + 2 * queued + mirror
+        state.accept_native(result, controller._Controller__progress_publication_epoch, "initial")
+        return result.statuses, True
+
+    controller._Controller__model_builder.request_rebuild()
+    state.refresh_at()
+    with patch.object(controller, "_get_lftp_status_snapshot", initial):
+        controller.runtime_turn.run()
+    expected = {ModelFile.build_file_id(n, p) for p, n in waiting} if queued else set()
+    assert set(controller._Controller__pending_queues) == expected
+    assert all(model.get_file(k).is_stoppable for k in keys)
+    assert all(k in controller._Controller__updater._checkpoint_ownership._committed for k in keys)
+    if counterless:
+        assert state.adopted.statuses[-1].total_transfer_state.size_local is None
+        command.return_value = measured
+    command.reset_mock()
+    return keys, command
+
+
+def _stream(controller, pair):
+    env = {}
+    setup_testing_defaults(env)
+    bottle.request.bind(env)
+    bottle.response.bind()
+    reader = ModelApiHandler(controller)._ModelApiHandler__handle_stream(pair)
+    assert "event: model-page" in next(reader)
+    return reader
+
+
+@contextmanager
+def _blocked(controller):
+    entered, release = Event(), Event()
+    original = ModelBuilder.build_model
+
+    def hold(builder, **kwargs):
+        entered.set()
+        assert release.wait(6)
+        return original(builder, **kwargs)
+
+    controller._lftp_status.refresh_at()
+    controller._Controller__model_builder.request_rebuild()
+    with ThreadPoolExecutor(max_workers=1) as pool, patch.object(ModelBuilder, "build_model", hold):
+        turn = pool.submit(controller.runtime_turn.run)
+        try:
+            assert entered.wait(2), turn.exception(0)
+            yield turn
+        finally:
+            release.set()
+            turn.result(timeout=3)
+
+
+class _Subscriber(VersionOnlyModelListener):
+    def __init__(self, model, key):
+        self.model = model
+        self.key = key
+        self.records = []
+        self.ready = Event()
+
+    def model_version_published(self, scope_version, version, pair, key):
+        if self.key == key:
+            row = self.model.downloads.lookup(pair, key).record()
+            self.records.append((version, row["transferred_size"]))
+            self.ready.set()
+
+
+def _frame_with_count(frame, count):
+    return frame.replace("got 20 of 100 (20%)", f"got {count} of 100 ({count}%)")
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_changed_regular_progress_reaches_readers_during_a_held_full_build(tmp_path, pair):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair)
+        key = keys[-1]
+        model = controller._Controller__model
+        frame = command.return_value
+        gates = [Event() for _ in range(3)]
+        requests = []
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        fast, slow = _stream(controller, pair), _stream(controller, pair)
+
+        def read(*args, **kwargs):
+            i = len(requests)
+            requests.append(monotonic())
+            if i < len(gates):
+                assert gates[i].wait(4)
+            return _frame_with_count(frame, min(60, 40 + i * 10))
+
+        command.side_effect = read
+        before = controller.get_model_summary(max_age_seconds=0)
+        scope = next(row for row in before["path_pairs"] if row["path_pair_id"] == pair)
+        try:
+            with _blocked(controller) as turn:
+                for i, count in enumerate((40, 50, 60)):
+                    listener.ready.clear()
+                    gates[i].set()
+                    assert listener.ready.wait(1), (requests, listener.records)
+                    assert not turn.done()
+                    update = controller.get_model_root_updates(pair, [key])
+                    summary = controller.get_model_summary(max_age_seconds=0)
+                    assert update["_global_model_version"] == summary["model_version"] == listener.records[-1][0]
+                    record, = update["records"]
+                    assert record["transferred_size"] == count
+                    totals = next(item for item in summary["path_pairs"] if item["path_pair_id"] == pair)
+                    assert totals["transferred_size"] - scope["transferred_size"] == (count - 20) * (2 if pair == "one" else 1)
+                    event = json.loads(next(fast).split("data: ", 1)[1])
+                    assert next(row for row in event["records"] if row["file_id"] == key)["transferred_size"] == count
+                assert len(requests) == 3
+            event = json.loads(next(slow).split("data: ", 1)[1])
+            assert next(row for row in event["records"] if row["file_id"] == key)["transferred_size"] == 60
+            assert model.published_file(key).transferred_size == 60
+            state = controller._lftp_status
+            consume = state.consume
+
+            def settle(*args, **kwargs):
+                intake = consume(*args, **kwargs)
+                if intake.fresh_healthy:
+                    state.next_poll_at = datetime.now() + timedelta(seconds=5)
+                return intake
+
+            with patch.object(state, "consume", settle):
+                controller.runtime_turn.run()
+            assert state.latest is state.adopted and state.latest is not None
+            assert state.latest.statuses[-1].total_transfer_state.size_local == 60
+            assert controller._Controller__lftp_owner.status_future is None
+            assert len(requests) == 3
+            assert model.published_file(key).transferred_size == 60
+            assert [v for _, v in listener.records] == sorted(v for _, v in listener.records)
+        finally:
+            for gate in gates:
+                gate.set()
+            fast.close()
+            slow.close()
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("action", [Controller.Command.Action.QUEUE, Controller.Command.Action.STOP])
+@pytest.mark.parametrize("scan", [False, True, "fresh"])
+def test_command_reaches_serial_transport_before_unrelated_render_finishes(tmp_path, pair, action, scan):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair)
+        model = controller._Controller__model
+        backend = controller._Controller__lftp
+        frame = command.return_value
+        read = Event()
+        sent = Event()
+        listener = _Subscriber(model, keys[-1])
+        model.add_listener(listener)
+
+        def status(*args, **kwargs):
+            assert read.wait(4)
+            return _frame_with_count(frame, 40)
+
+        def send(*args, **kwargs):
+            sent.set()
+            return True
+
+        command.side_effect = status
+        queue = action is Controller.Command.Action.QUEUE
+        target = ModelFile.build_file_id("waiting.bin", "one") if queue else keys[0]
+        if scan:
+            previous = controller.scan_authority.snapshot["publication_id"]
+            (tmp_path / "two" / "final" / "unrelated.bin").write_bytes(b"new")
+            controller._Controller__local_scan_process.prioritize_scan("two")
+            controller._Controller__local_scan_process.run_loop()
+            if scan == "fresh":
+                command.side_effect = None
+                controller._lftp_status.refresh_at()
+                assert controller._get_lftp_status_snapshot() is None
+                assert controller._Controller__lftp_owner.status_future.result(timeout=2).complete
+                command.side_effect = status
+        with patch.object(backend, "queue" if queue else "kill", side_effect=send) as terminal:
+            try:
+                with _blocked(controller) as turn:
+                    read.set()
+                    assert listener.ready.wait(1)
+                    assert model.published_file(keys[-1]).transferred_size == 40
+                    _submit(controller, action, target)
+                    assert sent.wait(1), "command did not reach the native adapter"
+                    assert not turn.done()
+                    terminal.assert_called_once()
+                    invocation = terminal.call_args
+                    assert (invocation.args[0] if invocation.args else invocation.kwargs["name"]) == (
+                        "waiting.bin" if queue else "other.bin")
+            finally:
+                read.set()
+            assert model.published_file(keys[-1]).transferred_size == 40
+            assert all(value == 40 for _, value in listener.records)
+            if scan:
+                observed = ModelFile.build_file_id("unrelated.bin", "two")
+                _drive(controller, lambda: model.has_root_file(observed) and controller.scans.reconciled("two"))
+                assert controller.scan_authority.snapshot["publication_id"] > previous
+                assert model.published_file(keys[-1]).transferred_size == 40
+
+
+@pytest.mark.parametrize("case", [
+    "zero", "unhealthy", "incomplete", "new_job", "regression", "terminal", "missing", "sidecar",
+    "session", "expired", "superseded", "stop", "refresh", "failed",
+])
+def test_unproved_read_cannot_replace_the_published_owner(tmp_path, case):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "one")
+        key = keys[-1]
+        model = controller._Controller__model
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        backend = controller._Controller__lftp
+        frame = command.return_value
+        read = Event()
+        started = Event()
+
+        def sample(*args, **kwargs):
+            started.set()
+            assert read.wait(4)
+            count = {"zero": 0, "regression": 10, "terminal": 100}.get(case, 40)
+            command.return_value = _frame_with_count(frame, count)
+            if case == "new_job":
+                command.return_value = command.return_value.replace("[4]", "[7]")
+            if case == "failed":
+                raise RuntimeError("unavailable status")
+            result = backend.poll_transfers()
+            if case == "incomplete":
+                return result._replace(complete=False)
+            if case == "unhealthy":
+                return result._replace(healthy=False)
+            if case == "missing":
+                return result._replace(statuses=result.statuses[:1], rows=result.rows[:1])
+            return result
+
+        try:
+            with patch("controller.transfer_status_runtime.poll_lftp_status", side_effect=sample) as native:
+                with _blocked(controller):
+                    future = owner.status_future
+                    assert future is not None and started.wait(1)
+                    if case == "session":
+                        controller._Controller__active_scan_process._ScannerProcess__session_token = "new-session"
+                    elif case == "sidecar":
+                        source = controller._Controller__model_builder.get_local_source_root(key)
+                        source.status_sidecar_ready = False
+                    elif case == "expired":
+                        state.expires_at = datetime.min
+                    elif case == "superseded":
+                        controller._Controller__invalidate_transfer_status_locked()
+                    elif case == "stop":
+                        controller._Controller__persist.stopped_file_names.add(key)
+                    elif case == "refresh":
+                        controller._Controller__progress_publication_epoch += 1
+                    read.set()
+                    if case == "failed":
+                        with pytest.raises(RuntimeError, match="unavailable status"):
+                            future.result(timeout=2)
+                    else:
+                        future.result(timeout=2)
+                    assert not listener.ready.wait(.15)
+                    assert model.published_file(key).transferred_size == 20
+                    native.assert_called_once()
+        finally:
+            read.set()
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("case", ["steady", "pending", "replacement", "failed", "expired"])
+def test_fresh_turn_checks_the_same_owner_before_disjoint_placement(tmp_path, pair, case):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair)
+        key = keys[-1]
+        model = controller._Controller__model
+        state = controller._lftp_status
+        owner = controller._Controller__lftp_owner
+        frame = command.return_value
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        # Bind the ordinary incoming poll first. Only the next observation is delayed.
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        first = owner.status_future
+        assert first is not None
+        result = first.result(timeout=2)
+        assert result.complete and result.healthy
+        controller._pending_completions.add(("peer", "one", None))
+        started, release = Event(), Event()
+        samples = []
+
+        def observe(*args, **kwargs):
+            samples.append(monotonic())
+            started.set()
+            assert release.wait(5)
+            if case == "failed":
+                raise RuntimeError("native read failed")
+            next_frame = _frame_with_count(frame, 40)
+            return next_frame.replace("[4]", "[7]") if case == "replacement" else next_frame
+
+        command.side_effect = observe
+        # Inspect the placement decision before a due follow-up starts.
+        overdue = owner.start_overdue_read
+        decisions = []
+
+        def finish(start):
+            decisions.append((state.latest, controller._completion_custody().census_current()))
+            if case == "steady":
+                state.next_poll_at = datetime.now() + timedelta(seconds=1)
+            overdue(start)
+
+        try:
+            with patch.object(owner, "start_overdue_read", finish), _blocked(controller):
+                assert state.adopted.statuses is result.statuses
+                original = state.adopted
+                expiry = state.expires_at
+                assert started.wait(1)
+                upcoming = owner.status_future
+                assert upcoming is not None and upcoming is not first
+                assert state.latest is None
+                if case != "pending":
+                    if case == "expired":
+                        state.expires_at = datetime.min
+                    release.set()
+                    if case == "failed":
+                        with pytest.raises(RuntimeError, match="native read failed"):
+                            upcoming.result(timeout=2)
+                    else:
+                        upcoming.result(timeout=2)
+                    assert listener.ready.wait(.3) is (case == "steady")
+            if case == "steady":
+                assert model.published_file(key).transferred_size == 40
+                assert decisions == [(original, True)]
+                assert state.latest is state.adopted is original
+                assert state.healthy_lease == (expiry, original.epoch)
+                assert state.expires_at == expiry
+            else:
+                assert model.published_file(key).transferred_size == 20
+                assert state.latest is None and owner.status_future is upcoming
+                assert not controller._completion_custody().census_current()
+            assert len(samples) == 1
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_sustained_observations_leave_an_actual_disjoint_move_runnable(tmp_path, pair):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair)
+        key = keys[-1]
+        model = controller._Controller__model
+        state = controller._lftp_status
+        owner = controller._Controller__lftp_owner
+        source = tmp_path / "one" / "remote" / "peer" / "payload.bin"
+        stage = tmp_path / "one" / "stage" / "peer"
+        final = tmp_path / "one" / "final" / "peer" / "payload.bin"
+        stage.mkdir()
+        shutil.copy2(source, stage / source.name)
+        controller._Controller__local_scan_process.prioritize_scan("one")
+        controller._Controller__local_scan_process.run_loop()
+        controller._pending_completions.add(("peer", "one", "one"))
+        frame = command.return_value
+        command.return_value = _frame_with_count(frame, 30)
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        receipt = owner.status_future.result(timeout=2)
+        assert receipt.healthy and receipt.complete
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        sent = []
+
+        def observe(*args, **kwargs):
+            sent.append(monotonic())
+            return _frame_with_count(frame, min(30 + len(sent) * 10, 70))
+
+        command.side_effect = observe
+        with _blocked(controller) as turn:
+            assert state.adopted.statuses is receipt.statuses
+            assert model.published_file(key).transferred_size == 30
+            for level in (40, 50, 60):
+                listener.ready.clear()
+                assert listener.ready.wait(.6), (sent, listener.records)
+                assert listener.records[-1][1] == level
+                assert not turn.done() and not final.exists()
+        assert model.published_file(key).transferred_size >= 60
+        _drive(controller, lambda: final.exists() and not stage.exists())
+        assert final.read_bytes() == source.read_bytes()
+        values = [size for _, size in listener.records]
+        assert values == sorted(values)
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_second_fresh_render_keeps_advancing_with_an_ahead_overlay(tmp_path, pair):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair)
+        frame = command.return_value
+        key = keys[-1]
+        model = controller._Controller__model
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        state = controller._lftp_status
+        owner = controller._Controller__lftp_owner
+        for before, after in [(30, 40), (50, 60)]:
+            command.return_value = _frame_with_count(frame, before)
+            state.refresh_at()
+            assert owner.status_future is None
+            assert controller._get_lftp_status_snapshot() is None
+            first = owner.status_future.result(timeout=2)
+            command.return_value = _frame_with_count(frame, after)
+            with _blocked(controller):
+                assert state.adopted.statuses is first.statuses
+                listener.ready.clear()
+                assert listener.ready.wait(.5), listener.records
+                assert listener.records[-1][1] == after
+            assert model.published_file(key).transferred_size == after
+        assert command.call_count == 4
+        values = [size for _, size in listener.records]
+        assert values == sorted(values)
+
+
+def test_failing_version_listener_cannot_starve_the_next_root_or_subscriber(tmp_path):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "one")
+        model = controller._Controller__model
+        listener = _Subscriber(model, keys[-1])
+
+        class Broken(VersionOnlyModelListener):
+            def model_version_published(self, *args):
+                raise RuntimeError("observer failed")
+
+        broken = Broken()
+        model.add_listener(broken)
+        model.add_listener(listener)
+        command.return_value = _frame_with_count(command.return_value, 40)
+        with _blocked(controller):
+            assert listener.ready.wait(.5)
+            model.remove_listener(broken)
+            assert all(model.published_file(key).transferred_size == 40 for key in keys)
+        assert all(model.published_file(key).transferred_size == 40 for key in keys)
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("case", ["queue", "mirror", "changed_queue", "unacknowledged"])
+def test_running_rows_beside_queued_or_mirror_jobs(tmp_path, pair, case):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair, queued=case != "mirror", mirror=case == "mirror")
+        key = keys[-1]
+        frame = command.return_value
+        model = controller._Controller__model
+        owner = controller._Controller__lftp_owner
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        command.return_value = _frame_with_count(frame, 50)
+        dispatches = controller._Controller__pending_queues
+        if case in ("queue", "changed_queue"):
+            for name, item in dispatches.items():
+                dispatches.acknowledge_queue(name, item, LftpCompletion("accepted"))
+                assert dispatches.owns_file_check(name, item.operation_sequence)
+        if case == "changed_queue":
+            command.return_value = command.return_value.replace("next.bin", "new.bin")
+        with _blocked(controller):
+            pending = owner.status_future
+            assert pending is not None
+            result = pending.result(timeout=2)
+            assert result.complete and result.healthy
+            assert listener.ready.wait(.4) is (case in ("queue", "mirror"))
+            if case == "queue":
+                command.return_value = _frame_with_count(frame, 60)
+                listener.ready.clear()
+                assert listener.ready.wait(.4)
+                assert listener.records[-1][1] == 60
+            else:
+                assert owner.status_future is pending and command.call_count == 1
+        expected = {"queue": 60, "mirror": 50, "changed_queue": 20, "unacknowledged": 20}
+        assert model.published_file(key).transferred_size == expected[case]
+
+
+@pytest.mark.parametrize("mode", ["disabled", "enabled", "broken", "reset"])
+@pytest.mark.parametrize("fresh", [True, False])
+def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, mode, fresh):
+    from common import PerformanceDiagnosticsCollector
+    from controller.peer_observation import PeerObservations
+    from web.auth_store import ApiKeyStore
+    from web.handler.performance_diagnostics import PerformanceDiagnosticsHandler
+    from web.web_app import WebApp
+    from webtest import TestApp
+
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "one")
+        context = controller._Controller__context
+        context.args.html_path = str(tmp_path)
+        context.performance_diagnostics = diagnostics = PerformanceDiagnosticsCollector(lambda: mode != "disabled")
+        diagnostics.duration_generation()
+        controller.peer_observations = records = PeerObservations()
+        intervals = []
+
+        class Marker:
+            def render_publication(self, timing):
+                if mode == "broken":
+                    intervals.append("failed")
+                    raise RuntimeError("unavailable lock diagnostics")
+                return self.mark(timing)
+
+            @contextmanager
+            def mark(self, timing):
+                intervals.append((timing or {}).get("submitted_ns"))
+                yield
+                intervals.append("finished")
+
+        controller.lock_observations = Marker()
+        auth = ApiKeyStore()
+        token = auth.create_api_key("test", ["admin"])["secret"]
+        app = WebApp(context, controller, auth_store=auth)
+        PerformanceDiagnosticsHandler(context, controller).add_routes(app)
+        client = TestApp(app, extra_environ={"HTTP_AUTHORIZATION": "Bearer " + token})
+        owner = controller._Controller__lftp_owner
+        if fresh:
+            owner.status.refresh_at()
+            assert controller._get_lftp_status_snapshot() is None
+            assert owner.status_future.result(timeout=2).complete
+        listener = _Subscriber(controller._Controller__model, keys[-1])
+        controller._Controller__model.add_listener(listener)
+        command.return_value = _frame_with_count(command.return_value, 40)
+        with patch.object(records, "append_preview", wraps=records.append_preview) as emit:
+            if mode == "broken":
+                emit.side_effect = RuntimeError("observation unavailable")
+            with _blocked(controller):
+                assert listener.ready.wait(1)
+                accepted = owner.status.adopted.accepted_ns
+            assert bool(emit.call_count) is (mode != "disabled")
+        assert listener.records[-1][1] == 40
+        assert command.call_count == 1 + fresh
+        if mode == "broken":
+            assert intervals == ["failed"]
+        else:
+            assert len(intervals) == 2 and intervals[-1] == "finished"
+        if mode == "reset":
+            diagnostics.reset()
+        data = client.get("/server/admin/performance-diagnostics/v1").json
+        if mode == "disabled":
+            assert "peer_placement" not in data
+            return
+        events = data["peer_placement"]
+        assert events["preview_limit"] == 64
+        assert len(events["native_polls"]) == int(fresh and mode != "reset")
+        if mode == "enabled":
+            preview, = events["render_previews"]
+            times = [int(preview[k]) for k in ("owner_accepted_ns", "submitted_ns", "start_ns", "end_ns",
+                                                "preview_started_ns", "preview_published_ns", "observed_ns")]
+            assert times == sorted(times) and times[0] == accepted
+            assert intervals[0] == preview["submitted_ns"]
+            assert preview["changed"] == 2 and preview["fresh_build"] is fresh
+            assert ".bin" not in json.dumps(preview) and str(tmp_path) not in json.dumps(preview)
+        else:
+            assert not events["render_previews"]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_missing_original_measurement_never_authorizes_a_new_overlay(tmp_path, partial):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "one", counterless=True)
+        model = controller._Controller__model
+        owner = controller._Controller__lftp_owner
+        listener = _Subscriber(model, keys[0])
+        model.add_listener(listener)
+        before = model.published_file(keys[-1]).transferred_size
+        command.return_value = _frame_with_count(command.return_value, 50)
+        result = controller._Controller__lftp.poll_transfers()
+        assert result.complete and result.healthy
+        with patch("controller.transfer_status_runtime.poll_lftp_status",
+                   return_value=result._replace(complete=not partial)) as read:
+            with _blocked(controller):
+                assert owner.status_future.result(timeout=2).complete is not partial
+                assert listener.ready.wait(.4) is not partial
+                assert model.published_file(keys[-1]).transferred_size == before
+                read.assert_called_once()
+
+
+def test_never_round_live_progress_back_below_the_published_percentage(tmp_path):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "one")
+        model = controller._Controller__model
+        key = keys[-1]
+        # A visible root can already be rounded up from its engine counter.
+        original = model.published_file(key)
+        rounded = original.detached_snapshot()
+        rounded.download_progress = 21
+        lookup = model.published_file_with_job_identity
+
+        def shown(k):
+            row, job = lookup(k)
+            return (rounded if k == key else row), job
+
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        command.return_value = command.return_value.replace("1.0M/s", "2.0M/s")
+        with patch.object(model, "published_file_with_job_identity", shown), _blocked(controller):
+            assert controller._Controller__lftp_owner.status_future.result(timeout=2).complete
+            assert not listener.ready.wait(.2)
+            assert model.published_file(key) is original
+
+
+@pytest.mark.parametrize("release", ["pending", "failed_build", "late_stop", "restart"])
+def test_next_inflight_render_cannot_replay_an_older_base(tmp_path, release):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "one")
+        key = keys[-1]
+        model = controller._Controller__model
+        owner = controller._Controller__lftp_owner
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        state = owner.status
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        first = owner.status_future
+        assert first.result(timeout=2).complete
+        frame = command.return_value
+        command.return_value = _frame_with_count(frame, 40)
+        with _blocked(controller):
+            assert listener.ready.wait(1)
+            assert listener.records[-1][1] == 40
+        assert owner.status_future is None
+        held = Event()
+        started = Event()
+
+        def wait(*args, **kwargs):
+            started.set()
+            assert held.wait(4)
+            return _frame_with_count(frame, 60)
+
+        command.side_effect = wait
+        state.refresh_at()
+        controller._Controller__model_builder.request_rebuild()
+        try:
+            if release == "failed_build":
+                with patch.object(ModelBuilder, "build_model", side_effect=RuntimeError("failed render")):
+                    with pytest.raises(RuntimeError, match="failed render"):
+                        controller.runtime_turn.run()
+            else:
+                controller.runtime_turn.run()
+            assert started.wait(1)
+            pending = owner.status_future
+            assert pending is not None and pending is not first
+            assert model.published_file(key).transferred_size == 40
+            assert all(value == 40 for _, value in listener.records)
+            if release == "late_stop":
+                controller.transfer_lifecycle.advance(key, explicit_stop=True)
+            elif release == "restart":
+                owner.begin_closing()
+            held.set()
+            assert pending.result(timeout=2).complete
+            if release in ("restart", "late_stop"):
+                assert all(value != 60 for _, value in listener.records)
+                assert owner.pending_read(controller._Controller__progress_publication_epoch) is None
+            else:
+                controller.runtime_turn.run()
+                assert model.published_file(key).transferred_size == 60
+                assert state.adopted.statuses is pending.result().statuses
+        finally:
+            held.set()

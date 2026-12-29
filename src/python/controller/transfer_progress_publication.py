@@ -132,6 +132,8 @@ class ProgressPublication:
         self._trace, self._correlation = trace, poll_correlation
         self.statuses = replacement_status_evidence(poll.raw, poll.filtered, fresh_healthy=poll.intake.fresh_healthy)
         self.direct = DirectProgress()
+        self.render_peers: ProtectedOverlays = {}
+        self.prior = poll.prior
 
     def _contains(self, file_id: str) -> bool:
         if isinstance(self._model, Model):
@@ -409,6 +411,7 @@ class ProgressPublication:
         if (self._poll.intake.source in {"cached_inflight", "inflight_empty", "cached_retry"}
                 and callable(self._authority.ordinary_peers)):
             protected.update(self._authority.ordinary_peers())
+        protected.update(self.render_peers)
         ordinary_peer_ids = frozenset(protected)
         for file_id in self.direct.preserve:
             try:
@@ -428,8 +431,12 @@ class ProgressPublication:
 
     def replace(self, operation: Callable[[], object], *, target: str | None = None) -> object:
         protected, peer_ids = self._protected()
+        statuses = self.statuses
+        if self.render_peers:
+            # The structural input predates these exact same-job observations.
+            statuses = {key: row for key, row in statuses.items() if key not in self.render_peers}
         return self._model.apply_authoritative_root_replacement(
-            operation, self.statuses, self._authority.root_epoch,
+            operation, statuses, self._authority.root_epoch,
             protected_overlays=protected, counterless_base_file_ids=peer_ids,
             cached_mirror_owners=self._cached_mirrors(),
             pending_completion_matches=self._pending_matches if self._poll.intake.fresh_healthy else None,

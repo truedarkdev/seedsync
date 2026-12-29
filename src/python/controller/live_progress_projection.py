@@ -54,7 +54,7 @@ class LiveProgressSources:
         return LiveRoot(status, remote, local)
 
     def continues(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile,
-                  stage: SystemFile | None, recent: _RecentLiveTransferSnapshot | None) -> bool:
+                  stage: SystemFile | None, recent: _RecentLiveTransferSnapshot | None, *, preview: bool = False) -> bool:
         """Only a measured, continuing whole-file PGET can precede a structural change."""
         key, raw = row.file_id, row.total_transfer_state
         remote = self._remote(key)
@@ -63,7 +63,9 @@ class LiveProgressSources:
                 or prior.type != row.type or prior.state != TransferStatus.State.RUNNING or prior.id != row.id
                 or prior.remote_path != row.remote_path or prior.local_path != row.local_path
                 or not row.local_path or not row.remote_path or self.running_root(key) is None
-                or recent is None or recent.root_file_id != key or recent.measurement is not prior.total_transfer_state
+                or recent is None or recent.root_file_id != key
+                or (recent.measurement is not prior.total_transfer_state
+                    and not (preview and recent.measurement == prior.total_transfer_state))
                 or (recent.lftp_job_id, recent.lftp_job_type) != (row.id, row.type.value)
                 or remote is None or remote.is_dir or remote.scan_incomplete or remote.name_lossy
                 or recent.source is None or recent.source.modified is None or recent.source != SourceVersion.of(remote)
@@ -99,7 +101,8 @@ class LiveProgressSources:
                 and total == remote.size == shown.remote_size == raw.size_remote == prior.total_transfer_state.size_remote
                 and type(raw.size_local) is int and type(shown.transferred_size) is int
                 and recent.size_local == shown.transferred_size == prior.total_transfer_state.size_local
-                and 0 < shown.transferred_size < raw.size_local < total
+                and 0 < shown.transferred_size <= raw.size_local < total
+                and (preview or shown.transferred_size < raw.size_local)
                 and type(raw.percent_local) is int and 0 < raw.percent_local < 100
                 and raw.percent_local == raw.size_local * 100 // total)
 

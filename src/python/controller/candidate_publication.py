@@ -188,7 +188,7 @@ class CandidatePublication:
     @classmethod
     def render(cls, folders: FolderPublication, model_builder: ModelBuilder, choice: RenderChoice,
                transfer: TransferUpdate, scan_wave: UpdateScans, evidence: RebuildEvidence,
-               retry: PublicationRetry, history: RetirementHistory) -> CandidatePublication:
+               retry: PublicationRetry, history: RetirementHistory, *, lane=None, timing=None) -> CandidatePublication:
         controller = folders.controller
         effective_observation = None
         diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
@@ -212,10 +212,9 @@ class CandidatePublication:
                     if effective_observation is not None:
                         full_diagnostic_kwargs.update(private_selected_root_id=effective_observation.root_id,
                                                       private_selected_callback=effective_observation.observe_inputs)
-                    new_model = model_builder.build_model(
-                        **evidence.render_scope,
-                        **full_diagnostic_kwargs,
-                    )
+                    arguments = {**evidence.render_scope, **full_diagnostic_kwargs}
+                    new_model = (lane.build(timing, arguments) if lane is not None
+                                 else model_builder.build_model(**arguments))
                     if effective_observation is not None:
                         try:
                             before = effective_observation.live_snapshot(controller._Controller__model)

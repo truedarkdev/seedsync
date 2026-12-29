@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, suppress
+from dataclasses import replace
 
 import json
 import time
@@ -144,6 +145,7 @@ from .transfer_update import AuxiliaryResults, PollObservations, PollTraceInputs
 from .scan_observation import record_scan_result_attribution
 from .source_update import adopt_sources
 from .render_choice import RebuildEvidence, select_render
+from .render_progress import RenderProgress, RenderSuperseded
 
 from .render_choice import RenderChoice
 from .build_route import BuildRoute
@@ -2300,26 +2302,32 @@ class ModelUpdater:
     def _continues_regular_counter(self, row: TransferStatus, require_current_scan: bool) -> bool:
         return self._checkpoint_ownership.continues(_checkpoint_scope(self._controller), row, require_current_scan)
 
-    def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace) -> bool:
+    def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace, *, resumed=None) -> bool:
         controller = self._controller
         model_builder = controller._Controller__model_builder
         inventory_revision_getter = getattr(model_builder, "local_library_inventory_revision", None)
         local_inventory_revision_before = inventory_revision_getter() if callable(inventory_revision_getter) else None
         persist = controller._Controller__persist
         model = controller._Controller__model
-        scan_publication_before = ScanPublicationBaseline.capture(controller)
-
         folders = FolderPublication(controller, model, self.__final_folder_presentations, self._completed_folder_move_binding)
-        pending_completion_ids = self._reset_scan_wave(controller, persist)
-
         stage_timer.switch(DURATION_MODEL_UPDATE_SCAN_INTAKE)
-        scan_wave = reconcile_scans(controller, model_builder, folders, scan_publication_before)
+        if resumed is None:
+            baseline = ScanPublicationBaseline.capture(controller)
+            pending_completion_ids = self._reset_scan_wave(controller, persist)
+            scan_wave = reconcile_scans(controller, model_builder, folders, baseline)
+        else:
+            scan_wave, sources, interrupted, local_inventory_revision_before = resumed
+            pending_completion_ids = controller._pending_completions.snapshot().file_ids
+            scan_wave = replace(scan_wave, drain=replace(scan_wave.drain, active=None))
         stage_timer.switch(DURATION_MODEL_UPDATE_STATUS_INGESTION)
         transfer, auxiliary = self._ingest_status(scan_wave)
 
         stage_timer.switch(DURATION_MODEL_UPDATE_BUILDER_SYNC)
-        sources = adopt_sources(controller, model, model_builder, scan_wave, transfer, self.__local_addition_render)
+        if resumed is None:
+            sources = adopt_sources(controller, model, model_builder, scan_wave, transfer, self.__local_addition_render)
         self._apply_worker_results(scan_wave, transfer, auxiliary)
+        if resumed is not None:
+            interrupted.preserve_disjoint(transfer)
         if isinstance(model_builder, ModelBuilder):
             scans = folders.local_scans()
             handing_off = folders.holds or (scans is not None and scans.has_move_invalidations())
@@ -2351,11 +2359,27 @@ class ModelUpdater:
                 timing = observe_cached_build(
                     controller, transfer.rows.intake.source, choice.route.value, scan_wave.drain.active is not None,
                 )
-            with render_costs.measure(timing):
-                candidate = CandidatePublication.render(
-                    folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
-                    self.__retirement_history,
-                )
+            lane = None
+            if choice.route is BuildRoute.FULL and resumed is None:
+                lane = RenderProgress.capture(controller, model_builder, transfer, self._continues_regular_counter)
+            try:
+                with render_costs.measure(timing if lane is None else None):
+                    candidate = CandidatePublication.render(
+                        folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
+                        self.__retirement_history, lane=lane, timing=timing,
+                    )
+            except RenderSuperseded:
+                self.__publication_retry.rearm(model_builder)
+                if scan_wave.drain.source_arrived:
+                    # The exact reconciled scan still needs settlement. Keep
+                    # its adopted buckets, refresh transfer state once and
+                    # finish this scan before draining another one.
+                    return self._update_once_impl(stage_timer, child_trace, resumed=(
+                        scan_wave, sources, lane, local_inventory_revision_before,
+                    ))
+                model_builder.finish_local_inventory_denials()
+                controller.wake_process()
+                return False
             with suppress(Exception):
                 native_poll.stamp(timing, "cached_rendered_ns")
             publish_candidate(

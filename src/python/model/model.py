@@ -899,6 +899,7 @@ class Model:
     def __publish_overlay_change(
             self, file_id: str, file: Optional[ModelFile], *, caller: str,
             publication_context: Optional[dict[str, object]] = None,
+            isolate_listeners: bool = False,
     ) -> None:
         """Publish the committed projection before notifying either listener."""
         if file is None:
@@ -907,7 +908,8 @@ class Model:
         self.__refresh_published_file(file, caller=caller, publication_context=publication_context)
         global_version, scope_version = self.__advance_version(file)
         self.__notify_legacy_overlay_correction_if_needed(file_id, file)
-        self.__notify_versioned_change(file, global_version, scope_version)
+        self.__notify_versioned_change(file, global_version, scope_version,
+                                       isolated_failures=[0] if isolate_listeners else None)
 
     def publish_initial_pget_measurement(
             self, expected: ModelFile, rendered: ModelFile, *, retain: Optional[Callable[[], None]] = None,
@@ -1507,7 +1509,7 @@ class Model:
             job_identities: Dict[str, tuple[int, str]],
             lifecycle_epoch_matches: Callable[[str], bool],
             lifecycle_epoch_for: Optional[Callable[[str], object]] = None,
-            *, retire_omitted: bool = True,
+            *, retire_omitted: bool = True, isolate_listeners: bool = False,
     ) -> tuple[set[str], str]:
         """Publish counters independently. Structural reconciliation resolves rejected owners."""
         changed, outcome = self.__active.observe(
@@ -1517,6 +1519,7 @@ class Model:
         for file_id in sorted(changed):
             self.__publish_overlay_change(
                 file_id, self.__files_by_id.get(file_id), caller="publish_active_lftp_root_counters",
+                isolate_listeners=isolate_listeners,
             )
         return (changed if outcome == "accepted" else set()), outcome
 

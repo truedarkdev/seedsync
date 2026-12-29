@@ -161,6 +161,7 @@ class LftpOperationOwner:
         self._render_due = False
         self._status: LftpStatusPoll | None = None
         self._early_read: LftpStatusPoll | None = None
+        self.placement_turn_due = False
         self.status = LftpStatusState()
 
     @property
@@ -327,6 +328,11 @@ class LftpOperationOwner:
             self.status.refresh_at()
         if cancel and poll is not None:
             poll.future.cancel()
+
+    def pending_read(self, epoch: int) -> LftpStatusPoll | None:
+        """Observe the binding without claiming a result or marking it harvested."""
+        poll = self._status
+        return poll if not self.closing and poll is not None and poll.epoch == epoch else None
 
     def completed_status(self) -> LftpStatusPoll | None:
         poll = self._status
