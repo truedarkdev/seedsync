@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cached_property
+from functools import cached_property, partial
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
@@ -250,7 +250,9 @@ class ProgressPublication:
                         or poll.state.healthy_lease != (poll.state.expires_at, poll.epoch)
                         or not continues(row, True)):
                     continue
-                self._model.publish_initial_pget_measurement(prior, rendered)
+                self._model.publish_initial_pget_measurement(
+                    prior, rendered, retain=partial(builder.retain_initial_pget_measurement, row),
+                )
             except Exception:
                 # This optional projection must never consume the full render.
                 continue

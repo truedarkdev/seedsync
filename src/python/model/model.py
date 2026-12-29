@@ -909,7 +909,10 @@ class Model:
         self.__notify_legacy_overlay_correction_if_needed(file_id, file)
         self.__notify_versioned_change(file, global_version, scope_version)
 
-    def publish_initial_pget_measurement(self, expected: ModelFile, rendered: ModelFile, *, reconcile: bool = False) -> None:
+    def publish_initial_pget_measurement(
+            self, expected: ModelFile, rendered: ModelFile, *, retain: Optional[Callable[[], None]] = None,
+            reconcile: bool = False,
+    ) -> None:
         """Publish only a counter change. The mandatory render still owns the base and all actions."""
         key = expected.file_id
         base = self.__files_by_id.get(key)
@@ -927,10 +930,16 @@ class Model:
         snapshot.download_progress = rendered.download_progress
         snapshot.downloading_speed = rendered.downloading_speed
         snapshot.eta = rendered.eta
-        if snapshot == rendered:
-            self.__refresh_published_file(snapshot, caller="initial_pget_measurement")
-            version, scope = self.__advance_version(snapshot)
-            self.__notify_versioned_change(snapshot, version, scope, isolated_failures=[0])
+        if snapshot != rendered:
+            return
+        if not reconcile:
+            if retain is None:
+                return
+            # Retain only after admission and before observers can see the row.
+            retain()
+        self.__refresh_published_file(snapshot, caller="initial_pget_measurement")
+        version, scope = self.__advance_version(snapshot)
+        self.__notify_versioned_change(snapshot, version, scope, isolated_failures=[0])
 
     def publish_child_move(self, file_id: str) -> None:
         """Publish the start of child placement without rebuilding or retiring peer counters."""

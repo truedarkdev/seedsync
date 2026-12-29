@@ -4,7 +4,7 @@ import os
 import logging
 from datetime import datetime, timezone
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import AbstractSet, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 import json
@@ -1180,15 +1180,11 @@ class ModelBuilder:
     def __stop_status(self, file_id: str, status: TransferStatus | None) -> bool:
         return self.__is_stopped_file(file_id, status=status)
 
-    def __store_recent_live_transfer_snapshot(self,
-                                              file_id: str,
-                                              root_file_id: str,
-                                              transfer_state: _TransferState,
-                                              raw_transfer_state: Optional[_TransferState] = None,
-                                              lftp_job_id: Optional[int] = None,
-                                              lftp_job_type: Optional[str] = None,
-                                              merge_matching_subset_floor: bool = True,
-                                              resolve_root_alias: bool = True) -> Optional[_RecentLiveTransferSnapshot]:
+    def __store_recent_live_transfer_snapshot(
+            self, file_id: str, root_file_id: str, transfer_state: _TransferState,
+            raw_transfer_state: Optional[_TransferState] = None, lftp_job_id: Optional[int] = None,
+            lftp_job_type: Optional[str] = None, merge_matching_subset_floor: bool = True,
+            resolve_root_alias: bool = True) -> Optional[_RecentLiveTransferSnapshot]:
         remote = self.__remote_file(file_id)
         snapshot = self.__transfer_retention.recent.record(
             file_id, root_file_id, transfer_state, raw_transfer_state, lftp_job_id, lftp_job_type,
@@ -2031,6 +2027,10 @@ class ModelBuilder:
     def has_only_pending_active_transfer_delta(self) -> bool:
         return self.__invalidations.only_active_inputs()
 
+    def retain_initial_pget_measurement(self, row: TransferStatus) -> None:
+        recent = self.__transfer_retention.recent
+        recent[row.file_id] = replace(recent[row.file_id], measurement=row.total_transfer_state)
+
     def continuing_regular_counter(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile) -> bool:
         key = row.file_id
         return (self.__lftp_statuses.get(key) is row and self.__invalidations.regular_rebuild(key)
@@ -2046,9 +2046,9 @@ class ModelBuilder:
             self, file_id: str, status: TransferStatus, remote: Optional[SystemFile],
             local: Optional[SystemFile], source: _TransferState,
     ) -> _TransferState:
-        _, previous = self.__transfer_retention.resolve_checkpoint(
-            file_id, status.file_id, status.id, status.type, source.size_local,
-        )
+        _, previous = self.__transfer_retention.resolve_checkpoint(file_id, status.file_id, status.id, status.type, source.size_local)
+        if status.type is TransferKind.SEGMENTED and source.size_local is None and source.percent_local is None:
+            previous = LiveProgressSources.counterless_pget(previous, status, remote, self.__active_sources.roots.get(file_id))
         resumed = self.__startup_progress.entries.get(file_id)
         resumed_bytes = resumed.stage_bytes if resumed is not None and resumed.matches_source(remote) and \
             status.file_id == file_id and status.type == TransferKind.FOLDER_WORK and resumed.job_id == status.id else 0

@@ -166,7 +166,8 @@ def test_regular_progress_before_required_build(tmp_path, pair, case):
     "same", "other_pair", "no_witness", "initial_zero", "changed_job", "expired", "changed_scan",
     "late_stop", "missing", "replacement", "failed_peer", "reset", "no_rate", "new_owner",
     "pending", "wrong_action", "failed_projection", "retry", "retry_new_job", "retry_advance",
-    "new_session", "new_receipt",
+    "new_session", "new_receipt", "retry_zero", "retry_zero_new_job", "retry_missing",
+    "retry_missing_no_rate", "retry_missing_new_job", "retry_missing_listener", "late_expiry", "retain_error",
 ])
 def test_first_measured_regular_step_precedes_disjoint_build(tmp_path, case):
     pair = "two" if case == "other_pair" else "one"
@@ -198,11 +199,15 @@ def test_first_measured_regular_step_precedes_disjoint_build(tmp_path, case):
         def fresh(peer, progress):
             data = frame
             for count in (peer, progress):
+                if count is None:
+                    # Preserve the running job but omit its last, measured line.
+                    data = data.rsplit("\n", 2)[0] + "\n"
+                    continue
                 data = data.replace("got 20 of 100 (20%)", f"got {count} of 10000 ({count // 100}%)", 1)
-            changed = (case == "changed_job" and progress == 430) or (case == "retry_new_job" and len(requests) == 2)
+            changed = (case == "changed_job" and progress == 430) or (case.endswith("_new_job") and len(requests) >= 2)
             if changed:
                 data = data.replace("[4]", "[7]")
-            if case == "no_rate":
+            if case.endswith("no_rate"):
                 data = data.replace(" 1.0M/s eta:2s", "")
             command.return_value = data
 
@@ -250,6 +255,10 @@ def test_first_measured_regular_step_precedes_disjoint_build(tmp_path, case):
             process._ScannerProcess__run_inline_scan()
         elif case == "pending":
             controller._pending_completions.add(("second.bin", pair, None))
+        elif case == "retain_error":
+            def unavailable(row):
+                raise RuntimeError("retention unavailable")
+            builder.retain_initial_pget_measurement = unavailable
 
         def stream():
             env = {}
@@ -264,13 +273,19 @@ def test_first_measured_regular_step_precedes_disjoint_build(tmp_path, case):
             message = json.loads(next(reader).split("data: ", 1)[1])
             return message["model_version"], {x["file_id"]: x for x in message["records"]}
 
+        class Listener(_Changes):
+            def model_version_changed(self, version, pair, changed):
+                super().model_version_changed(version, pair, changed)
+                if case == "retry_missing_listener" and changed == key and len(requests) == 2:
+                    raise RuntimeError("unavailable subscriber")
+
+        listener = Listener(model)
+        model.add_listener(listener)
         fast, slow = stream(), stream()
         original = builder.build_model
         advance = model.publish_active_lftp_root_counters
         early = []
         expected = case in ("same", "other_pair", "no_rate") or retry
-        listener = _Changes(model)
-        model.add_listener(listener)
         project = builder.build_active_transfer_roots
 
         def partial(keys, *args, **kwargs):
@@ -295,6 +310,8 @@ def test_first_measured_regular_step_precedes_disjoint_build(tmp_path, case):
                 controller.transfer_lifecycle.advance(key)
             elif case == "new_receipt":
                 state.accept_native(backend.poll_transfers(), controller._Controller__progress_publication_epoch, None)
+            elif case == "late_expiry":
+                state.expires_at = datetime.min
             return result
 
         def held_render(**kwargs):
@@ -302,13 +319,17 @@ def test_first_measured_regular_step_precedes_disjoint_build(tmp_path, case):
             assert current.transferred_size == (430 if expected else prior)
             assert model.active_progress_overlay(key) is None and model.published_file_job_identity(key) is None
             assert not current.is_stoppable and not current.resume_checkpoint_present
+            recent = builder._ModelBuilder__recent_live_transfer_snapshots.get(key)
+            assert key not in builder._ModelBuilder__pget_display.floors
             if expected:
+                assert recent.size_local == prior and recent.measurement is builder.get_lftp_status(key).total_transfer_state
                 assert model.published_file(first).transferred_size == 9200
                 assert model.get_file(key).transferred_size == prior
                 early.append(read(fast))
                 if retry:
                     raise RuntimeError("full build unavailable")
             else:
+                assert recent is None or recent.measurement is None or recent.measurement.size_local != 430
                 early.append(None)
             return original(**kwargs)
 
@@ -328,24 +349,43 @@ def test_first_measured_regular_step_precedes_disjoint_build(tmp_path, case):
                 version, before = early[0]
                 assert before[key]["transferred_size"] == model.published_file(key).transferred_size == 430
                 assert [v for k, v in listener.rows if k == key] == [430]
-                latest = 550 if case == "retry_advance" else prior
-                fresh(9400, latest)
+                if case.startswith("retry_missing"):
+                    raw = None
+                    latest = None if case.endswith("_new_job") else 430
+                elif case.startswith("retry_zero"):
+                    raw = latest = 0
+                else:
+                    raw = latest = 550 if case == "retry_advance" else prior
+                fresh(9400, raw)
                 controller.runtime_turn.run()
-                assert requests == [prior, 430, latest]
+                assert requests == [prior, 430, raw]
                 assert model.published_file(key).transferred_size == model.get_file(key).transferred_size == latest
                 assert [v for k, v in listener.rows if k == key] == [430, latest]
                 for reader in fast, slow:
                     later, after = read(reader)
                     assert later > version and after[key]["transferred_size"] == latest
                     assert not after[key]["view"]["actions"]
+                if raw is None and latest == 430:
+                    for peer, measurement in ((9500, None), (9600, 430), (9700, 0)):
+                        fresh(peer, measurement)
+                        builder.request_rebuild()
+                        controller.runtime_turn.run()
+                        count = 0 if measurement == 0 else 430
+                        assert model.get_file(key).transferred_size == model.published_file(key).transferred_size == count
+                    assert requests == [prior, 430, None, None, 430, 0]
+                    assert [v for k, v in listener.rows if k == key and v != 430] == [0]
+                    for reader in fast, slow:
+                        later, after = read(reader)
+                        assert after[key]["transferred_size"] == 0 and not after[key]["view"]["actions"]
             elif expected:
                 version, before = early[0]
                 later, after = read(slow)
                 assert later >= version and before[key] == after[key]
                 assert before[key]["transferred_size"] == 430 and not before[key]["view"]["actions"]
                 assert model.get_file(key).transferred_size == 430
-            elif case in ("wrong_action", "failed_projection", "failed_peer"):
+            elif case in ("wrong_action", "failed_projection", "failed_peer", "retain_error"):
                 assert model.published_file(key).transferred_size == model.get_file(key).transferred_size == 430
+                assert [v for k, v in listener.rows if k == key] == [430]
         finally:
             model.remove_listener(listener)
             fast.close()

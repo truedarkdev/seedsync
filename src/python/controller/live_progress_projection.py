@@ -1,6 +1,7 @@
 """Project exact LFTP root counters and prepare their retention receipts."""
 
 from collections.abc import Callable, Mapping, Set
+from dataclasses import replace
 from typing import NamedTuple
 
 from model.transfer import TransferKind, TransferStatus
@@ -101,6 +102,30 @@ class LiveProgressSources:
                 and 0 < shown.transferred_size < raw.size_local < total
                 and type(raw.percent_local) is int and 0 < raw.percent_local < 100
                 and raw.percent_local == raw.size_local * 100 // total)
+
+    @staticmethod
+    def counterless_pget(previous: _RecentLiveTransferSnapshot | None, row: TransferStatus,
+                         remote: SystemFile | None, stage: SystemFile | None) -> _RecentLiveTransferSnapshot | None:
+        # A failed render may leave a published measurement ahead of the
+        # adopted floor. Reuse it only for a missing reading on the same job.
+        # A real reading, including zero, still uses the adopted floor.
+        if (previous is None or previous.measurement is None or previous.root_file_id != row.file_id
+                or row.state != TransferStatus.State.RUNNING or previous.lftp_job_id != row.id
+                or previous.lftp_job_type != row.type.value or previous.percent_local != 0
+                or remote is None or remote.is_dir or remote.scan_incomplete or remote.name_lossy
+                or previous.source != SourceVersion.of(remote)
+                or stage is None or stage.size != 0 or stage.status_sidecar_ready or stage.status_sidecar_coverage is not None
+                or stage.is_dir or stage.name_lossy or (stage.name, stage.path_pair_id) != (row.name, row.path_pair_id)
+                or not stage.active_stat_witness or stage.active_stat_witness[3:] != (1, "temporary_ctime")
+                or stage.scan_incomplete or stage.has_staging_collision or not stage.is_staging):
+            return previous
+        sample = previous.measurement
+        if (sample.size_remote != remote.size or type(sample.size_local) is not int or type(previous.size_local) is not int
+                or not 0 < previous.size_local < sample.size_local < remote.size
+                or type(sample.percent_local) is not int or not 0 < sample.percent_local < 100
+                or sample.percent_local != sample.size_local * 100 // remote.size):
+            return previous
+        return replace(previous, size_local=sample.size_local, percent_local=sample.percent_local)
 
     def project(self, root_ids: Set[str], project_running: RunningProjection,
                 display_safe: Callable[[str], bool] | None, *,
