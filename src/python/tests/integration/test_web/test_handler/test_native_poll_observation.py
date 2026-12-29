@@ -107,7 +107,7 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
     "broken", "invalid_slots", "no_session", "reset",
     "precision_truncated", "precision_named", "precision_held", "precision_replaced",
     "precision_fraction", "precision_second", "precision_short", "precision_ftps", "precision_remote",
-    "precision_new_read", "precision_remote_partial",
+    "precision_new_read", "precision_remote_partial", "precision_growth",
 ])
 def test_implicit_stage_handoff(tmp_path, event):
     import os
@@ -270,7 +270,24 @@ def test_implicit_stage_handoff(tmp_path, event):
         sidecar.write_text("size=100\n0.pos=10\n")
         child.sendline(b"open")
         child.expect_exact(b"armed")
-        active._ScannerProcess__run_inline_scan()
+        if event == "precision_growth":
+            # The only Active snapshot before handoff races a growing transfer.
+            temp.write_bytes(b"x" * 99)
+            original = os.lstat
+            grew = []
+
+            def grow(path, *args, **kwargs):
+                if path == str(temp) and not grew:
+                    with temp.open("ab") as output:
+                        output.write(b"x")
+                    grew.append(path)
+                return original(path, *args, **kwargs)
+
+            with patch("os.lstat", grow):
+                active._ScannerProcess__run_inline_scan()
+            assert grew == [str(temp)]
+        else:
+            active._ScannerProcess__run_inline_scan()
         poll(running)
         assert _record(owner, a.file_id)["local_size"] == 10
         witness = owner._Controller__model_builder.active_staging_custody(a.file_id)[0][1]
@@ -279,7 +296,8 @@ def test_implicit_stage_handoff(tmp_path, event):
             sidecar.unlink()
         else:
             sidecar.write_text("size=100\n0.pos=96\n")
-        active._ScannerProcess__run_inline_scan()
+        if event != "precision_growth":
+            active._ScannerProcess__run_inline_scan()
         child.sendline(b"release")
         child.expect_exact(b"ready")
         sidecar.unlink(missing_ok=True)
@@ -319,6 +337,10 @@ def test_implicit_stage_handoff(tmp_path, event):
             assert _record(owner, d.file_id)["view"]["status"] == "downloading"
         response = client.get(endpoint).json
         row = _record(owner, a.file_id)
+        if event == "precision_growth":
+            assert [_record(owner, job.file_id)["view"]["status"] for job in (a, c, d)] == [
+                "moving", "downloading", "downloading",
+            ], response["peer_placement"]["native_polls"][-1]["stage_candidates"]
         if event in ("disabled", "broken"):
             assert result.staged_display and row["view"]["status"] == "moving" and not row["view"]["actions"]
             assert versions[0][0] < successor[0][0] and target.exists()
@@ -377,7 +399,7 @@ def test_implicit_stage_handoff(tmp_path, event):
         assert versions[0][2].summary.project().visible_state == "moving"
         if event != "last":
             assert versions[0][0] < successor[0][0]
-        if event == "precision_truncated":
+        if event in ("precision_truncated", "precision_growth"):
             assert row["transferred_size"] == 95 and row["view"]["percent"] == 100
             assert not (final / a.name).exists()
             active._ScannerProcess__run_inline_scan()

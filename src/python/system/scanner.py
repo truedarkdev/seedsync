@@ -529,15 +529,24 @@ class SystemScanner:
         # Preserve a no-follow witness while the temporary name still exists.
         # A later sibling lookup is safe only if it is this same regular file.
         temp_witness = None
+        growing_active_root = False
         suffix = self.__lftp_temp_file_suffix
         if suffix and entry.path.endswith(suffix) and os.path.basename(entry.path) != suffix:
             try:
                 before = os.lstat(entry.path)
                 if stat.S_ISREG(before.st_mode) and stat.S_ISREG(entry_stat.st_mode) and \
-                        (before.st_dev, before.st_ino, before.st_size) == \
-                        (entry_stat.st_dev, entry_stat.st_ino, entry_stat.st_size) and \
+                        (before.st_dev, before.st_ino) == (entry_stat.st_dev, entry_stat.st_ino) and \
                         before.st_ino > 0:
-                    temp_witness = before
+                    if before.st_size == entry_stat.st_size:
+                        temp_witness = before
+                    elif self.__active_stat_witness_remaining and isinstance(entry, PseudoDirEntry):
+                        # A write can grow the temporary root between stat and
+                        # lstat. Retain its identity for Active display only.
+                        # The sibling rename probe still requires equal sizes.
+                        growing_active_root = (
+                            before.st_size > entry_stat.st_size and before.st_mode == entry_stat.st_mode
+                            and before.st_nlink == entry_stat.st_nlink == 1
+                        )
             except (OSError, AttributeError):
                 pass
         if entry.is_dir():
@@ -716,7 +725,7 @@ class SystemScanner:
                     and entry_stat.st_ino > 0 and entry_stat.st_nlink > 0
                     and ((sys_file.is_dir and stat.S_ISDIR(mode))
                          or (not sys_file.is_dir and stat.S_ISREG(mode)))
-                    and (not temporary or temp_witness is not None)):
+                    and (not temporary or temp_witness is not None or growing_active_root)):
                 sys_file.active_stat_witness = (
                     entry_stat.st_dev, entry_stat.st_ino, mode, entry_stat.st_nlink,
                     "temporary_ctime" if temporary else "named_ctime",

@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from threading import Thread
@@ -17,6 +18,43 @@ from common.breadcrumb_trace import BreadcrumbTraceCollector
 from controller.scan import LocalScanner, ScannerError
 from system import SystemScanner, SystemScannerError
 from system.scanner import _record_lftp_sidecar_breadcrumb, lftp_sidecar_target_identity
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux ctime evidence")
+@pytest.mark.parametrize("event", ["growth", "shrink", "replace", "link", "symlink", "mode", "missing", "local"])
+def test_active_temp_growth_only_preserves_unambiguous_identity(tmp_path, event):
+    scanner = SystemScanner(str(tmp_path), staging=True)
+    scanner.set_scan_role("local" if event == "local" else "active")
+    scanner.set_lftp_temp_suffix(".lftp")
+    temp, held = tmp_path / "item.lftp", tmp_path / "held"
+    temp.write_bytes(b"xx")
+    initial = temp.stat()
+    original = os.lstat
+    reads = []
+
+    def change(path, *args, **kwargs):
+        if path == str(temp) and not reads:
+            reads.append(path)
+            if event in ("replace", "symlink", "missing"):
+                temp.rename(held)
+            if event == "symlink":
+                temp.symlink_to(held)
+            elif event == "link":
+                os.link(temp, held)
+            elif event == "mode":
+                temp.chmod(initial.st_mode ^ 0o100)
+            if event != "missing":
+                with temp.open("wb" if event == "shrink" else "ab") as output:
+                    output.write(b"xxx" if event == "replace" else b"x")
+        return original(path, *args, **kwargs)
+
+    with patch("os.lstat", change):
+        root = scanner.scan_single("item")
+    assert reads == [str(temp)] and root.size == 0 and not root.status_sidecar_ready
+    if event == "growth":
+        assert root.active_stat_witness == (initial.st_dev, initial.st_ino, initial.st_mode, 1, "temporary_ctime")
+    else:
+        assert root.active_stat_witness is None
 
 
 def my_mkdir(*args):
