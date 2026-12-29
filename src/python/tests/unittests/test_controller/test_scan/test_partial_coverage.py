@@ -1,7 +1,7 @@
 """Exercise partial traversal through the production scanner and controller."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -994,6 +994,15 @@ def test_prepared_child_settles_during_next_partial_scan(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
 def test_progressive_child_needs_current_proof_and_idle_leaf(tmp_path):
+    _exercise_progressive_child_retirement(tmp_path, restore_before_read=False)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+def test_retirement_reader_can_cover_the_child_after_access_returns(tmp_path):
+    _exercise_progressive_child_retirement(tmp_path, restore_before_read=True)
+
+
+def _exercise_progressive_child_retirement(tmp_path, *, restore_before_read):
     with _controller(tmp_path, tmp_path / "final") as (controller, scan):
         final = tmp_path / "final" / "one"
         stage = tmp_path / "one" / "stage"
@@ -1026,16 +1035,44 @@ def test_progressive_child_needs_current_proof_and_idle_leaf(tmp_path):
                 assert scans.child_covered("one", relative) == (False, True)
                 local.finish_root_invalidation("one", "mixed", token, False)
                 assert scans.child_covered("one", relative) == (True, True)
-            # Supersede the progress proof before the previous failure drains.
-            with _denied(final / "mixed"), _during_local_scan(scanner, "z-last"):
-                assert scans.child_covered("one", relative) == (False, True)
-                controller._Controller__lftp.status.return_value = []
-                controller._lftp_status.next_poll_at = None
-                controller.process()
-                assert scans.child_covered("one", relative) == (False, True)
-                assert decisions[-1] == "local_unreconciled"
-                assert (stage / relative).exists()
+
+            # Retiring the transfer starts a selected reader alongside the ordinary
+            # scan. Finishing the ordinary scan alone does not drain that reader.
+            entered, release = Event(), Event()
+            select = MultiPathLocalScanner.selected_pair
+
+            def delayed_select(owner, pair, roots):
+                assert (pair, roots) == ("one", ("mixed",))
+                entered.set()
+                assert release.wait(5)
+                return select(owner, pair, roots)
+
+            with patch.object(MultiPathLocalScanner, "selected_pair", delayed_select), ExitStack() as denial:
+                denial.enter_context(_denied(final / "mixed"))
+                try:
+                    with _during_local_scan(scanner, "z-last"):
+                        generation = scanner.generation
+                        assert scans.child_covered("one", relative) == (False, True)
+                        controller._Controller__lftp.status.return_value = []
+                        controller._lftp_status.next_poll_at = None
+                        controller.process()
+                        assert entered.wait(2)
+                        assert scans.child_covered("one", relative) == (False, True)
+                        assert decisions[-1] == "local_unreconciled"
+                        assert (stage / relative).exists()
+                    if restore_before_read:
+                        denial.close()
+                finally:
+                    release.set()
+                    scanner.join(2)
+                assert not scanner.is_alive()
+                assert scanner.generation == generation + 1
+
             assert not (final / relative).exists()
             controller.process()
-            assert scans.child_covered("one", relative) == (False, True)
+            survey = scans.evidence().partial["local", "one"]
+            assert survey.token == (scanner.session_token, generation + 1)
+            assert scans.child_covered("one", relative) == (restore_before_read, True)
+            assert (stage / relative).read_bytes() == (remote / relative).read_bytes() == b"verified payload"
+            assert not (final / relative).exists()
             assert not controller._Controller__lftp.queue.called
