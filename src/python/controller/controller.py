@@ -2314,14 +2314,14 @@ class Controller:
 
     def __pending_regular_stage(self, command: ControllerCommand, file: ModelFile) -> bool:
         pending = self._pending_completions
-        # Preserve the existing idempotent Queue acknowledgement only when
-        # Queue ownership still classifies this exact row as already active.
-        if (command.action is ControllerCommand.Action.QUEUE and file.state == ModelFile.State.DOWNLOADING
+        queue = command.action is ControllerCommand.Action.QUEUE
+        # Preserve Queue's existing already-active acknowledgement.
+        if (queue and file.state == ModelFile.State.DOWNLOADING
                 and file.file_id not in self.__pending_queues and not file.explicitly_stopped
                 and not owns_completion_publication(pending, self.__pending_completion_progress, file.file_id)):
             return False
-        return (file.parent is None and not file.is_dir and pending.regular.protects_stage(file.file_id)
-                and pending.contains_scope(file.name, file.path_pair_id)
+        return (file.parent is None and not file.is_dir and pending.contains_scope(file.name, file.path_pair_id)
+                and pending.regular.protects_stage(file, queue, self.scans)
                 and not self.__is_explicitly_stopped(file.name, file.path_pair_id))
 
     def __placement_blocks_command(self, command: ControllerCommand, file: ModelFile) -> bool:

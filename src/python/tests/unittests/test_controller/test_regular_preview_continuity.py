@@ -20,6 +20,8 @@ from tests.unittests.test_controller.test_independent_download_updates import _d
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Active inode witnesses")
 @pytest.mark.parametrize("event", [
+    "real_stop", "missing_after", "blind_turnover", "blind_absence", "blind_partial", "blind_stale_partial",
+    "blind_stop", "blind_DELETE_REMOTE", "blind_DELETE_LOCAL", "blind_QUEUE",
     "repeat", "cached", "missing", "lost_identity", "settled", "expired", "session", "stopped", "changed", "replacement", "reset",
     "DELETE_REMOTE", "QUEUE", "EXTRACT", "DELETE_LOCAL", "lost_DELETE_REMOTE", "lost_QUEUE",
     "lost_EXTRACT", "lost_DELETE_LOCAL", "unverified",
@@ -67,19 +69,91 @@ def test_held_active_peer_does_not_restore_retired_zero(tmp_path, event):
             assert entered.wait(5)
             return result
 
+        blind = event.startswith("blind_")
         with ThreadPoolExecutor(max_workers=1) as worker, patch.object(
                 multi_path_active_scanner, "read_active_root", hold_peer):
             try:
                 with ExitStack() as initial:
                     initial.enter_context(patch.object(builder, "build_model", start_scan))
-                    if event == "unverified":
+                    if blind or event == "unverified":
                         initial.enter_context(patch.object(active, "published_regular_probe", return_value=None))
                     poll([peer, successor])
                 assert len(scans) == 1
                 first = _record(owner, key)
-                assert first["view"]["status"] == ("downloading" if event == "unverified" else "moving"), first
+                assert first["view"]["status"] == ("downloading" if blind or event == "unverified" else "moving"), first
                 assert not pending.has_proof(key) and not active.has_pending_results()
                 assert active.published_regular_probe(key, pending.session)
+                if event == "real_stop":
+                    record = pending.record(key)
+                    reply = _submit(owner, Controller.Command.Action.STOP, key)
+                    owner._Controller__process_commands()
+                    assert len(reply) == 1 and reply[0][1] == 409
+                    owner._Controller__lftp.kill.assert_not_called()
+                    assert pending.record(key) is record
+                    with patch.object(DeleteCommand, "start_worker") as launch:
+                        result = _submit(owner, Controller.Command.Action.DELETE_REMOTE, key)
+                        owner._Controller__process_commands()
+                        assert len(result) == 1 and result[0][1] == 409
+                        launch.assert_not_called()
+                    return
+                if event == "missing_after":
+                    target.unlink()
+                    release.set()
+                    scans[0].result(timeout=5)
+                    active._ScannerProcess__run_inline_scan()
+                    local._ScannerProcess__run_inline_scan()
+                    builder.request_rebuild()
+                    poll([_running(2, 70), _running(3, 8)])
+                    assert pending.record(key) is None and key not in owner._pending_completions
+                    assert _record(owner, peer.file_id)["transferred_size"] == 70
+                    reply = _submit(owner, Controller.Command.Action.QUEUE, key)
+                    _drive(owner, lambda: reply)
+                    assert reply == ["ok"] and owner._Controller__lftp.queue.call_count == 1
+                    return
+                if blind:
+                    if event in ("blind_turnover", "blind_absence", "blind_partial", "blind_stale_partial"):
+                        target.rename(temp)
+                        if event == "blind_absence":
+                            temp.unlink()
+                        elif event.endswith("partial"):
+                            temp.with_name(temp.name + ".lftp-pget-status").write_text("size=100\n0.pos=46\n")
+                        release.set()
+                        scans[0].result(timeout=5)
+                        active._ScannerProcess__run_inline_scan()
+                        if event != "blind_turnover":
+                            local._ScannerProcess__run_inline_scan()
+                    with ExitStack() as stack:
+                        if not release.is_set():
+                            stack.enter_context(patch.object(active, "published_regular_probe", return_value=None))
+                            stack.enter_context(patch("controller.pending_regular.monotonic", return_value=float("inf")))
+                        builder.request_rebuild()
+                        poll([_running(2, 70), _running(3, 8)])
+                        row = _record(owner, key)
+                        assert row["state"] == "default" and not pending.has_proof(key)
+                        assert (key in owner._pending_completions) == (event != "blind_absence")
+                        assert (pending.record(key) is None) == (event == "blind_absence")
+                        if event.endswith("partial"):
+                            assert row["local_size"] == 46
+                            if event == "blind_stale_partial":
+                                local._ScannerProcess__run_inline_scan()
+                        with patch.object(DeleteCommand, "start_worker") as launch, \
+                                patch.object(DeleteCommand, "prepare_local", return_value=None) as prepare:
+                            action = {"blind_absence": "QUEUE", "blind_partial": "QUEUE", "blind_stale_partial": "QUEUE",
+                                      "blind_turnover": "DELETE_REMOTE", "blind_stop": "STOP"}.get(
+                                event, event.removeprefix("blind_"))
+                            reply = _submit(owner, Controller.Command.Action[action], key)
+                            owner._Controller__process_commands()
+                            if event in ("blind_partial", "blind_absence"):
+                                _drive(owner, lambda: reply)
+                                assert reply == ["ok"] and owner._Controller__lftp.queue.call_count == 1
+                            else:
+                                assert len(reply) == 1 and reply[0][1] == 409
+                                owner._Controller__lftp.queue.assert_not_called()
+                                owner._Controller__lftp.kill.assert_not_called()
+                                assert key not in owner._Controller__deferred_queue_intents
+                            launch.assert_not_called()
+                            prepare.assert_not_called()
+                    return
                 with ExitStack() as stack:
                     if event == "lost_identity":
                         generation, proof = active.published_regular_probe(key, pending.session)

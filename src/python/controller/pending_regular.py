@@ -10,13 +10,15 @@ from typing import NamedTuple
 import os
 
 from system import SystemFile
+from model import ModelFile
 
 from .pending_completion_floor import regular_job_identity
 from .placement_completion import MoveBinding
 from .regular_probes import RegularProbeWindow
 from .scan.contract import ScannerResult
 from .scan.scanner_process import ScannerProcess
-from .scan.authority import datetime_strictly_after
+from .scan.authority import ScanToken, datetime_strictly_after, read_scan_token
+from .scan.intake import current_pair_scan_cohort
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +93,7 @@ class PendingRegular:
         self._deferred_moves: set[str] = set()
         self._moving: dict[str, tuple[SystemFile, object]] = {}
         self._verified_stage: set[str] = set()
+        self._local_baseline: dict[str, ScanToken] = {}
         self._queued: set[str] = set()
         self._unsupported_links: set[str] = set()
         self._window = RegularProbeWindow()
@@ -107,12 +110,33 @@ class PendingRegular:
     def has_proof(self, file_id):
         return file_id in self._proofs
 
-    def protects_stage(self, key: str) -> bool:
-        """A missing or expired display probe cannot release a pending Stage owner."""
+    def protects_stage(self, file: ModelFile, queue: bool, scans) -> bool:
+        """Only positive evidence can distinguish a partial restart from a missing probe."""
+        key = file.file_id
         record = self.record(key)
-        return record is not None and regular_job_identity(record.job) is not None and (
-            key in self._checking or key in self._verified_stage
-        )
+        if record is None or regular_job_identity(record.job) is None:
+            return False
+        if not (queue and file.state == ModelFile.State.DEFAULT and file.resume_checkpoint_present
+                and file.remote_size is not None and file.local_size is not None
+                and 0 < file.local_size < file.remote_size and key not in self._verified_stage):
+            return True
+        # A current Local scan must independently establish a resumable partial
+        # after this job retired. A failed or empty point probe cannot do so.
+        pair = record.pair_id
+        baseline = self._local_baseline.get(key)
+        evidence = scans.evidence()
+        local, process = evidence.progressive, evidence.local_scan
+        if pair is None or baseline is None or local is None or process is None or evidence.builder is None:
+            return True
+        token = local.completed_pair_token(pair)
+        if (token is None or token[0] != baseline[0] or token[1] <= baseline[1]
+                or current_pair_scan_cohort(process, pair, token) is None):
+            return True
+        root = local.completed_pair_root(pair, record.name, token)
+        return not (root is not None and root is evidence.builder.get_local_source_root(key)
+                    and not root.is_dir and root.is_staging and root.status_sidecar_ready
+                    and not (root.scan_incomplete or root.has_staging_collision or root.name_lossy)
+                    and root.size == file.local_size and root.status_sidecar_coverage == (root.size, file.remote_size))
 
     def defer_move(self, file_id: str) -> None:
         """A deferred placement can retry on a new proof while Local is still busy."""
@@ -134,6 +158,7 @@ class PendingRegular:
             self._unsupported_links.add(record.file_id)
 
     def discard(self, file_id: str) -> None:
+        self._local_baseline.pop(file_id, None)
         self._verified_stage.discard(file_id)
         self._moving.pop(file_id, None)
         self._deferred_moves.discard(file_id)
@@ -149,9 +174,14 @@ class PendingRegular:
                 isinstance(record.job, QueueCheck) or job_id >= record.job[0]):
             self.discard(file_id)
 
-    def retire(self, file_id: str, name: object, pair_id: str | None, job: object, binding: MoveBinding) -> None:
+    def retire(self, file_id: str, name: object, pair_id: str | None, job: object, binding: MoveBinding,
+               *, local_process=None) -> None:
         identity = regular_job_identity(job)
         if identity is not None and self._register(file_id, name, pair_id, identity, binding) and self._session:
+            baseline = read_scan_token((getattr(local_process, "session_token", None),
+                                        getattr(local_process, "generation", None)), bounded=True)
+            if baseline is not None:
+                self._local_baseline[file_id] = baseline
             # This deadline controls the waiting row, never completion evidence.
             self._checking[file_id] = _FirstObservation(monotonic() + 10)
 

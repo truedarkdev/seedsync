@@ -1092,7 +1092,7 @@ class ModelUpdater:
                         builder=getattr(controller, "_Controller__model_builder", None),
                     )
                     completions.regular.retire(
-                        file_id, name, pair_id, retired_jobs.get(file_id), binding,
+                        file_id, name, pair_id, retired_jobs.get(file_id), binding, local_process=local_process,
                     )
             live_model = getattr(controller, "_Controller__model", None)
             overlay_snapshot_reader = getattr(live_model, "active_progress_overlays_snapshot", None)
