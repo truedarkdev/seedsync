@@ -210,6 +210,22 @@ def staged_partial_folders(candidate, pending_ids, allowed, resolve) -> set[str]
     return staged
 
 
+def same_active_directory(builder, file: ModelFile, resolve) -> bool:
+    """Recheck only the exact Stage directory. This is not a completion proof."""
+    custody = builder.active_staging_custody(file.file_id)
+    if not custody or custody[0][0] != () or not callable(resolve):
+        return False
+    witness = custody[0][1]
+    paths = resolve(file.full_path, file.path_pair_id)
+    if not isinstance(paths, tuple) or len(paths) != 4:
+        return False
+    try:
+        current = os.lstat(paths[2])
+    except OSError:
+        return False
+    return stat.S_ISDIR(current.st_mode) and (current.st_dev, current.st_ino, current.st_mode) == witness[:3]
+
+
 def retains_activity(
         previous: ModelFile | None, current: ModelFile | None, evidence: FolderEvidence,
         staged_partial: bool, stopped: Callable[[str, str | None], bool], *, awaiting_scan: bool = False,
