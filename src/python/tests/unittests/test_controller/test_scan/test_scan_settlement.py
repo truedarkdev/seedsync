@@ -26,6 +26,12 @@ def test_obsolete_recovery_cannot_release_a_newer_placement(tmp_path, blocked, c
     _check_obsolete_manifest(tmp_path, blocked, "failed_completion_move", caplog)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("blocked", [None, ".hidden", "visible"])
+def test_obsolete_retry_scan_cannot_release_a_newer_placement(tmp_path, blocked, caplog):
+    _check_obsolete_manifest(tmp_path, blocked, "manual_move_retry", caplog)
+
+
 def _check_obsolete_manifest(tmp_path, blocked, caller, caplog):
     with _controller(tmp_path, tmp_path / "out") as (controller, scan):
         final = tmp_path / "out" / "one"
@@ -47,7 +53,7 @@ def _check_obsolete_manifest(tmp_path, blocked, caller, caplog):
         with _denied(final / blocked if blocked else tmp_path / "outside"):
             scan()
             progress = controller.scans.evidence().progressive
-            if caller == "failed_completion_move":
+            if caller in ("failed_completion_move", "manual_move_retry"):
                 local.force_scan("one", caller=caller)
             else:
                 scan_retired_roots(local, [("first", "one", None)])

@@ -125,6 +125,14 @@ def test_active_recovery_yields_only_to_a_covering_pair_scan(tmp_path, event, ca
     _check_covering_scan(tmp_path, "failed_completion_move", event, caplog, monkeypatch)
 
 
+@pytest.mark.parametrize("event", [
+    "manifest", "between", "other_pair", "revisit", "queued", "missing", "base_missing", "replaced",
+    "io_error", "inflight_error", "new_failure", "multi", "linked", "linked_without_successor",
+])
+def test_retry_scan_yields_only_to_a_covering_pair_scan(tmp_path, event, caplog, monkeypatch):
+    _check_covering_scan(tmp_path, "manual_move_retry", event, caplog, monkeypatch)
+
+
 def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
     final = tmp_path / "one"
     stage = final / "incomplete"
@@ -146,6 +154,10 @@ def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
     (tmp_path / "two" / "peer").write_bytes(b"other")
     temp = stage / "transfer.lftp"
     temp.write_bytes(b"partial")
+    linked = event in ("linked", "linked_without_successor")
+    if linked:
+        temp.rename(stage / "transfer")
+        (final / "transfer").hardlink_to(stage / "transfer")
     trace = Mock()
     trace.is_effectively_enabled.return_value = event != "manifest"
     process = ScannerProcess(MultiPathLocalScanner(scanners), 0, False, source="local", breadcrumb_trace=trace)
@@ -182,7 +194,7 @@ def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
     try:
         if event == "other_caller":
             process.force_scan("one", caller="final_move", first=("first",))
-        elif caller == "failed_completion_move":
+        elif caller in ("failed_completion_move", "manual_move_retry"):
             process.force_scan("one", caller=caller)
         else:
             scan_retired_roots(process, [("first", "one", None)])
@@ -194,7 +206,13 @@ def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
                 assert blocked.wait(2)
                 generation = process.generation
                 assert generation == 1
-                if event in ("base_missing", "replaced"):
+                if linked:
+                    # The older manifest saw both names. A different transfer
+                    # can retire on this pair after the Stage link is removed.
+                    (stage / "transfer").unlink()
+                    if event == "linked":
+                        scan_retired_roots(process, [("first", "one", None)])
+                elif event in ("base_missing", "replaced"):
                     stage.rename(tmp_path / "displaced")
                     if event == "replaced":
                         stage.mkdir()
@@ -226,7 +244,7 @@ def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
         later = [row for row in results if row.generation > generation]
         visits_missing = [call.args[2] for call in trace.record.call_args_list if call.args[1] == "staging_visit_missing"]
         assert process.generation == (2 if later else 1)
-        if event in ("manifest", "between", "new_failure", "placed_after"):
+        if event in ("manifest", "between", "new_failure", "placed_after", "linked"):
             assert "transfer" not in visits
             assert not visits_missing
             assert not any(row.failed or row.completed_path_pair_ids or row.is_scan_final for row in original)
@@ -260,6 +278,11 @@ def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
             if event == "other_pair":
                 assert process.root_scan_authority_snapshot("one")[1:] == (2, 1)
                 assert later[-1].completed_path_pair_ids == {"two"}
+            if event == "linked_without_successor":
+                visit, = visits_missing
+                assert visit["trigger"] == caller and visit["artifact"] == "ordinary"
+                assert visit["listed_final"] and not visit["listed_temporary"]
+                assert visit["operation"] == "temporary_stat" and visit["final_now"] == "file"
             if event in ("queued", "other_pair", "revisit"):
                 visit, = visits_missing
                 assert visit["trigger"] == caller and not visit["preferred"]
