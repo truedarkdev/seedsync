@@ -546,8 +546,8 @@ def test_long_segment_time_never_overrides_other_census_checks(before, after):
      'title_pget_segment'),
     (PGET_LEAD, PGET_ROWS + "`/remote/third file', got 10 of 20 (50%) [4] pget -c /x -o /stage/\n",
      'title_pget_progress'),
-    (PGET_LEAD + PGET_QUEUE + 'cd /remote\n', PGET_ROWS, 'title_queue_cd'),
-    (PGET_LEAD + PGET_QUEUE + 'cd /remote [4] pget -c /other -o /stage/\n', PGET_ROWS, 'title_queue_cd'),
+    (PGET_LEAD + PGET_QUEUE + 'cd /remote\n', PGET_ROWS, 'title_queue_cd_after_last_command'),
+    (PGET_LEAD + PGET_QUEUE + 'cd /remote [4] pget -c /other -o /stage/\n', PGET_ROWS, 'title_queue_cd_after_last_path'),
     (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD + FOLDER_CHILD, 'title_mirror_child'),
     (MIXED, FILE_ROW + FOLDER_ROW + SEGMENT_CHILD + FIRST_SEGMENT * 2, 'title_mirror_segment'),
 ])
@@ -565,22 +565,25 @@ def test_parallel_context_observation_does_not_change_membership(lead, rows, exp
     assert '/remote' not in repr(event)
 
 
-# LFTP can learn its home after the first queued request. The last queued
-# command keeps the cwd line as its queue position changes from two to one.
+# The first command queued after SFTP learns its home carries the cwd.
+# It can be either the first or the last of two queued commands.
 CD = "cd /remote\n"
 CD_QUEUE = "Commands queued:\n" + CD + "1. pget -c /remote/fourth -o /stage/\n"
 EARLY_QUEUE = ('Commands queued:\n1. pget -c "/remote/spaced file" -o /stage/\n'
                + CD + "2. pget -c /remote/fourth -o /stage/\n")
 
 
-@pytest.mark.parametrize("queue", [EARLY_QUEUE, CD_QUEUE])
+BOTH_QUEUED = EARLY_QUEUE.replace(CD, "").replace("1. pget", CD + "1. pget")
+
+
+@pytest.mark.parametrize("queue", [EARLY_QUEUE, CD_QUEUE, BOTH_QUEUED])
 def test_session_directory_keeps_verified_parallel_pgets_authoritative(queue):
     from controller.completion_retirement import CompletionRetirement
     from controller.transfer_poll import RunningOwners
 
     poll = mixed_poll(PGET_LEAD + queue + PGET_ROWS)
     assert poll.healthy and poll.complete and poll.positive
-    expected = (["spaced file"] if queue == EARLY_QUEUE else []) + ["fourth", "second", "third file"]
+    expected = (["spaced file"] if queue != CD_QUEUE else []) + ["fourth", "second", "third file"]
     assert [row.name for row in poll.statuses] == expected
     assert len(poll.rows) == len(expected)
     assert all(row.local_path == "/stage/" for row in poll.statuses)
@@ -608,7 +611,7 @@ def test_queue_directory_must_be_one_exact_session_path(cwd):
     (PGET_LEAD, CD_QUEUE.replace("fourth", "fourth extra"), PGET_ROWS),
     (PGET_LEAD, CD_QUEUE.replace("fourth", "fourth -o /other"), PGET_ROWS),
     (PGET_LEAD, CD_QUEUE.replace("fourth", "fourth [8] get"), PGET_ROWS),
-    (PGET_LEAD, CD_QUEUE + "2. pget -c /remote/next -o /stage/\n", PGET_ROWS),
+    (PGET_LEAD, BOTH_QUEUED + "3. pget -c /remote/next -o /stage/\n", PGET_ROWS),
     (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "/other/fourth"), PGET_ROWS),
     (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "/remote/second"), PGET_ROWS),
     (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "/remote/fourth;get"), PGET_ROWS),
@@ -644,3 +647,47 @@ def test_queue_session_directory_is_independent_of_absolute_sibling_paths():
         assert len(parser.parse(changed)) == 4
         assert not parser.last_census_complete
         assert parser.last_running_row_provenance is LftpRunningRowProvenance.UNAVAILABLE
+
+
+@pytest.mark.parametrize("queue,reason", [
+    (BOTH_QUEUED.replace("cd /remote", "cd /elsewhere"), "title_queue_cd_first_two_session"),
+    (BOTH_QUEUED.replace("cd /remote", "cd /remote; get /other"), "title_queue_cd_first_two_path"),
+    (BOTH_QUEUED.replace("2. pget", CD + "2. pget"), "title_queue_cd_first_two_multiple"),
+    (BOTH_QUEUED.replace("/remote/fourth", "/other/fourth"), "title_queue_cd_first_two_target"),
+    (BOTH_QUEUED.replace("/remote/fourth", "fourth"), "title_source"),
+    (BOTH_QUEUED.replace("fourth", "second"), "title_collision"),
+    (BOTH_QUEUED.replace("fourth", "spaced file").replace("/remote/spaced file -o", '"/remote/spaced file" -o'),
+     "duplicate_paths"),
+    (EARLY_QUEUE.replace("cd /remote", "cd /elsewhere"), "title_queue_cd_last_two_session"),
+    (CD_QUEUE.replace("cd /remote", "cd /elsewhere"), "title_queue_cd_only_session"),
+    (BOTH_QUEUED.replace("fourth", "fourth;exit"), "title_queue_cd_first_two_target"),
+    (BOTH_QUEUED.replace("fourth", "fourth [8] get"), "title_queue_cd_first_two_target"),
+    (BOTH_QUEUED.replace("2. pget", "2. get"), "title_queue_cd_first_two_jobs"),
+    (BOTH_QUEUED.replace("2. pget -c /remote/fourth -o", "2. mirror -c /remote/fourth"),
+     "title_queue_cd_first_two_jobs"),
+    (BOTH_QUEUED.replace("2. pget", "3. pget"), "queue_sequence"),
+    (BOTH_QUEUED.replace("fourth -o /stage/", "fourth -o /different/"), "title_queue_cd_first_two_target"),
+    (BOTH_QUEUED.replace("1. pget", "1. get"), "title_queue_cd_first_two_command"),
+    (BOTH_QUEUED + "3. pget -c /remote/next -o /stage/\n", "title_queue_cd_first_many_layout"),
+])
+def test_first_directory_does_not_authorize_an_unbound_second_command(queue, reason):
+    from common import native_poll
+
+    event = {}
+    observed = native_poll.measure(lambda: mixed_poll(PGET_LEAD + queue + PGET_ROWS), event)
+    plain = mixed_poll(PGET_LEAD + queue + PGET_ROWS)
+    for poll in (plain, observed):
+        assert poll.healthy and not poll.complete and not poll.positive and not poll.rows
+    assert event.get("reason") == reason
+
+
+@pytest.mark.parametrize("lead,rows", [
+    (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (PGET_LEAD, PGET_ROWS.replace("@host", "@other", 1)),
+    (PGET_LEAD, PGET_ROWS.replace("@host/remote", "@host/other", 1)),
+    (PGET_LEAD, PGET_ROWS.replace("900.1", "900.2")),
+    (PGET_LEAD, PGET_ROWS + "unclassified detail\n"),
+])
+def test_first_directory_keeps_every_running_title_check(lead, rows):
+    poll = mixed_poll(lead + BOTH_QUEUED + rows)
+    assert poll.healthy and not poll.complete and not poll.positive and not poll.rows

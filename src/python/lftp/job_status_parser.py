@@ -76,6 +76,20 @@ class _MembershipParse:
     directory_position: int | None = None
     parallel_reason: str | None = None
 
+    def directory_reason(self, stage: str) -> str:
+        # Only bounded layout categories and fixed parser labels enter diagnostics.
+        queued = len(self.queued_headers)
+        position = self.directory_position
+        if position is None or position > queued:
+            layout = "after_last"
+        elif queued == 1:
+            layout = "only"
+        elif queued == 2:
+            layout = "first_two" if position == 1 else "last_two"
+        else:
+            layout = "first_many" if position == 1 else "last_many" if position == queued else "middle_many"
+        return f"title_queue_cd_{layout}_{stage}"
+
     def reject_parallel(self, reason: str) -> None:
         self.parallel_details = False
         # A later detail must not overwrite the first structural refusal.
@@ -585,14 +599,22 @@ class LftpJobStatusParser:
                 "title_missing_execution" if census.executing is None else
                 "title_terminal_control" if census.terminal_controls else
                 "title_missing_endpoint" if census.queue_endpoint is None else
+                census.directory_reason(census.parallel_reason.removeprefix("queue_cd_"))
+                if census.parallel_reason and census.parallel_reason.startswith("queue_cd_") else
                 census.parallel_reason or "title_context"
             )
             return False
-        if census.directory_position is not None and (
-                len(census.repeats) != 1 or census.directory_position != len(census.queued_headers)
-                or any(row.type != LftpJobStatus.Type.PGET for row in statuses)):
-            native_poll.note("title_queue_cd")
-            return False
+        if census.directory_position is not None:
+            # When both commands arrived after SFTP learned its cwd, LFTP
+            # prints the marker only before the first. Verify both absolute
+            # commands below, including the one without its own marker.
+            queued = len(census.queued_headers)
+            if census.directory_position != queued and (census.directory_position, queued) != (1, 2):
+                native_poll.note(census.directory_reason("layout"))
+                return False
+            if len(census.repeats) != 1 or any(row.type != LftpJobStatus.Type.PGET for row in statuses):
+                native_poll.note(census.directory_reason("jobs"))
+                return False
         summaries = [census.executing, *census.repeats]
         if (len(summaries) != len(census.running_headers)
                 or len(summaries) + len(census.queued_headers) != len(statuses)
@@ -670,7 +692,7 @@ class LftpJobStatusParser:
                         or not re.fullmatch(r"[A-Za-z0-9._-]+(?: [A-Za-z0-9._-]+)*", row.name)
                         or (row.state == LftpJobStatus.State.QUEUED and " " in remote and remote == row.remote_path)
                         or (roots is not None and roots != pair)):
-                    native_poll.note("title_queue_cd")
+                    native_poll.note(census.directory_reason("target"))
                     return False
                 roots = pair
             destination = posixpath.join(posixpath.normpath(local), row.name)
@@ -1432,18 +1454,22 @@ class LftpJobStatusParser:
                         queue.append(status)
                     elif re.match(r"^cd\s.*$", line):
                         # After SFTP learns its working directory, LFTP may
-                        # prefix the last queued command with that same cwd.
+                        # prefix a queued command with that same cwd.
                         # Only the full parallel title check can prove closure.
                         census.complete = False
                         lines.popleft()
                         directory = line[3:]
-                        if (census.directory_position is not None or not census.queue_endpoint
-                                or not re.fullmatch(r"cd /[A-Za-z0-9._/-]+", line)
-                                or posixpath.normpath(directory) != directory or directory.startswith("//")
-                                or census.queue_session != census.queue_endpoint + directory
-                                or not lines or not lines[0].startswith(f"{len(queue) + 1}. pget -c ")):
-                            census.reject_parallel("title_queue_cd")
+                        if census.directory_position is not None:
+                            census.reject_parallel("queue_cd_multiple")
+                            continue
                         census.directory_position = len(queue) + 1
+                        if (not re.fullmatch(r"cd /[A-Za-z0-9._/-]+", line)
+                                or posixpath.normpath(directory) != directory or directory.startswith("//")):
+                            census.reject_parallel("queue_cd_path")
+                        elif not census.queue_endpoint or census.queue_session != census.queue_endpoint + directory:
+                            census.reject_parallel("queue_cd_session")
+                        elif not lines or not lines[0].startswith(f"{len(queue) + 1}. pget -c "):
+                            census.reject_parallel("queue_cd_command")
                     else:
                         # no match, exit loop
                         break
