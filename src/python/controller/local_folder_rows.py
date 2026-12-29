@@ -128,7 +128,10 @@ class LocalRender:
         try:
             if cached.inputs != inputs or cached.markers != self._markers(cached.children):
                 return None
-            row = cached.template.copy_render_tree()
+            if inputs.remote is None and inputs.refresh is None:
+                row = cached.template._copy_local_template()
+            else:
+                row = cached.template.copy_render_tree()
         except RecursionError:
             return None
         self._current[key] = cached
@@ -173,7 +176,10 @@ class LocalRender:
             try:
                 captured = self._capture(key, inputs)
                 originals = (inputs.source, inputs.remote) if inputs.refresh is not None else None
-                self._current[key] = _Folder(captured, result.row.copy_render_tree(), ids, markers, originals)
+                template = (result.row._capture_local_template() if inputs.remote is None
+                            else result.row.copy_render_tree())
+                if template is not None:
+                    self._current[key] = _Folder(captured, template, ids, markers, originals)
             except RecursionError:
                 # Deep trees remain supported by the iterative renderer.
                 return

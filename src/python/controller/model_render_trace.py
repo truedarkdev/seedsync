@@ -188,7 +188,7 @@ class ModelRenderTrace:
         root_local_present = bool(model_file.local_present)
         child_presence_split = False
         max_children = 256
-        for index, child in enumerate(model_file.iter_children()):
+        for index, child in enumerate(model_file.iter_child_presentations()):
             if index >= max_children:
                 break
             child_counts["total"] += 1

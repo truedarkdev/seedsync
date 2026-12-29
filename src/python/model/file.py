@@ -5,6 +5,7 @@ from datetime import datetime
 from enum import Enum
 import json
 from json.encoder import encode_basestring_ascii
+from threading import Lock
 from typing import Optional, List, TypeVar, cast
 import copy
 import os
@@ -12,6 +13,24 @@ import time
 
 
 _SnapshotTimestamp = TypeVar("_SnapshotTimestamp", bound=datetime | float | None)
+
+
+class _DeferredChildren:
+    """A private settled render, never a live row or a caller-owned list."""
+
+    __slots__ = ("template", "guard")
+
+    def __init__(self, template: "ModelFile"):
+        self.template = template
+        self.guard = Lock()
+
+    def __len__(self) -> int:
+        return self.template.child_count
+
+    def __iter__(self) -> Iterator["ModelFile"]:
+        # Only recursive comparison and private snapshot copying can read
+        # these directly. Public access must first bind fresh parents.
+        return self.template.iter_children()
 
 
 class ModelFile:
@@ -74,7 +93,7 @@ class ModelFile:
         self.__update_timestamp: datetime | float = time.time()
         # Most files are leaves.  Allocate a mutable list only for directories
         # that actually receive children; public snapshots still return lists.
-        self.__children: Optional[List[ModelFile]] = None
+        self.__children: List[ModelFile] | _DeferredChildren | None = None
         self.__parent: Optional[ModelFile] = None  # direct predecessor
         self.__path_pair_id: Optional[str] = None
         self.__path_pair_name: Optional[str] = None
@@ -113,6 +132,12 @@ class ModelFile:
         if not self.__children:
             return not other.__children
 
+        # A custom comparator may retain its operand. Give it a detached
+        # child with the correct parent, never a private template row.
+        if isinstance(self.__children, _DeferredChildren) and other.__has_custom_children():
+            self.__owned_children()
+        if isinstance(other.__children, _DeferredChildren) and self.__has_custom_children():
+            other.__owned_children()
         my_children = self.__children or ()
         other_children = other.__children or ()
         if len(my_children) != len(other_children):
@@ -126,6 +151,12 @@ class ModelFile:
                 return False
 
         return True
+
+    def __has_custom_children(self) -> bool:
+        for child in self.__children or ():
+            if type(child) is not ModelFile or (child.__children and child.__has_custom_children()):
+                return True
+        return False
 
     def __repr__(self) -> str:
         return str(self.__diagnostic_attributes())
@@ -145,7 +176,18 @@ class ModelFile:
             # the full graph copier, including its alias and parent handling.
             return self.detached_snapshot()
 
-    def __copy_render_node(self, parent: Optional["ModelFile"]) -> "ModelFile":
+    def _capture_local_template(self) -> Optional["ModelFile"]:
+        """Only plain rows with immutable scan values may defer child copies."""
+        try:
+            return self.__copy_render_node(None)
+        except TypeError:
+            return None
+
+    def _copy_local_template(self) -> "ModelFile":
+        """Only for the cache's private, detached Local-only template."""
+        return self.__copy_render_node(None, defer_children=True)
+
+    def __copy_render_node(self, parent: Optional["ModelFile"], *, defer_children: bool = False) -> "ModelFile":
         if type(self) is not ModelFile or type(self.__name) is not str:
             raise TypeError
         row = object.__new__(ModelFile)
@@ -172,10 +214,39 @@ class ModelFile:
                     raise TypeError
         row.__runtime = runtime.copy() if runtime is not None else None
         row.__parent = parent
-        row.__children = None if self.__children is None else [
-            child.__copy_render_node(row) for child in self.__children
-        ]
+        if defer_children and self.__children:
+            row.__children = _DeferredChildren(self)
+        else:
+            row.__children = None if self.__children is None else [
+                child.__copy_render_node(row) for child in self.__children
+            ]
         return row
+
+    def __owned_children(self) -> List["ModelFile"] | None:
+        children = self.__children
+        if not isinstance(children, _DeferredChildren):
+            return children
+        # Independent rows never share a guard. A racing reader must see
+        # one complete graph, including parent links, or no change at all.
+        with children.guard:
+            if self.__children is children:
+                owned = children.template.copy_render_tree().get_children()
+                for child in owned:
+                    child.__parent = self
+                self.__children = owned
+            return cast(Optional[List[ModelFile]], self.__children)
+
+    def __getstate__(self):
+        # Copy and pickle retain the ordinary graph, never a template or lock.
+        self.__owned_children()
+        return object.__getstate__(self)
+
+    def iter_child_presentations(self) -> Iterator["ModelFile"]:
+        """Read direct display fields only, without expanding a settled subtree."""
+        children = self.__children
+        if isinstance(children, _DeferredChildren):
+            return (child._copy_local_template() for child in children)
+        return self.iter_children()
 
     @staticmethod
     def __copy_snapshot_timestamp(
@@ -222,7 +293,7 @@ class ModelFile:
         snapshot.__path_pair_name = file.__path_pair_name
         parent = file.__parent
         snapshot.__parent = None if parent is None else ModelFile.__copy_snapshot(parent, memo, retained_dates)
-        children = file.__children
+        children = file.__owned_children()
         snapshot.__children = None if children is None else [
             ModelFile.__copy_snapshot(child, memo, retained_dates) for child in children
         ]
@@ -283,7 +354,7 @@ class ModelFile:
             "_ModelFile__final_move_pending": self.final_move_pending,
             "_ModelFile__final_move_active": self.final_move_active,
             "_ModelFile__update_timestamp": self.update_timestamp,
-            "_ModelFile__children": self.__children or [],
+            "_ModelFile__children": self.__owned_children() or [],
             "_ModelFile__parent": self.__parent,
             "_ModelFile__path_pair_id": self.__path_pair_id,
             "_ModelFile__path_pair_name": self.__path_pair_name,
@@ -656,15 +727,16 @@ class ModelFile:
             raise TypeError("Cannot add child to a non-directory")
         if child_file is self:
             raise ValueError("Cannot add parent as a child")
-        if not _verified_unique and child_file.name in (f.name for f in self.__children or ()):
+        children = self.__owned_children()
+        if not _verified_unique and child_file.name in (f.name for f in children or ()):
             raise ValueError("Cannot add child more than once")
-        if self.__children is None:
-            self.__children = []
-        self.__children.append(child_file)
+        if children is None:
+            self.__children = children = []
+        children.append(child_file)
         child_file.__parent = self
 
     def get_children(self) -> List["ModelFile"]:
-        return copy.copy(self.__children) if self.__children is not None else []
+        return list(self.__owned_children() or ())
 
     @property
     def child_count(self) -> int:
@@ -675,7 +747,7 @@ class ModelFile:
         # Read-only iterator over the live child list. Do not add or remove
         # children while consuming it; use get_children() if a mutation-tolerant
         # snapshot copy is needed.
-        return iter(self.__children) if self.__children is not None else iter(())
+        return iter(self.__owned_children() or ())
 
     @property
     def parent(self) -> Optional["ModelFile"]:
