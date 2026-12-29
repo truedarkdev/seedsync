@@ -43,7 +43,9 @@ def _remote(owner, target, allowed):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Stage identity")
-@pytest.mark.parametrize("event", ["plain", "overlay", "replacement", "modified", "sidecar", "split"])
+@pytest.mark.parametrize("event", [
+    "plain", "overlay", "replacement", "modified", "sidecar", "split", "missing", "empty", "wrong_final", "stale",
+])
 def test_retired_mirror_children(tmp_path, event):
     with _default_mirror_controller(tmp_path) as (owner, remote, stage, final, active, local, sources, poll, _):
         folder = "folder"
@@ -145,7 +147,23 @@ def test_retired_mirror_children(tmp_path, event):
                 assert replacement["downloading_speed"] == 8
                 _remote(owner, stale["file_id"], False)
                 return
-        if event == "split":
+        if event == "stale":
+            receipt = owner.scans.local_directory_receipt(owner._Controller__model.get_file(key))
+            assert receipt is not None
+            (stage / folder).rename(tmp_path / "displaced")
+            with local.root_scan_admission_lock:
+                assert local._ScannerProcess__admit_scan_generation_locked({"one"}) > receipt[1]
+            assert owner.scans.local_directory_receipt(owner._Controller__model.get_file(key)) is None
+            assert key in pending and pending.folders.mirror(key) is not None
+            _remote(owner, key, False)
+            return
+        if event in ("missing", "empty", "wrong_final"):
+            (stage / folder).rename(tmp_path / "displaced")
+            if event != "missing":
+                (final / folder).mkdir()
+            if event == "wrong_final":
+                (final / folder / "b").write_bytes(b"short")
+        elif event == "split":
             (final / folder).mkdir()
             (stage / folder / "b").rename(final / folder / "b")
         else:
@@ -154,6 +172,18 @@ def test_retired_mirror_children(tmp_path, event):
             process._ScannerProcess__run_inline_scan()
         for _ in range(3):
             poll([peer, successor])
+            if event in ("empty", "wrong_final"):
+                assert key in pending and pending.folders.mirror(key).stage_adopted
+                if event == "empty":
+                    assert _record(owner, key)["state"] == "default"
+                _remote(owner, key, False)
+        if event == "missing":
+            assert key not in pending and pending.folders.mirror(key) is None
+            assert builder.get_local_source_root(key) is None
+            _remote(owner, key, True)
+            return
+        if event in ("empty", "wrong_final"):
+            return
         current = children()
         if event == "split":
             assert key in pending

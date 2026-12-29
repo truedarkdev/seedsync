@@ -289,11 +289,13 @@ class DeleteExecution:
             root = file.full_path.partition("/")[0]
             key = ModelFile.build_file_id(root, file.path_pair_id)
             pending = self.completions().pending
-            if (pending.folders.mirror(key) is not None
+            retired = pending.folders.mirror(key)
+            if (retired is not None
                     and pending.contains_scope(root, file.path_pair_id)
                     and not has_persist_marker(self.persist.stopped_file_names, root, file.path_pair_id)):
                 local = self.builder.get_local_source_root(key) if file.parent is None else None
-                if key in pending.folders or (local is not None and (local.is_staging or local.has_staging_origin)):
+                if (key in pending.folders or (file.parent is None and retired.stage_adopted)
+                        or (local is not None and (local.is_staging or local.has_staging_origin))):
                     delete.refuse("Transfer is still pending or active; Delete Remote was rejected")
                     return
             self.launch_worker(delete, proof=None)

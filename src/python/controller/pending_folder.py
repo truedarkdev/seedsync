@@ -35,6 +35,7 @@ class MirrorRetirement(NamedTuple):
     source: tuple[str, str] | None
     custody: tuple | None
     deadline: float
+    stage_adopted: bool = False
 
     def matches_source(self, remote: SystemFile | None, scans, scanner) -> bool:
         """A routine refresh can retain a known source for display only."""
@@ -134,6 +135,10 @@ class FolderHandoffs:
                 # settle_sources adopts it. The intervening row is still old.
                 if adopted(key) is not (root[0] if root is not None else None):
                     continue
+                retired = self._mirrors.get(key)
+                if retired is not None and root is not None and (root[0].is_staging or root[0].has_staging_origin):
+                    # A later missing or empty scan does not settle the move.
+                    self._mirrors[key] = retired._replace(stage_adopted=True)
             # The wake is consumed once. Keep the original scanner floor
             # until retirement is revoked, replaced or settled.
             self._waiting.pop(key)
