@@ -202,8 +202,10 @@ class ChildReconciliation:
             stopped: Callable[[str, str | None], bool] | None,
             trace: ChildTrace,
             scoped: ScanAccess | None = None,
-    ) -> None:
-        """A missing discovery result cannot retire retry state for an unseen leaf."""
+    ) -> bool:
+        """Report attempted placements, including deferred work, independently of tracing."""
+        attempted = False
+        # A missing discovery result cannot retire retry state for an unseen leaf.
         if candidates.complete and callable(prune):
             prune(candidates.file_ids)
         self.prepare(pairs, candidates.rows, candidates.active, proof)
@@ -222,6 +224,7 @@ class ChildReconciliation:
                     scoped.refresh_after_child(pair, candidate.root_name)
                 continue
             started = trace.clock()
+            attempted = True
             try:
                 result = admission.place()
             except Exception:
@@ -231,3 +234,4 @@ class ChildReconciliation:
             else:
                 returned, failed = trace.clock(), False
             trace.result(candidate, result, failed, started, returned, stopped)
+        return attempted

@@ -2163,7 +2163,7 @@ class ModelUpdater:
         return startup_recovery_gates
 
     def _settle_children(self, model_builder: ModelBuilder, scan_wave: UpdateScans, transfer: TransferUpdate,
-                         child_trace: ChildTrace, folders: FolderPublication) -> None:
+                         child_trace: ChildTrace, folders: FolderPublication) -> bool:
         controller = self._controller
         # A mirror/directory job owns only its root lifecycle.  Its scanner
         # tree can nevertheless prove one staging leaf complete while another
@@ -2230,7 +2230,7 @@ class ModelUpdater:
                         candidates.active.add(child.file_id)
             child_trace.discovery(candidates.reason, candidates.observed, len(candidates.file_ids), omitted)
             proof = getattr(controller, "_child_placement_source_proof", None)
-            self.__children.dispatch(
+            attempted = self.__children.dispatch(
                 candidates, finalize_child, pairs=getattr(controller, "_Controller__path_pairs_by_id", ()),
                 proof=proof if callable(proof) and isinstance(controller._Controller__local_scan_process, ScannerProcess) else None,
                 reconciled=lambda pair: (
@@ -2244,6 +2244,8 @@ class ModelUpdater:
             )
             if candidates.rows:
                 folders.publish_child_copies(candidates.rows, completions.snapshot())
+            return attempted
+        return False
 
     def _retain_progress(self, model_builder: ModelBuilder, scan_wave: UpdateScans, transfer: TransferUpdate) -> None:
         controller = self._controller
@@ -2387,12 +2389,13 @@ class ModelUpdater:
                     controller._Controller__pending_completion_progress, published, self._completed_folder_move_binding):
                 self._invalidate_pending_completion_progress_floor(controller, key)
                 model_builder.request_rebuild()
-        self._settle_children(model_builder, scan_wave, transfer, child_trace, folders)
+        attempted = self._settle_children(model_builder, scan_wave, transfer, child_trace, folders)
         self._retain_progress(model_builder, scan_wave, transfer)
-        # A long structural turn may already owe the next read. Remember
-        # only this exact adopted poll, never an old counter or a new lease.
+        # Child placement also runs after progress-only updates. An admitted
+        # attempt can cross the same deadline without a structural render.
         state = controller._lftp_status
-        if (choice.route.required and isinstance(state, LftpStatusState)
+        child_overrun = attempted and transfer.rows.intake.fresh_healthy and bool(controller._pending_completions)
+        if ((choice.route.required or child_overrun) and isinstance(state, LftpStatusState)
                 and state.next_poll_at is not None and datetime.now() >= state.next_poll_at):
             intake = transfer.rows.intake
             receipt = state.origin(transfer.rows.epoch)
