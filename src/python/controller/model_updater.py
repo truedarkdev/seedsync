@@ -146,6 +146,7 @@ from .scan_observation import record_scan_result_attribution
 from .source_update import adopt_sources
 from .render_choice import RebuildEvidence, select_render
 from .render_progress import RenderProgress, RenderSuperseded
+from .queue_render import QueuePollReady
 
 from .render_choice import RenderChoice
 from .build_route import BuildRoute
@@ -2343,7 +2344,7 @@ class ModelUpdater:
         if resumed is None:
             sources = adopt_sources(controller, model, model_builder, scan_wave, transfer, self.__local_addition_render)
         self._apply_worker_results(scan_wave, transfer, auxiliary)
-        if resumed is not None:
+        if resumed is not None and interrupted is not None:
             interrupted.preserve_disjoint(transfer)
         if isinstance(model_builder, ModelBuilder):
             scans = folders.local_scans()
@@ -2385,6 +2386,11 @@ class ModelUpdater:
                         folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
                         self.__retirement_history, lane=lane, timing=timing,
                     )
+            except QueuePollReady:
+                model_builder.request_rebuild()
+                return self._update_once_impl(stage_timer, child_trace, resumed=(
+                    scan_wave, sources, None, local_inventory_revision_before,
+                ))
             except RenderSuperseded:
                 self.__publication_retry.rearm(model_builder)
                 if scan_wave.drain.source_arrived:

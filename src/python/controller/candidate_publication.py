@@ -26,6 +26,7 @@ from system import SystemFile
 from . import private_observation
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
+from .queue_render import QueuePollReady
 from .retirement_history import RetirementHistory
 from .command_completion import clear_owned_floor
 from .model_builder import ModelBuilder, _AuthoritativePairBuild
@@ -221,6 +222,8 @@ class CandidatePublication:
                             effective_observation.built(new_model, before, scan_wave.drain.local, scan_wave.drain.remote)
                         except Exception:
                             effective_observation.incomplete("terminal_effective_build")
+                except QueuePollReady:
+                    raise
                 except Exception:
                     transfer.progress.retire_rejected()
                     raise

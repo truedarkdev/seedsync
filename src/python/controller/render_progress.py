@@ -22,6 +22,7 @@ from .model_builder import ModelBuilder
 from .omitted_stage import has_unpublished_stage
 from .peer_observation import observe_render_preview
 from .process_wake import queue_busy
+from .queue_render import QueueRender
 from .render_admission import RenderAdmission
 from .render_diagnostics import render_observations
 from .stop_display_progress import queue_transfer_paths
@@ -71,6 +72,9 @@ class RenderProgress:
                 lane = cls.after_queue(controller, builder, transfer, owner, continues, trace)
                 if lane is not None:
                     return lane
+                startup = QueueRender.capture(controller, builder, owner, epoch, trace)
+                if startup is not None:
+                    return startup
             trace.record("capture", "no_origin")
             return None
         if not receipt.complete or receipt.unobserved:

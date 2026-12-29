@@ -21,7 +21,8 @@ from tests.unittests.test_controller.test_regular_rebuild_counters import _frame
 from web.handler.model_api import ModelApiHandler
 
 
-def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=False, single=False, initial=None):
+def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=False, single=False, initial=None,
+          temporary=False):
     rows = [("one", "other.bin"), (pair, "second.bin")]
     if single:
         rows.pop()
@@ -36,13 +37,13 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         reply = _submit(controller, Controller.Command.Action.QUEUE, key)
         _drive(controller, lambda: reply)
         assert reply == ["ok"]
-    if initial is None:
+    if initial is None and not temporary:
         for p, n in rows:
             stage = root / p / "stage" / n
             stage.write_bytes(b"x" * 20)
             stage.with_name(n + ".lftp-pget-status").write_bytes(b"size=100\n0.pos=20\n")
         controller._Controller__local_scan_process.run_loop()
-    else:
+    elif initial is not None:
         initial(rows)
     backend, command = _frame(controller, root, pair)
     if single:
@@ -80,7 +81,7 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         controller.runtime_turn.run()
     expected = {ModelFile.build_file_id(n, p) for p, n in waiting} if queued else set()
     assert set(controller._Controller__pending_queues) == expected
-    assert all(model.get_file(k).is_stoppable for k in keys)
+    assert all(model.get_file(k).is_stoppable is (not temporary) for k in keys)
     assert all(k in controller._Controller__updater._checkpoint_ownership._committed for k in keys)
     if counterless:
         assert state.adopted.statuses[-1].total_transfer_state.size_local is None
@@ -1600,3 +1601,183 @@ def test_partial_preview_still_requires_disjoint_positive_owners(tmp_path, reaso
             assert not first.ready.wait(.3)
             assert [model.published_file(k).transferred_size for k in keys] == [20, 20]
             assert controller._Controller__lftp_owner.status_future is pending and command.call_count == 1
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("case", [
+    "ready", "startup", "active", "new_remote", "disabled", "broken", "late", "replacement", "unlisted",
+    "retired", "session", "stopped", "changed_sequence", "settings", "failed", "incomplete", "handoff",
+    "ingress", "four", "changed_target",
+])
+def test_ready_queue_poll_overtakes_unpublished_render(tmp_path, pair, case):
+    from common import PerformanceDiagnosticsCollector
+    from controller.peer_observation import PeerObservations
+
+    with _downloads(tmp_path) as controller:
+        startup = case in ("startup", "four")
+        keys, command = _seed(controller, tmp_path, pair, counterless=True, temporary=startup)
+        owner = controller._Controller__lftp_owner
+        engine = controller._Controller__lftp
+        model = controller._Controller__model
+        builder = controller._Controller__model_builder
+        state = owner.status
+        target = ModelFile.build_file_id("next.bin", pair)
+
+        def dispatch(key):
+            epoch = controller._Controller__progress_publication_epoch
+            state.next_poll_at = datetime.now() + timedelta(seconds=5)
+            with patch.object(engine, "queue", return_value=True) as terminal:
+                answer = _submit(controller, Controller.Command.Action.QUEUE, key)
+                with patch.object(controller, "_get_lftp_status_snapshot", return_value=None):
+                    _drive(controller, lambda: answer)
+                assert answer == ["ok"]
+                terminal.assert_called_once()
+            assert controller._Controller__progress_publication_epoch == epoch + 1
+            assert owner.status_future is None and state.adopted is None
+
+        expected = {*keys, target}
+        lines = command.return_value.splitlines(keepends=True)
+        queued = "\tCommands queued:\n"
+        if case == "four":
+            extra = ModelFile.build_file_id("waiting.bin", "one")
+            dispatch(extra)
+            expected.add(extra)
+            queued += (f"\t1. pget -c {tmp_path / 'one' / 'remote' / 'waiting.bin'} "
+                       f"-o {tmp_path / 'one' / 'stage'}/\n")
+            command.return_value = "".join(lines[:4] + [queued] + lines[4:])
+            state.refresh_at()
+            assert controller._get_lftp_status_snapshot() is None
+            first = owner.status_future.result(timeout=2)
+            assert first.complete and first.healthy and len(first.statuses) == 3
+            controller.runtime_turn.run()
+            assert state.adopted.statuses is first.statuses and command.call_count == 1
+            command.reset_mock()
+        dispatch(target)
+        context = controller._Controller__context
+        context.performance_diagnostics = metrics = PerformanceDiagnosticsCollector(lambda: case != "disabled")
+        generation = metrics.duration_generation()
+        controller.peer_observations = records = PeerObservations()
+        owner.request_observer = records.request
+        lines.insert(4, queued + f"\t{len(expected) - 2}. pget -c {tmp_path / pair / 'remote' / 'next.bin'} "
+                     f"-o {tmp_path / pair / 'stage'}/\n")
+        frame = _frame_with_count("".join(lines), 40)
+        if case == "replacement":
+            frame = frame.replace("[3]", "[7]")
+        elif case == "unlisted":
+            frame = frame.replace("next.bin", "unlisted.bin")
+        elif case == "changed_target":
+            frame = frame.replace(str(tmp_path / pair / "stage") + "/", str(tmp_path / pair / "wrong") + "/", 1)
+        elif case == "incomplete":
+            frame = frame.replace("@host", "@other", 1)
+        elif case == "broken":
+            records.append_admission = Mock(side_effect=RuntimeError("observation failed"))
+        elif case == "active":
+            controller._Controller__active_scanner.set_active_files([("other.bin", "one", "one"),
+                                                                    ("second.bin", pair, pair)])
+            controller._Controller__active_scan_process.run_loop()
+        elif case == "new_remote":
+            (tmp_path / pair / "remote" / "new.bin").write_bytes(b"added")
+            controller._Controller__remote_scan_process.run_loop()
+        if startup:
+            from common import Constants
+            active = controller._Controller__active_scanner
+            active._MultiPathActiveScanner__use_temp_file = True
+            for scanner in active._MultiPathActiveScanner__scanners.values():
+                scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+            controller._Controller__context.config.lftp.use_temp_file = True
+            active.set_active_files([("other.bin", "one", "one"), ("second.bin", pair, pair)])
+            for p, n in (("one", "other.bin"), (pair, "second.bin")):
+                (tmp_path / p / "stage" / (n + ".lftp")).write_bytes(b"x" * 75)
+            controller._Controller__active_scan_process.run_loop()
+        admitted = startup or case in ("ready", "active", "new_remote", "disabled", "broken")
+        entered = Event()
+        polls, visits, finished = [], [], []
+        original = ModelBuilder.build_model
+        stream = _stream(controller, pair)
+
+        def delayed(*args, **kwargs):
+            assert entered.wait(4)
+            if case == "failed":
+                raise RuntimeError("no response")
+            return frame
+
+        def build(current, **kwargs):
+            if owner.status_future is None:
+                return original(current, **kwargs)
+            pending = owner.status_future
+            polls.append(pending)
+            between = current.between_roots
+
+            def checkpoint():
+                if not visits and case != "late":
+                    if case == "session":
+                        controller._Controller__active_scan_process._ScannerProcess__session_token = "new"
+                    if case == "stopped":
+                        controller._Controller__persist.stopped_file_names.add(keys[-1])
+                    if case == "changed_sequence":
+                        controller._Controller__pending_queues.next_sequence(target)
+                    if case == "settings":
+                        controller._path_pair_refresh.requested = True
+                    if case == "handoff":
+                        controller._pending_completions.add(("peer", "one", None))
+                    entered.set()
+                    if case == "failed":
+                        with pytest.raises(RuntimeError, match="no response"):
+                            pending.result(timeout=2)
+                    else:
+                        pending.result(timeout=2)
+                    if case == "retired":
+                        owner.discard_status()
+                visits.append(1)
+                if between is not None:
+                    if case == "ingress":
+                        with controller._Controller__command_queue.mutex:
+                            between()
+                    else:
+                        between()
+
+            current.between_roots = checkpoint
+            try:
+                rendered = original(current, **kwargs)
+                finished.append(all(rendered.has_root_file(k) for k in keys))
+                return rendered
+            finally:
+                current.between_roots = between
+
+        command.side_effect = delayed
+        state.refresh_at()
+        builder.request_rebuild()
+        try:
+            with patch.object(ModelBuilder, "build_model", build):
+                controller.runtime_turn.run()
+        finally:
+            entered.set()
+        pending, = polls
+        if case != "failed":
+            result = pending.result(timeout=2)
+        assert command.call_count == 1
+        if not admitted:
+            stream.close()
+            assert finished == [True] and visits
+            assert state.adopted is None
+            assert owner.status_future is (None if case == "retired" else pending)
+            return
+        assert result.complete and result.healthy and {s.file_id for s in result.statuses} == expected
+        assert not finished and visits == [1]
+        assert owner.status_future is None and state.adopted.statuses is result.statuses
+        assert [model.published_file(key).transferred_size for key in keys] == [40, 40]
+        update = controller.get_model_root_updates(pair, [keys[-1]])
+        if startup:
+            assert all(not model.published_file(k).is_stoppable and model.published_file(k).local_size == 0
+                       for k in keys)
+        assert update["records"][0]["transferred_size"] == 40
+        event = json.loads(next(stream).split("data: ", 1)[1])
+        assert next(row for row in event["records"] if row["file_id"] == keys[-1])["transferred_size"] == 40
+        stream.close()
+        if case == "new_remote":
+            assert model.has_root_file(ModelFile.build_file_id("new.bin", pair))
+        if case not in ("disabled", "broken"):
+            proof = records.snapshot(generation)
+            assert [r["reason"] for r in proof["render_admissions"]] == ["queue_render", "queue_poll_ready"]
+            assert [r["phase"] for r in proof["native_requests"]] == ["submitted", "taken"]
+            assert not proof["render_previews"]
