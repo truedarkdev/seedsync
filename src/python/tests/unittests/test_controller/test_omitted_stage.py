@@ -201,7 +201,8 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 state.next_poll_at = None
                 owner.process()
             assert runtime.status_future is None
-            assert state.adopted is not None and state.adopted.complete == complete
+            assert state.adopted is not None and state.adopted.statuses is reply.statuses
+            assert state.adopted.complete == complete
             return reply
 
         if entering:
@@ -452,15 +453,28 @@ def test_delayed_zero_before_verified_rename(tmp_path, event):
         owner._Controller__lftp = backend
         backend._status_with_private_census.return_value = (peers, True, True)
         versions.clear()
-        assert owner._get_lftp_status_snapshot() is None
-        reply = owner._Controller__lftp_owner.status_future.result(timeout=3)
-        if event == "reset":
-            assert reply.staged_display
-            stage.rename(temp)
-            active._ScannerProcess__run_inline_scan()
-        owner._lftp_status.next_poll_at = None
-        owner.process()
-        assert owner._lftp_status.adopted.statuses is reply.statuses and reply.complete
+
+        def scripted_poll(*, reset=False):
+            # A slow turn must not submit the same scripted census twice.
+            # Leave receipt expiry and the real status worker in effect.
+            runtime = owner._Controller__lftp_owner
+            assert runtime.status_future is None
+            assert owner._get_lftp_status_snapshot() is None
+            future = runtime.status_future
+            assert future is not None
+            result = future.result(timeout=3)
+            if reset:
+                assert result.staged_display
+                stage.rename(temp)
+                active._ScannerProcess__run_inline_scan()
+            owner._lftp_status.refresh_at()
+            with patch("controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.max):
+                owner.process()
+            assert runtime.status_future is None
+            assert owner._lftp_status.adopted.statuses is result.statuses and result.complete
+            return result
+
+        reply = scripted_poll(reset=event == "reset")
         pending = owner._pending_completions.regular
         assert not final.exists() and not pending.has_proof(key)
         row = _record(owner, key)
@@ -493,10 +507,7 @@ def test_delayed_zero_before_verified_rename(tmp_path, event):
             _turn(owner)
         assert _record(owner, key)["view"]["status"] == "moving"
         active._ScannerProcess__run_inline_scan()
-        assert owner._get_lftp_status_snapshot() is None
-        owner._Controller__lftp_owner.status_future.result(timeout=3)
-        owner._lftp_status.refresh_at()
-        owner.process()
+        scripted_poll()
         if not peers:
             assert pending.has_proof(key) and stage.exists()
             scan()
