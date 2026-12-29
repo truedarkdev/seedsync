@@ -54,7 +54,8 @@ class LiveProgressSources:
         return LiveRoot(status, remote, local)
 
     def continues(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile,
-                  stage: SystemFile | None, recent: _RecentLiveTransferSnapshot | None, *, preview: bool = False) -> bool:
+                  stage: SystemFile | None, recent: _RecentLiveTransferSnapshot | None, *, preview: bool = False,
+                  retained: ActiveProgressOverlay | None = None) -> bool:
         """Only a measured, continuing whole-file PGET can precede a structural change."""
         key, raw = row.file_id, row.total_transfer_state
         remote = self._remote(key)
@@ -78,7 +79,15 @@ class LiveProgressSources:
             if not stage.status_sidecar_ready or stage.status_sidecar_coverage is None:
                 return False
             progress, total = stage.status_sidecar_coverage
-            if type(progress) is not int or type(raw.size_local) is not int or not 0 < progress <= raw.size_local:
+            if type(progress) is not int or type(raw.size_local) is not int or progress <= 0:
+                return False
+            # A growing checkpoint can pass both cached and published bytes.
+            # Keep the existing same-job measurement without crediting the
+            # scan. A new measurement must still cover the checkpoint.
+            if progress > raw.size_local and not (
+                    preview and row is prior and retained is not None
+                    and type(retained.transferred_size) is int and type(total) is int
+                    and raw.size_local < retained.transferred_size < total and progress < total):
                 return False
         else:
             # A temporary PGET can already have real measured bytes while

@@ -143,7 +143,7 @@ class RenderProgress:
                 base, overlay = model.get_file(key), model.active_progress_overlay(key)
                 if (fresh or jobs.get(key) != (prior.id, prior.type.value) or overlay is None
                         or overlay.transferred_size != shown.transferred_size
-                        or not builder.preview_regular(prior, prior, base)):
+                        or not builder.preview_regular(prior, prior, base, retained=overlay)):
                     trace.skip("ahead_overlay")
                     continue
                 retain[key] = overlay, jobs[key]

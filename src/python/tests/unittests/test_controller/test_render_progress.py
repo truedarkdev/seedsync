@@ -1214,3 +1214,110 @@ def test_automatic_post_queue_poll_advances_the_current_peer(tmp_path, pair):
                 turn.result(timeout=3)
             assert answer == ["ok"]
             assert model.published_file(key).transferred_size == 40
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("checkpoint, change", [
+    (45, "same"), (50, "same"), (54, "same"), (50, "departing"), (50, "zero"), (50, "replacement"),
+])
+def test_cached_active_scan_preserves_a_newer_regular_measurement(tmp_path, pair, checkpoint, change):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair)
+        key = keys[-1]
+        model = controller._Controller__model
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        builder = controller._Controller__model_builder
+        frame = command.return_value
+        listener = _Subscriber(model, key)
+        model.add_listener(listener)
+        active = controller._Controller__active_scanner
+        active.set_active_files([("other.bin", "one", "one"), ("second.bin", pair, pair)])
+
+        def scan(size):
+            payload = tmp_path / pair / "stage" / "second.bin"
+            payload.write_bytes(b"x" * (size + 30))
+            payload.with_name("second.bin.lftp-pget-status").write_text(
+                f"size=100\n0.pos=20\n0.limit=50\n1.pos={size + 30}\n1.limit=100\n")
+            controller._Controller__active_scan_process.run_loop()
+
+        scan(45)
+        state.refresh_at()
+        command.return_value = _frame_with_count(frame, 48)
+        assert controller._get_lftp_status_snapshot() is None
+        first = owner.status_future.result(timeout=2)
+        assert first.healthy and first.complete
+        assert first.statuses[-1].total_transfer_state.size_local == 48
+        stream = _stream(controller, pair)
+        command.return_value = _frame_with_count(frame, 52)
+        # Allow one automatic reading while the first candidate is held.
+        with patch("controller.render_progress._ACTIVE_POLL_INTERVAL", timedelta(seconds=5)), _blocked(controller):
+            assert state.adopted.statuses is first.statuses
+            listener.ready.clear()
+            if not listener.records or listener.records[-1][1] != 52:
+                assert listener.ready.wait(1), listener.records
+            assert listener.records[-1][1] == 52
+        assert model.published_file(key).transferred_size == 52
+        assert command.call_count == 2
+        assert owner.status_future is None
+        listener.records.clear()
+        scan(checkpoint)
+        expected = 0 if change in {"zero", "replacement"} else 57
+        response = _frame_with_count(frame, expected)
+        if change == "replacement":
+            response = response.replace("[4]", "[7]")
+        if change == "departing":
+            lines = response.splitlines(keepends=True)
+            response = "".join(lines[:2] + [lines[3].replace("\t-", "\tNow executing: ")] + lines[7:])
+        started, release = Event(), Event()
+
+        def delayed(*args, **kwargs):
+            started.set()
+            assert release.wait(4)
+            return response
+
+        command.side_effect = delayed
+        try:
+            with _blocked(controller):
+                assert started.wait(1)
+                pending = owner.status_future
+                assert pending is not None
+                if change == "departing":
+                    # The next poll omits a peer during the build. Its new
+                    # census must await normal intake, as in a slot handoff.
+                    release.set()
+                    assert pending.result(timeout=2).complete
+            assert state.adopted.statuses is first.statuses
+            assert builder.get_active_source_root(key).status_sidecar_coverage == (checkpoint, 100)
+            if checkpoint > 48:
+                prior = first.statuses[-1]
+                assert not builder.preview_regular(prior, prior, model.get_file(key))
+            assert model.published_file(key).transferred_size == 52, listener.records
+            assert all(value == 52 for _, value in listener.records)
+            event = json.loads(next(stream).split("data: ", 1)[1])
+            record = next(row for row in event["records"] if row["file_id"] == key)
+            assert record["transferred_size"] == 52
+            assert model.published_file(key).download_progress == 52
+            assert owner.status_future is pending
+            release.set()
+            result = pending.result(timeout=2)
+            assert result.complete and result.healthy
+            assert [r.file_id for r in result.statuses] == ([key] if change == "departing" else keys)
+            assert result.statuses[-1].id == (7 if change == "replacement" else 4)
+            assert result.statuses[-1].total_transfer_state.size_local == expected
+            consume = state.consume
+
+            def last(*args, **kwargs):
+                intake = consume(*args, **kwargs)
+                state.refresh_at(datetime.now() + timedelta(seconds=5))
+                return intake
+
+            with patch.object(state, "consume", last):
+                controller.runtime_turn.run()
+            assert state.adopted.statuses is result.statuses
+            assert command.call_count == 3
+            # A replacement starts from the Local scan, without the prior job's overlay.
+            assert model.published_file(key).transferred_size == (20 if change == "replacement" else expected)
+        finally:
+            release.set()
+            stream.close()
