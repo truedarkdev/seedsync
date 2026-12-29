@@ -36,6 +36,13 @@ class PeerObservations:
         self._events: deque[tuple[int, dict]] = deque(maxlen=128)
         self._sequence = count(1)
         self._polls: deque[tuple[int, dict]] = deque(maxlen=64)
+        self._display: deque[tuple[int, dict]] = deque(maxlen=128)
+
+    def append_display(self, generation: int, event: dict) -> None:
+        # A cached handoff must not repopulate the admin view after reset.
+        if any(current == generation and row["accepted_ns"] == event["accepted_ns"]
+               for current, row in reversed(self._polls.copy())):
+            self._display.append((generation, event))
 
     def append(self, generation: int, event: dict) -> None:
         self._events.append((generation, dict(sequence=next(self._sequence), **event)))
@@ -49,6 +56,8 @@ class PeerObservations:
             "process_session": opaque_trace_correlation(MODEL_TRACE_PROCESS_SCOPE),
             "limit": self._events.maxlen,
             "events": [dict(row) for current, row in self._events.copy() if current == generation],
+            "display_limit": self._display.maxlen,
+            "stage_display": [dict(row) for current, row in self._display.copy() if current == generation],
             "poll_limit": self._polls.maxlen,
             "native_polls": [dict(row) for current, row in self._polls.copy() if current == generation],
         }
@@ -121,3 +130,19 @@ def observe_native_poll(controller: Controller, scope, membership) -> None:
     if receipt.complete:
         event.pop("reason", None)
     controller.peer_observations.append_poll(timing["generation"], event)
+
+
+def observe_stage_display(controller: Controller, receipt, outcome: str, key: str) -> None:
+    """The native poll is already immutable by the time the renderer runs."""
+    try:
+        generation = controller._Controller__context.performance_diagnostics.observation_generation()
+        if type(generation) is not int:
+            return
+        controller.peer_observations.append_display(generation, {
+            "accepted_ns": str(receipt.accepted_ns),
+            "checked_ns": str(time.monotonic_ns()),
+            "completion_correlation": "completion:" + opaque_trace_correlation(key),
+            "outcome": outcome,
+        })
+    except Exception:
+        pass

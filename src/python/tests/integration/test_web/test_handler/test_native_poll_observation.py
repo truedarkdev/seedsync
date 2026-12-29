@@ -102,7 +102,10 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
         web.doCleanups()
 
 
-@pytest.mark.parametrize("event", ["measured", "counterless", "partial", "held", "replacement", "last"])
+@pytest.mark.parametrize("event", [
+    "measured", "counterless", "partial", "held", "replacement", "last", "native", "disabled",
+    "broken", "invalid_slots", "no_session", "reset",
+])
 def test_implicit_stage_handoff(tmp_path, event):
     import os
     import shutil
@@ -112,7 +115,7 @@ def test_implicit_stage_handoff(tmp_path, event):
 
     import pexpect
 
-    from common import Constants, PathPair
+    from common import Constants, PathPair, native_poll
     from common.breadcrumb_trace import opaque_trace_correlation
     from controller import Controller, ControllerPersist
     from controller.scan import LocalScanner, MultiPathLocalScanner
@@ -143,7 +146,8 @@ def test_implicit_stage_handoff(tmp_path, event):
     context.config.lftp.use_temp_file = True
     context.config.lftp.num_max_parallel_downloads = 2
     assert context.config.lftp.staging_path is None
-    context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: True)
+    enabled = event != "disabled"
+    context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: enabled)
     backend = MagicMock(spec=Lftp)
     backend.last_status_poll_healthy = True
     a, c, d = _running(1, 95), _running(3, 10), _running(4, 1)
@@ -167,7 +171,14 @@ def test_implicit_stage_handoff(tmp_path, event):
             "peer=open(sys.argv[2], 'ab') if sys.argv[3]=='counterless' else None; print('ready'); input()",
             str(temp), str(peer_temp), event], echo=False, timeout=5)
         stack.callback(child.close, force=True)
-        backend.writer_session.return_value = child, 2
+        if event in ("native", "disabled", "broken"):
+            backend = test_lftp.TestLftp._build_status_poll_test_lftp()
+            backend._Lftp__process = child
+            backend._Lftp__job_status_parser = LftpJobStatusParser()
+            backend._Lftp__run_command = MagicMock(return_value="")
+            backend.exit = MagicMock()
+        else:
+            backend.writer_session.return_value = child, 2
         remote_scanner = MultiPathLocalScanner([
             LocalScanner(entry.remote_path, False, path_pair_id=entry.id) for entry in pairs
         ])
@@ -178,7 +189,10 @@ def test_implicit_stage_handoff(tmp_path, event):
         assert not owner._shutdown.startup_error and owner.path_runtime.error is None
         assert not owner._Controller__explicit_staging_path_configured
         assert owner.path_runtime.paths().staging_paths["one"] == str(stage)
-        assert backend.num_parallel_jobs == 2 and backend.use_temp_file is True
+        if event in ("native", "disabled", "broken"):
+            assert backend.writer_session() == (child, 2)
+        else:
+            assert backend.num_parallel_jobs == 2 and backend.use_temp_file is True
 
         # Run the production storage preflight and drive scanner turns
         # synchronously so the temporary read necessarily precedes rename.
@@ -197,15 +211,30 @@ def test_implicit_stage_handoff(tmp_path, event):
         app = WebAppBuilder(web.context, owner, web.auto_queue_persist, web.auth_store).build()
         client = Client(app, extra_environ={"HTTP_AUTHORIZATION": "Bearer " + web.integration_admin_secret})
         endpoint = "/server/admin/performance-diagnostics/v1?limit=4"
-        assert client.get(endpoint).json["enabled"]
+        assert client.get(endpoint).json["enabled"] is enabled
         versions, successor = _observe(owner, a.file_id), _observe(owner, d.file_id)
         active, local, sources = owner.path_runtime.capture()._processes()
 
         def poll(rows, complete=True):
-            backend._status_with_private_census.return_value = (rows, True, complete)
+            if event in ("native", "disabled", "broken"):
+                header = [f"[{row.id}] pget -c {remote / row.name} -o {stage}/" for row in rows]
+                lead = "Now executing: " + "\n-".join(h + " -- 2.5 MiB/s" for h in header) + "\n"
+                details = "".join(
+                    f"{h}  -- 2.5 MiB/s\nsftp://user:@host/remote\n"
+                    f"`{remote / row.name}', got {row.total_transfer_state.size_local} of 100 "
+                    f"({row.total_transfer_state.percent_local}%) 1K/s eta:1s\n"
+                    for h, row in zip(header, rows)
+                )
+                backend._Lftp__run_command.return_value = frames.PREFIX + lead + details if rows else ""
+            else:
+                backend._status_with_private_census.return_value = (rows, True, complete)
             owner._lftp_status.refresh_at()
             assert owner._get_lftp_status_snapshot() is None
             result = owner._Controller__lftp_owner.status_future.result(timeout=3)
+            if event == "reset" and result.staged_display:
+                target.rename(temp)
+                sidecar.write_text("size=100\n0.pos=20\n")
+                active._ScannerProcess__run_inline_scan()
             owner.process()
             assert owner._lftp_status.adopted.statuses is result.statuses and result.complete == complete
             return result
@@ -239,24 +268,77 @@ def test_implicit_stage_handoff(tmp_path, event):
             shutil.copy2(remote / a.name, target)
         versions.clear()
         successor.clear()
+        if event == "broken":
+            candidate_failure = stack.enter_context(patch("common.native_poll.note_candidate", side_effect=RuntimeError))
+            check_failure = stack.enter_context(patch("common.native_poll.note_stage", side_effect=RuntimeError))
+            display_failure = stack.enter_context(patch.object(owner.peer_observations, "append_display", side_effect=RuntimeError))
+        if event == "invalid_slots":
+            backend.writer_session.return_value = child, None
+        if event == "no_session":
+            backend.writer_session.side_effect = RuntimeError
         result = poll([] if event == "last" else [c, d], complete=event != "partial")
         if event != "last":
             assert _record(owner, d.file_id)["view"]["status"] == "downloading"
-        event_row = client.get(endpoint).json["peer_placement"]["native_polls"][-1]
+        response = client.get(endpoint).json
+        row = _record(owner, a.file_id)
+        if event in ("disabled", "broken"):
+            assert result.staged_display and row["view"]["status"] == "moving" and not row["view"]["actions"]
+            assert versions[0][0] < successor[0][0] and target.exists()
+            if event == "disabled":
+                assert "peer_placement" not in response
+            else:
+                assert candidate_failure.called and check_failure.called and display_failure.called
+            return
+        section = response["peer_placement"]
+        polls = section["native_polls"]
+        assert polls[0]["stage_capture"] == "no_prior_receipt"
+        assert polls[1]["stage_capture"] == "no_candidate"
+        correlation = "completion:" + opaque_trace_correlation(a.file_id)
+        assert {"completion_correlation": correlation, "outcome": "active_absent"} in polls[2]["stage_candidates"]
+        event_row = polls[-1]
+        assert event_row["stage_prior_ns"] == polls[-2]["accepted_ns"]
+        if event in ("invalid_slots", "no_session"):
+            assert event_row["stage_capture"] == ("invalid_slots" if event == "invalid_slots" else "session_unavailable")
+            assert not result.staged_display and row["view"]["status"] != "moving"
+            return
+        assert event_row["stage_capture"] == "bound"
+        assert {"completion_correlation": correlation, "outcome": "captured"} in event_row["stage_candidates"]
         assert event_row["complete"] == (event != "partial")
         assert event_row["accepted_ns"] == str(owner._lftp_status.adopted.accepted_ns)
         assert (a.file_id in owner._pending_completions) == (event != "partial")
-        row = _record(owner, a.file_id)
-        assert target.exists() and not owner._pending_completions.regular.has_proof(a.file_id)
+        assert not owner._pending_completions.regular.has_proof(a.file_id)
         check, = event_row["stage_checks"]
         assert check["completion_correlation"] == "completion:" + opaque_trace_correlation(a.file_id)
         assert int(event_row["end_ns"]) <= int(check["checked_ns"]) <= int(event_row["accepted_ns"])
         if event in ("held", "replacement"):
+            assert event_row["stage_worker"] == "no_proof"
             assert check["outcome"] == ("still_open" if event == "held" else "stage_unverified")
             assert not result.staged_display and row["view"]["status"] != "moving"
             return
+        assert event_row["stage_worker"] == "verified"
+        display, = section["stage_display"]
+        assert display["completion_correlation"] == correlation and display["accepted_ns"] == event_row["accepted_ns"]
+        assert int(display["checked_ns"]) >= int(event_row["accepted_ns"])
+        assert set(display) == {"completion_correlation", "outcome", "accepted_ns", "checked_ns"}
+        if event == "reset":
+            assert display["outcome"] == "active_conflict" and row["view"]["status"] != "moving"
+            return
+        assert display["outcome"] == "offered" and target.exists()
         assert check["outcome"] == ("verified_peer_writer" if event == "counterless" else "verified_measured")
         assert result.staged_display and row["view"]["status"] == "moving" and not row["view"]["actions"]
         assert versions[0][2].summary.project().visible_state == "moving"
         if event != "last":
             assert versions[0][0] < successor[0][0]
+        if event == "native":
+            assert str(tmp_path) not in json.dumps(section)
+            for _ in range(130):
+                owner.peer_observations.append_display(event_row["generation"], display)
+            bounded = client.get(endpoint).json["peer_placement"]
+            assert len(bounded["stage_display"]) == bounded["display_limit"] == 128
+            client.post(endpoint.split("?")[0] + "/reset")
+            owner.peer_observations.append_display(context.performance_diagnostics.duration_generation(), display)
+            assert not client.get(endpoint).json["peer_placement"]["stage_display"]
+            capped = {}
+            for i in range(40):
+                native_poll.note_candidate(capped, str(i), "captured")
+            assert len(capped["stage_candidates"]) == 32 and capped["stage_candidates_truncated"]

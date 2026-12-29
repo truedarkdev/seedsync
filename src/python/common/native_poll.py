@@ -53,3 +53,14 @@ def note_stage(event: dict, key: str, outcome: str) -> None:
             "outcome": outcome,
             "checked_ns": str(monotonic_ns()),
         })
+
+
+def note_candidate(event: dict, key: str, reason: str) -> None:
+    """Bound pre-poll evidence separately from checks performed by the worker."""
+    from common.breadcrumb_trace import opaque_trace_correlation
+
+    entries = event.setdefault("stage_candidates", [])
+    if len(entries) >= 32:
+        event["stage_candidates_truncated"] = True
+        return
+    entries.append({"completion_correlation": "completion:" + opaque_trace_correlation(key), "outcome": reason})

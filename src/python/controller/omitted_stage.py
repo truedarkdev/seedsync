@@ -21,6 +21,7 @@ from .automatic_placement import move_publication_binding, regular_authority
 from .lftp_status_intake import LftpStatusState
 from .model_row_projection import fill_model_file
 from .path_pair_runtime import staging_path
+from .peer_observation import observe_stage_display
 from .placement_commands import ScopedOwnerOverlap, retry_paths_overlap
 from .placement_completion import MoveBinding
 from .retained_transfer_progress import SourceVersion
@@ -158,78 +159,172 @@ def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | str | N
     return _Stage(replace(writer, named=identity), leaf, observed_ns, slots)
 
 
-def _capture(controller, epoch):
+def _capture(controller, epoch, event):
+    """Observe existing guard results without asking a second time for authority."""
+    def skip(reason):
+        if event is not None:
+            with suppress(Exception):
+                event["stage_capture"] = reason
+        return ()
+
+    def note(key, reason):
+        if event is not None:
+            with suppress(Exception):
+                if reason == "custody_unavailable":
+                    # Inspect only the exact root already read by active_staging_custody.
+                    root = builder._ModelBuilder__active_files.get(key)
+                    if root is None:
+                        reason = "active_absent"
+                    elif not root.is_staging:
+                        reason = "active_not_staging"
+                    elif root.has_staging_collision:
+                        reason = "active_collision"
+                    elif root.active_stat_witness is None:
+                        reason = "witness_absent"
+                native_poll.note_candidate(event, key, reason)
+
     backend = controller._Controller__lftp
     if not isinstance(backend, Lftp):
-        return ()
-    receipt = controller._lftp_status.origin(epoch)
-    if (receipt is None or controller._path_pair_refresh.requested or controller._lftp_status.retry_active
-            or len(receipt.statuses) > 128 or len({s.file_id for s in receipt.statuses}) != len(receipt.statuses)):
-        return ()
-    session = _session(backend)
-    if type(session[1]) is not int or session[1] <= 0 or type(session[2]) is not int or not 1 <= session[2] <= 32:
-        return ()
+        return skip("other_backend")
+    state = controller._lftp_status
+    receipt = state.origin(epoch)
+    if receipt is None:
+        if state.adopted is None:
+            return skip("no_prior_receipt")
+        return skip("prior_list_changed" if state.adopted.statuses is not state.rows else "prior_epoch_changed")
+    if event is not None:
+        with suppress(Exception):
+            event["stage_prior_ns"] = str(receipt.accepted_ns)
+            event["stage_prior_complete"] = receipt.complete
+    if controller._path_pair_refresh.requested:
+        return skip("refresh")
+    if state.retry_active:
+        return skip("retry")
+    if len(receipt.statuses) > 128:
+        return skip("prior_limit")
+    if len({s.file_id for s in receipt.statuses}) != len(receipt.statuses):
+        return skip("prior_duplicate")
+    try:
+        session = _session(backend)
+    except Exception:
+        return skip("session_unavailable")
+    if type(session[1]) is not int or session[1] <= 0:
+        return skip("invalid_process")
+    if type(session[2]) is not int or not 1 <= session[2] <= 32:
+        return skip("invalid_slots")
     pending = controller._pending_completions
     builder = controller._Controller__model_builder
     prior = {}
     for item in receipt.staged_display:
         writer = item.writer
         if writer.session != session:
+            note(writer.key, "session_changed")
             continue
         if receipt.complete:
-            # Stop probing a retired writer once the scanner takes over
-            # or its exact job no longer owns this pending handoff.
             record = pending.regular.record(writer.key)
-            if (record is None or record.job != (writer.job, TransferKind.SEGMENTED.value)
-                    or pending.regular.has_proof(writer.key)):
+            if record is None or record.job != (writer.job, TransferKind.SEGMENTED.value):
+                note(writer.key, "retirement_changed")
+                continue
+            if pending.regular.has_proof(writer.key):
+                note(writer.key, "scanner_proved")
                 continue
         prior[writer.key] = writer
+        note(writer.key, "recheck")
     for status in (*receipt.statuses, *receipt.unobserved):
         key, pair = status.file_id, status.path_pair_id
-        if (not pair or status.type is not TransferKind.SEGMENTED or status.state is not TransferStatus.State.RUNNING
-                or key in pending or key in prior or type(status.id) is not int or status.id <= 0
-                or builder.get_lftp_status(key) is not status):
+        if not pair:
+            note(key, "unscoped")
+            continue
+        if status.type is not TransferKind.SEGMENTED:
+            note(key, "other_kind")
+            continue
+        if status.state is not TransferStatus.State.RUNNING:
+            note(key, "not_running")
+            continue
+        if key in pending:
+            note(key, "pending")
+            continue
+        if key in prior:
+            continue
+        if type(status.id) is not int or status.id <= 0:
+            note(key, "invalid_job")
+            continue
+        consumed = builder.get_lftp_status(key)
+        if consumed is not status:
+            note(key, "no_consumed_status" if consumed is None else "status_changed")
             continue
         remote = builder.get_remote_source_root(key)
-        if remote is None or remote.is_dir or not remote.size or remote.name_lossy or remote.scan_incomplete:
+        if remote is None:
+            note(key, "remote_absent")
+            continue
+        if remote.is_dir:
+            note(key, "remote_folder")
+            continue
+        if not remote.size:
+            note(key, "remote_empty")
+            continue
+        if remote.name_lossy:
+            note(key, "lossy_name")
+            continue
+        if remote.scan_incomplete:
+            note(key, "remote_incomplete")
             continue
         custody = builder.active_staging_custody(key)
-        if not custody or len(custody) != 1 or custody[0][1][3:] != (1, "temporary_ctime"):
+        if not custody or len(custody) != 1:
+            note(key, "custody_unavailable" if not custody else "multiple_entries")
+            continue
+        if custody[0][1][3:] != (1, "temporary_ctime"):
+            note(key, "link_count" if custody[0][1][3:4] != (1,) else "not_temporary")
             continue
         binding = move_publication_binding(controller, key, pair)
-        if type(binding.lifecycle_epoch) is not int or not binding.final_root or not binding.staging_root:
+        if type(binding.lifecycle_epoch) is not int:
+            note(key, "lifecycle_missing")
             continue
-        # With no shared override each enabled pair still owns a
-        # dedicated Stage. Require its exact runtime-resolved default.
+        if not binding.final_root or not binding.staging_root:
+            note(key, "roots_missing")
+            continue
         if (not controller._Controller__explicit_staging_path_configured
                 and binding.staging_root != staging_path(binding.final_root)):
+            note(key, "default_mismatch")
             continue
         prior[key] = _Writer(key, pair, status.name, status.id, binding, SourceVersion.of(remote),
                              custody[0][1], session, controller._Controller__active_scan_process.session_token)
-    return tuple(prior.values()) if len(prior) <= 32 else ()
+        note(key, "captured")
+    if not prior:
+        return skip("no_candidate")
+    if len(prior) > 32:
+        return skip("candidate_limit")
+    return tuple(prior.values())
 
 
 def bind_stage_observation(controller, poll, epoch):
     """Freeze bounded prior identities, then do all filesystem work on the native worker."""
+    event = None
+    with suppress(Exception):
+        event = controller._lftp_status.native_observation
     try:
-        writers = _capture(controller, epoch)
+        writers = _capture(controller, epoch, event)
         if not writers:
             return poll
         backend = controller._Controller__lftp
     except Exception:
+        if event is not None:
+            with suppress(Exception):
+                event["stage_capture"] = "capture_error"
         return poll
-
-    # The parser's timed context ends when poll() returns. Bind the
-    # optional receipt now, never look up a later poll on the worker.
-    event = None
-    with suppress(Exception):
-        event = controller._lftp_status.native_observation
+    if event is not None:
+        with suppress(Exception):
+            event["stage_capture"] = "bound"
 
     def run():
         result = poll()
         if not result.healthy or not (result.statuses or result.complete):
+            if event is not None:
+                with suppress(Exception):
+                    event["stage_worker"] = "unhealthy" if not result.healthy else "incomplete_empty"
             return result
         checked = []
+        attempted = False
         for writer in writers:
             try:
                 observation = _observe(backend, writer, result.statuses, result.complete)
@@ -238,6 +333,7 @@ def bind_stage_observation(controller, poll, epoch):
             if isinstance(observation, _Stage):
                 checked.append(observation)
             if event is not None and observation is not None:
+                attempted = True
                 with suppress(Exception):
                     if isinstance(observation, _Stage):
                         outcome = ("verified_measured" if all(slot[2] for slot in observation.slots)
@@ -245,28 +341,44 @@ def bind_stage_observation(controller, poll, epoch):
                     else:
                         outcome = observation
                     native_poll.note_stage(event, writer.key, outcome)
+        if event is not None:
+            with suppress(Exception):
+                event["stage_worker"] = "verified" if checked else (
+                    "no_proof" if attempted else "still_listed"
+                )
         return result._replace(staged_display=tuple(checked)) if checked else result
 
     return run
 
 
-def _display_allowed(controller, writer: _Writer, previous: ModelFile, *, retired: bool) -> bool:
+def _display_blocker(controller, writer: _Writer, previous: ModelFile, *, retired: bool) -> str | None:
     key, pair, name = writer.key, writer.pair, writer.name
     pending = controller._pending_completions
     authority = regular_authority(controller, pending)
-    if (not isinstance(controller._Controller__lftp, Lftp)
-            or authority.session != writer.scan_session or authority.refreshing
-            or authority.binding(key, pair) != writer.binding or not isinstance(authority.fences, dict)
-            or authority.fences.get((pair, name)) or (key in pending) != retired
-            or controller._Controller__is_explicitly_stopped(name, pair)
-            or controller._pair_work.reserved(pair)
-            or _session(controller._Controller__lftp) != writer.session):
-        return False
+    if not isinstance(controller._Controller__lftp, Lftp):
+        return "backend_changed"
+    if authority.session != writer.scan_session or authority.refreshing:
+        return "scanner_changed"
+    if authority.binding(key, pair) != writer.binding:
+        return "binding_changed"
+    if not isinstance(authority.fences, dict) or authority.fences.get((pair, name)):
+        return "move_fence"
+    if (key in pending) != retired:
+        return "pending_changed"
+    if controller._Controller__is_explicitly_stopped(name, pair):
+        return "stopped"
+    if controller._pair_work.reserved(pair):
+        return "pair_reserved"
+    if _session(controller._Controller__lftp) != writer.session:
+        return "session_changed"
     if retired:
         record = pending.regular.record(key)
-        if (record is None or record.job != (writer.job, TransferKind.SEGMENTED.value)
-                or not authority.current(record) or pending.regular.has_proof(key)):
-            return False
+        if record is None or record.job != (writer.job, TransferKind.SEGMENTED.value):
+            return "retirement_changed"
+        if not authority.current(record):
+            return "retirement_stale"
+        if pending.regular.has_proof(key):
+            return "scanner_proved"
     # Ignore only this transfer and its own retirement. A real Active
     # proof belongs to the normal placement path, never this preview.
     activity = replace(controller.pair_activity, running=lambda: (controller._Controller__active_extracting_file_names, ()))
@@ -276,10 +388,11 @@ def _display_allowed(controller, writer: _Writer, previous: ModelFile, *, retire
     if (any(map(conflict, busy)) or any(map(conflict, custody.intents))
             or any(map(conflict, custody.children))
             or any(not item or conflict(item) for item in custody.lftp.non_status_file_ids())):
-        return False
+        return "owner_overlap"
     published, job = controller._Controller__model.published_file_with_job_identity(key)
-    return (published is not None and published.state == previous.state == ModelFile.State.DOWNLOADING
-            and (job is None or job == (writer.job, TransferKind.SEGMENTED.value)) and not published.explicitly_stopped)
+    current = (published is not None and published.state == previous.state == ModelFile.State.DOWNLOADING
+               and (job is None or job == (writer.job, TransferKind.SEGMENTED.value)) and not published.explicitly_stopped)
+    return None if current else "publication_changed"
 
 
 def needs_stage_display(state, intake, epoch, model) -> bool:
@@ -299,15 +412,34 @@ def display_rows(update):
     state = getattr(controller, "_lftp_status", None)
     if not isinstance(state, LftpStatusState) or state.adopted is None or not state.adopted.staged_display:
         return
+    adopted = state.adopted
+
+    def note(outcome, key=None):
+        with suppress(Exception):
+            if key is not None:
+                observe_stage_display(controller, adopted, outcome, key)
+            else:
+                for checked in adopted.staged_display:
+                    observe_stage_display(controller, adopted, outcome, checked.writer.key)
+
     receipt = state.origin(rows.epoch)
-    if (receipt is None or update.choice.pair.build is not None
-            or rows.epoch != controller._Controller__progress_publication_epoch
-            or state.retry_active or state.expires_at is None or datetime.now() >= state.expires_at):
+    if receipt is None:
+        note("origin_changed")
+        return
+    if update.choice.pair.build is not None:
+        note("pair_build")
+        return
+    if rows.epoch != controller._Controller__progress_publication_epoch:
+        note("epoch_changed")
+        return
+    if state.retry_active or state.expires_at is None or datetime.now() >= state.expires_at:
+        note("retry_or_expired")
         return
     fresh = rows.intake.accepted_snapshot
     if fresh:
         if (receipt.statuses is not rows.intake.rows or state.latest is None
                 or state.latest.statuses is not receipt.statuses or state.latest.staged_display is not receipt.staged_display):
+            note("fresh_binding_changed")
             return
     else:
         refreshing = rows.intake.source in ("cached_inflight", "inflight_empty") and state.latest is None
@@ -315,15 +447,21 @@ def display_rows(update):
                     and state.latest is receipt)
         if (not (refreshing or standing) or len(rows.intake.rows) != len(receipt.statuses)
                 or any(a is not b for a, b in zip(rows.intake.rows, receipt.statuses))):
+            note("cached_binding_changed")
             return
     builder = update.model_builder
     for stage in receipt.staged_display:
         writer = stage.writer
         key = writer.key
         if (stage.observed_ns > receipt.accepted_ns
-                or time.monotonic_ns() - stage.observed_ns > state.max_age_seconds * 1_000_000_000
-                or key in rows.raw_index or not update.allows(key)
-                or _running_slots(writer, rows.filtered, complete=receipt.complete) != stage.slots):
+                or time.monotonic_ns() - stage.observed_ns > state.max_age_seconds * 1_000_000_000):
+            note("stale_observation", key)
+            continue
+        if key in rows.raw_index or not update.allows(key):
+            note("active_or_excluded", key)
+            continue
+        if _running_slots(writer, rows.filtered, complete=receipt.complete) != stage.slots:
+            note("slots_changed", key)
             continue
         if not receipt.complete:
             omitted = [row for row in receipt.unobserved if row.file_id == key]
@@ -331,16 +469,21 @@ def display_rows(update):
                     or omitted[0].state is not TransferStatus.State.RUNNING
                     or builder.get_lftp_status(key) is not omitted[0]
                     or not any(row is omitted[0] for row in rows.consumed)):
+                note("omission_changed", key)
                 continue
         model, candidate = update.folders.model, update.new_model
         if not model.has_root_file(key) or not candidate.has_root_file(key):
+            note("root_missing", key)
             continue
         old, new = model.get_file(key), candidate.get_file(key)
         if receipt.complete:
             # Require actual retirement by a current native census. A
             # cached turn may maintain an existing view but never start it.
-            if (builder.get_lftp_status(key) is not None
-                    or fresh and update.retired_publication(new, (writer.job, TransferKind.SEGMENTED.value)) is None):
+            if builder.get_lftp_status(key) is not None:
+                note("still_consumed", key)
+                continue
+            if fresh and update.retired_publication(new, (writer.job, TransferKind.SEGMENTED.value)) is None:
+                note("retirement_unverified", key)
                 continue
         remote, local = update.source_roots(new)
         active = update.scan_wave.drain.active
@@ -351,27 +494,41 @@ def display_rows(update):
             and local is None and (active is not None or old.final_move_pending)
             and not new.resume_checkpoint_present
         )
-        if (not fresh and not old.final_move_pending
-                or (not unmeasured_temp and new.state is not ModelFile.State.DOWNLOADING)
+        if not fresh and not old.final_move_pending:
+            note("cached_start", key)
+            continue
+        if ((not unmeasured_temp and new.state is not ModelFile.State.DOWNLOADING)
                 or new.is_dir or new.explicitly_stopped
-                or new.final_move_succeeded or new.final_move_active or old.final_move_succeeded
-                or not new.remote_present or new.remote_size != old.remote_size or remote is None
+                or new.final_move_succeeded or new.final_move_active or old.final_move_succeeded):
+            note("candidate_state", key)
+            continue
+        if (not new.remote_present or new.remote_size != old.remote_size or remote is None
                 or SourceVersion.of(remote) != writer.source
-                or old.remote_modified_timestamp != new.remote_modified_timestamp
-                or local is not None and (local.has_staging_collision or local.scan_incomplete or not local.is_staging)
-                or update.local_source(key, new)[0] == "final"
-                or not builder.has_verified_pending_regular_source(key, stage.leaf)
-                or not _display_allowed(controller, writer, old, retired=receipt.complete)):
+                or old.remote_modified_timestamp != new.remote_modified_timestamp):
+            note("remote_changed", key)
+            continue
+        if ((local is not None and (local.has_staging_collision or local.scan_incomplete or not local.is_staging))
+                or update.local_source(key, new)[0] == "final"):
+            note("local_conflict", key)
+            continue
+        if not builder.has_verified_pending_regular_source(key, stage.leaf):
+            note("source_unverified", key)
+            continue
+        if blocker := _display_blocker(controller, writer, old, retired=receipt.complete):
+            note(blocker, key)
             continue
         custody = builder.active_staging_custody(key)
         if not custody or len(custody) != 1 or custody[0][1][:4] != writer.inode[:4]:
+            note("custody_changed", key)
             continue
         if unmeasured_temp and custody[0][1] != writer.inode:
+            note("temporary_changed", key)
             continue
         if active is not None:
             current = [leaf for leaf in active.files
                        if (leaf.path_pair_id, leaf.name) == (writer.pair, writer.name)]
             if active.failed or len(current) != 1 or current[0].scan_incomplete:
+                note("active_incomplete", key)
                 continue
             # A completed read of this temporary inode can arrive after
             # the worker proved its rename and closure. An overlapping or
@@ -387,10 +544,12 @@ def display_rows(update):
                     unmeasured_temp or custody[0][1][4] != "named_ctime" or current[0].status_sidecar_ready
                     or current[0].timestamp_created != stage.leaf.timestamp_created
                     or SourceVersion.of(current[0]) != writer.source):
+                note("active_conflict", key)
                 continue
         scans = controller._Controller__progressive_local_scan_state
         survey = scans.partial_inventory(writer.pair)
         if survey is not None and survey.gaps.overlaps((writer.name,)):
+            note("local_gap", key)
             continue
         row = new.detached_snapshot()
         fill_model_file(row, remote, stage.leaf, None, remote_has_content=new.remote_has_transferable_content)
@@ -401,4 +560,5 @@ def display_rows(update):
         row.display_size_total = row.display_transferred_size = row.remote_size
         row.downloading_speed = row.eta = None
         row.is_stoppable = False
+        note("offered", key)
         yield key, old, new, row
