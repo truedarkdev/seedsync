@@ -105,6 +105,9 @@ def test_poll_observation(tmp_path, monkeypatch, mode):
 @pytest.mark.parametrize("event", [
     "measured", "counterless", "partial", "held", "replacement", "last", "native", "disabled",
     "broken", "invalid_slots", "no_session", "reset",
+    "precision_truncated", "precision_named", "precision_held", "precision_replaced",
+    "precision_fraction", "precision_second", "precision_short", "precision_ftps", "precision_remote",
+    "precision_new_read", "precision_remote_partial",
 ])
 def test_implicit_stage_handoff(tmp_path, event):
     import os
@@ -146,6 +149,12 @@ def test_implicit_stage_handoff(tmp_path, event):
     context.config.lftp.use_temp_file = True
     context.config.lftp.num_max_parallel_downloads = 2
     assert context.config.lftp.staging_path is None
+    precision = event.startswith("precision_")
+    native = precision or event in ("native", "disabled", "broken")
+    if event == "precision_ftps":
+        context.config.lftp.protocol = "ftps"
+    second = 1_700_000_000_000_000_000
+    source_ns = second + 123_456_789
     enabled = event != "disabled"
     context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: enabled)
     backend = MagicMock(spec=Lftp)
@@ -157,6 +166,8 @@ def test_implicit_stage_handoff(tmp_path, event):
         source = remote / job.name
         source.write_bytes(b"x" * 100)
         os.utime(source, (1700000000,) * 2)
+    if precision:
+        os.utime(remote / a.name, ns=(source_ns, source_ns))
     stage = final / "incomplete"
     target = stage / a.name
     temp = stage / (a.name + Constants.LFTP_TEMP_FILE_SUFFIX)
@@ -169,12 +180,14 @@ def test_implicit_stage_handoff(tmp_path, event):
             "import sys; input(); f=open(sys.argv[1], 'ab'); print('armed'); input(); "
             "sys.argv[3] != 'held' and f.close(); "
             "peer=open(sys.argv[2], 'ab') if sys.argv[3]=='counterless' else None; print('ready'); input()",
-            str(temp), str(peer_temp), event], echo=False, timeout=5)
+            str(temp), str(peer_temp), event.removeprefix("precision_")], echo=False, timeout=5)
         stack.callback(child.close, force=True)
-        if event in ("native", "disabled", "broken"):
-            backend = test_lftp.TestLftp._build_status_poll_test_lftp()
-            backend._Lftp__process = child
-            backend._Lftp__job_status_parser = LftpJobStatusParser()
+        if native:
+            # Exercise the real transport selection and parser with a
+            # local child in place of a connection to a remote server.
+            with patch("lftp.lftp.pexpect.spawn", return_value=child), patch.object(child, "expect"), \
+                    patch.object(Lftp, "_Lftp__setup"):
+                backend = Lftp("host", 22, "user", None, protocol=context.config.lftp.protocol)
             backend._Lftp__run_command = MagicMock(return_value="")
             backend.exit = MagicMock()
         else:
@@ -189,7 +202,7 @@ def test_implicit_stage_handoff(tmp_path, event):
         assert not owner._shutdown.startup_error and owner.path_runtime.error is None
         assert not owner._Controller__explicit_staging_path_configured
         assert owner.path_runtime.paths().staging_paths["one"] == str(stage)
-        if event in ("native", "disabled", "broken"):
+        if native:
             assert backend.writer_session() == (child, 2)
         else:
             assert backend.num_parallel_jobs == 2 and backend.use_temp_file is True
@@ -216,7 +229,7 @@ def test_implicit_stage_handoff(tmp_path, event):
         active, local, sources = owner.path_runtime.capture()._processes()
 
         def poll(rows, complete=True):
-            if event in ("native", "disabled", "broken"):
+            if native:
                 header = [f"[{row.id}] pget -c {remote / row.name} -o {stage}/" for row in rows]
                 lead = "Now executing: " + "\n-".join(h + " -- 2.5 MiB/s" for h in header) + "\n"
                 details = "".join(
@@ -225,12 +238,21 @@ def test_implicit_stage_handoff(tmp_path, event):
                     f"({row.total_transfer_state.percent_local}%) 1K/s eta:1s\n"
                     for h, row in zip(header, rows)
                 )
+                if not complete:
+                    lead = lead.replace("2.5", "2.6")
                 backend._Lftp__run_command.return_value = frames.PREFIX + lead + details if rows else ""
             else:
                 backend._status_with_private_census.return_value = (rows, True, complete)
             owner._lftp_status.refresh_at()
             assert owner._get_lftp_status_snapshot() is None
             result = owner._Controller__lftp_owner.status_future.result(timeout=3)
+            if event == "precision_new_read" and result.staged_display:
+                os.utime(target, ns=(second + 1, second + 1))
+                active._ScannerProcess__run_inline_scan()
+            if event.startswith("precision_remote") and result.staged_display:
+                changed = source_ns + 1
+                os.utime(remote / a.name, ns=(changed, changed))
+                sources._ScannerProcess__run_inline_scan()
             if event == "reset" and result.staged_display:
                 target.rename(temp)
                 sidecar.write_text("size=100\n0.pos=20\n")
@@ -263,6 +285,19 @@ def test_implicit_stage_handoff(tmp_path, event):
         sidecar.unlink(missing_ok=True)
         temp.rename(target)
         assert target.stat().st_ino == witness[1]
+        if precision:
+            root = owner._Controller__model_builder.get_remote_source_root(a.file_id)
+            assert root.mtime_ns == source_ns
+            if event == "precision_short":
+                target.write_bytes(b"x" * 99)
+            if event == "precision_replaced":
+                target.rename(tmp_path / "old")
+                shutil.copy2(remote / a.name, target)
+            stamp = {"precision_fraction": second + 1, "precision_second": second + 1_000_000_000}.get(event, second)
+            os.utime(target, ns=(stamp, stamp))
+            assert target.stat().st_mtime_ns == stamp
+            if event == "precision_named":
+                active._ScannerProcess__run_inline_scan()
         if event == "replacement":
             target.rename(tmp_path / "previous")
             shutil.copy2(remote / a.name, target)
@@ -276,7 +311,10 @@ def test_implicit_stage_handoff(tmp_path, event):
             backend.writer_session.return_value = child, None
         if event == "no_session":
             backend.writer_session.side_effect = RuntimeError
-        result = poll([] if event == "last" else [c, d], complete=event != "partial")
+        # A partial listing retains the running owner while a fresh named
+        # Active read must still agree exactly with the worker's Stage.
+        complete = event not in ("partial", "precision_named", "precision_new_read", "precision_remote_partial")
+        result = poll([] if event == "last" else [c, d], complete=complete)
         if event != "last":
             assert _record(owner, d.file_id)["view"]["status"] == "downloading"
         response = client.get(endpoint).json
@@ -303,24 +341,34 @@ def test_implicit_stage_handoff(tmp_path, event):
             return
         assert event_row["stage_capture"] == "bound"
         assert {"completion_correlation": correlation, "outcome": "captured"} in event_row["stage_candidates"]
-        assert event_row["complete"] == (event != "partial")
+        assert event_row["complete"] == complete
         assert event_row["accepted_ns"] == str(owner._lftp_status.adopted.accepted_ns)
-        assert (a.file_id in owner._pending_completions) == (event != "partial")
+        assert (a.file_id in owner._pending_completions) == complete
         assert not owner._pending_completions.regular.has_proof(a.file_id)
         check, = event_row["stage_checks"]
         assert check["completion_correlation"] == "completion:" + opaque_trace_correlation(a.file_id)
         assert int(event_row["end_ns"]) <= int(check["checked_ns"]) <= int(event_row["accepted_ns"])
-        if event in ("held", "replacement"):
+        if event in ("precision_fraction", "precision_second", "precision_short", "precision_ftps"):
+            assert check["outcome"] == "source_changed" and not result.staged_display
+            assert row["view"]["status"] != "moving"
+            return
+        if event in ("held", "replacement", "precision_held", "precision_replaced"):
             assert event_row["stage_worker"] == "no_proof"
-            assert check["outcome"] == ("still_open" if event == "held" else "stage_unverified")
+            assert check["outcome"] == ("still_open" if event.endswith("held") else "stage_unverified")
             assert not result.staged_display and row["view"]["status"] != "moving"
             return
-        assert event_row["stage_worker"] == "verified"
+        assert event_row["stage_worker"] == "verified", check["outcome"]
         display, = section["stage_display"]
         assert display["completion_correlation"] == correlation and display["accepted_ns"] == event_row["accepted_ns"]
         assert int(display["checked_ns"]) >= int(event_row["accepted_ns"])
         assert set(display) == {"completion_correlation", "outcome", "accepted_ns", "checked_ns"}
-        if event == "reset":
+        if event.startswith("precision_remote"):
+            assert owner._Controller__model_builder.get_remote_source_root(a.file_id).mtime_ns == source_ns + 1
+            assert result.staged_display[0].writer.source.modified == source_ns
+            assert display["outcome"] == ("candidate_state" if complete else "omission_changed")
+            assert row["view"]["status"] != "moving"
+            return
+        if event in ("reset", "precision_new_read"):
             assert display["outcome"] == "active_conflict" and row["view"]["status"] != "moving"
             return
         assert display["outcome"] == "offered" and target.exists()
@@ -329,6 +377,13 @@ def test_implicit_stage_handoff(tmp_path, event):
         assert versions[0][2].summary.project().visible_state == "moving"
         if event != "last":
             assert versions[0][0] < successor[0][0]
+        if event == "precision_truncated":
+            assert row["transferred_size"] == 95 and row["view"]["percent"] == 100
+            assert not (final / a.name).exists()
+            active._ScannerProcess__run_inline_scan()
+            poll([c, d])
+            assert (final / a.name).read_bytes() == (remote / a.name).read_bytes()
+            assert not target.exists() and _record(owner, a.file_id)["view"]["status"] == "downloaded"
         if event == "native":
             assert str(tmp_path) not in json.dumps(section)
             for _ in range(130):

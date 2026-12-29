@@ -3227,6 +3227,11 @@ class Lftp:
         self.__set(Lftp.__SET_NUM_PARALLEL_JOBS, str(num_parallel_jobs))
         self.__applied_slots = num_parallel_jobs
 
+    @property
+    def uses_sftp(self) -> bool:
+        """Read the protocol selected when this process was created."""
+        return self.__protocol == "sftp"
+
     def writer_session(self):
         """Return the exact terminal owner and applied limit without issuing a command."""
         return self.__process, self.__applied_slots

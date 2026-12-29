@@ -130,6 +130,18 @@ def _running_slots(writer: _Writer, rows, *, complete: bool) -> frozenset[tuple[
     return frozenset(jobs.values())
 
 
+def _matches_stage(backend: Lftp, source: SourceVersion, leaf: SystemFile) -> bool:
+    staged = SourceVersion.of(leaf)
+    if staged == source:
+        return True
+    # SFTP can drop the fractional part when setting the destination
+    # mtime. Permit exactly that conversion on the staged copy only.
+    if backend.uses_sftp is not True or type(source.modified) is not int or type(staged.modified) is not int:
+        return False
+    second = source.modified - source.modified % 1_000_000_000
+    return staged == source._replace(modified=second)
+
+
 def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | str | None:
     slots = _running_slots(writer, rows, complete=complete)
     if slots is None:
@@ -146,7 +158,7 @@ def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | str | N
     leaf = proof["root"]
     required = tuple(os.path.join(stage, name + Constants.LFTP_TEMP_FILE_SUFFIX)
                      for _, name, measured in slots if not measured)
-    if SourceVersion.of(leaf) != writer.source:
+    if not _matches_stage(backend, writer.source, leaf):
         return "source_changed"
     refusal = _writer_refusal(backend.writer_session()[0], writer.inode, required)
     if refusal is not None:
@@ -543,7 +555,7 @@ def display_rows(update):
             if not earlier_temp and (
                     unmeasured_temp or custody[0][1][4] != "named_ctime" or current[0].status_sidecar_ready
                     or current[0].timestamp_created != stage.leaf.timestamp_created
-                    or SourceVersion.of(current[0]) != writer.source):
+                    or SourceVersion.of(current[0]) != SourceVersion.of(stage.leaf)):
                 note("active_conflict", key)
                 continue
         scans = controller._Controller__progressive_local_scan_state
