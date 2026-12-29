@@ -9,7 +9,7 @@ from functools import cached_property
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
-from model.transfer import TransferStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 from system import SystemFile
 
@@ -190,6 +190,40 @@ class ProgressPublication:
             return None
         raw = {row.file_id: counters.raw[row.file_id] for row in selected}
         return CounterPoll(True, selected, raw, len(selected), counters.malformed)
+
+    def publish_rebuilding_files(self, builder: ModelBuilder, rows: Sequence[TransferStatus],
+                                 continues: Callable[[TransferStatus], bool]) -> None:
+        """Publish the new counters only. The already selected full render still runs."""
+        poll = self._poll
+        if (self.direct.outcome != "poll_gate" or not poll.intake.fresh_healthy or not rows
+                or len(rows) != len(poll.raw) or len(rows) != len(poll.intake.rows)
+                or poll.state.retry_active or not self._current()):
+            return
+        receipt = poll.state.origin(poll.epoch)
+        if (receipt is None or receipt is not poll.state.latest or receipt.statuses is not poll.intake.rows
+                or not receipt.complete or receipt.unobserved or receipt.exits
+                or poll.state.expires_at is None or datetime.now() >= poll.state.expires_at
+                or poll.state.healthy_lease != (poll.state.expires_at, poll.epoch)):
+            return
+        membership = receipt.membership_states(poll.intake.rows, poll.epoch)
+        if membership is None or any(state is None for state in membership):
+            return
+        previous = status_rows_by_file_id(poll.prior)
+        selected = []
+        for row in rows:
+            key = row.file_id
+            if (row.type is not TransferKind.SEGMENTED or self.statuses.get(key) is not row
+                    or key in self._pending or len(previous.get(key, ())) != 1 or not continues(row)):
+                continue
+            prior, job = self._model.published_file_with_job_identity(key)
+            if (prior is not None and (job is None or job == (row.id, row.type.value))
+                    and builder.continuing_regular_counter(row, previous[key][0], prior)):
+                selected.append(row)
+        if selected:
+            raw = {row.file_id: poll.raw[row.file_id] for row in selected}
+            self.direct.publish(self._model, builder, CounterPoll(True, selected, raw, len(selected), set()),
+                                known=self._contains, stopped=self._authority.stopped, current=self._current,
+                                lifecycle=self._authority.root_epoch, before_rebuild=True)
 
     @cached_property
     def _mirror_ownership_index(self) -> dict[str, JobIdentity]:

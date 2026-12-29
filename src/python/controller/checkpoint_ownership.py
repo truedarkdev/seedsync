@@ -109,6 +109,16 @@ class CheckpointOwnership:
             self._committed = self._pending
         self._pending = None
 
+    def continues(self, scope: CheckpointScope, row: TransferStatus) -> bool:
+        """Check the last committed owner without refreshing its lifetime."""
+        key = row.file_id
+        previous = self._committed.get(key)
+        if (previous is None or key in self.rechecks or key in scope.markers or not scope.current()
+                or scope.retry or previous.expiry <= scope.now):
+            return False
+        owner = scope.owner(row)
+        return owner is not None and previous == replace(owner, expiry=previous.expiry)
+
     def carry_queue_peers(self, target: ModelFile, model: Model, roots: PlacementPaths,
                           scope: CheckpointScope, rows: Sequence[TransferStatus], previous_epoch: int) -> None:
         """A disjoint Queue retires the poll, not the peer's need for a checkpoint scan."""

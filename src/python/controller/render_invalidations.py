@@ -356,6 +356,19 @@ class RenderInvalidations:
         return MODEL_BUILDER_INVALIDATION_ACTIVE_FILES in self.reasons and \
             self.only_live_progress()
 
+    def regular_rebuild(self, key: str) -> bool:
+        """A disjoint scan or explicit request remains due after the read."""
+        return (key in self.status_touched and key not in self.status_regressed
+                and key not in self.structural_blocked_active
+                and not self.only_active_inputs()
+                and self.reasons.issubset({
+                    MODEL_BUILDER_INVALIDATION_EXPLICIT, MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
+                    MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, MODEL_BUILDER_INVALIDATION_LOCAL_FILES,
+                    MODEL_BUILDER_INVALIDATION_REMOTE_FILES, MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
+                })
+                and all(ids is not None and key not in ids for reason, ids in self.tokens.values()
+                        if reason == MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES))
+
     def only_active_inputs(self) -> bool:
         """Whether live transfer inputs are the only outstanding invalidation.
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import time
 from typing import TYPE_CHECKING
 
-from model.transfer import TransferStatus
+from model.transfer import TransferKind, TransferStatus
 from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 
 from .active_progress_publication import (
@@ -38,7 +38,8 @@ def _verified_rebuild_rows(
                 or type(raw.percent_local) is not int
                 or not prior.download_progress <= overlay.download_progress < 100):
             continue
-        if row.path_pair_id in unknown or raw.percent_local < prior.download_progress:
+        if (row.type is TransferKind.SEGMENTED or row.path_pair_id in unknown
+                or raw.percent_local < prior.download_progress):
             # LFTP truncates fractions. A whole-root projection can round the
             # very same bytes up, without adding any local scan credit.
             if raw.size_local is None or overlay.transferred_size != raw.size_local:

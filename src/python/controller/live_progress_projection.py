@@ -3,11 +3,11 @@
 from collections.abc import Callable, Mapping, Set
 from typing import NamedTuple
 
-from model.transfer import TransferStatus
-from model import ActiveProgressOverlay, ModelError
+from model.transfer import TransferKind, TransferStatus
+from model import ActiveProgressOverlay, ModelError, ModelFile
 from system import SystemFile
 
-from .retained_transfer_progress import _TransferState, normalize_download_progress
+from .retained_transfer_progress import _RecentLiveTransferSnapshot, _TransferState, SourceVersion, normalize_download_progress
 from .transfer_retention import StopSource, read_transfer_state
 
 
@@ -51,6 +51,39 @@ class LiveProgressSources:
                 self._is_stopped(file_id, remote, local, status):
             return None
         return LiveRoot(status, remote, local)
+
+    def continues(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile,
+                  stage: SystemFile | None, recent: _RecentLiveTransferSnapshot | None) -> bool:
+        """Only a measured, continuing whole-file PGET can precede a structural change."""
+        key, raw = row.file_id, row.total_transfer_state
+        remote = self._remote(key)
+        local = self._local(key)
+        if (row.type is not TransferKind.SEGMENTED or not row.path_pair_id or not row.name or "/" in row.name
+                or prior.type != row.type or prior.state != TransferStatus.State.RUNNING or prior.id != row.id
+                or prior.remote_path != row.remote_path or prior.local_path != row.local_path
+                or not row.local_path or not row.remote_path or self.running_root(key) is None
+                or recent is None or recent.root_file_id != key or recent.measurement is not prior.total_transfer_state
+                or (recent.lftp_job_id, recent.lftp_job_type) != (row.id, row.type.value)
+                or remote is None or remote.is_dir or remote.scan_incomplete or remote.name_lossy
+                or recent.source is None or recent.source.modified is None or recent.source != SourceVersion.of(remote)
+                or (local is not None and (not local.is_staging or local.has_staging_collision or local.scan_incomplete))
+                or stage is None or stage.is_dir or stage.name_lossy or stage.scan_incomplete or stage.has_staging_collision
+                or (stage.name, stage.path_pair_id) != (row.name, row.path_pair_id)
+                or not stage.is_staging or not stage.status_sidecar_ready or stage.status_sidecar_coverage is None):
+            return False
+        progress, total = stage.status_sidecar_coverage
+        return (shown.file_id == key and not shown.is_dir and shown.state == ModelFile.State.DOWNLOADING
+                and shown.is_stoppable and not shown.explicitly_stopped and shown.remote_present
+                and not shown.complete_local_coverage and not shown.final_move_pending
+                and not shown.final_move_active and not shown.final_move_succeeded
+                and shown.remote_modified_timestamp == remote.timestamp_modified
+                and type(total) is int and type(progress) is int
+                and total == remote.size == shown.remote_size == raw.size_remote == prior.total_transfer_state.size_remote
+                and type(raw.size_local) is int and type(shown.transferred_size) is int
+                and recent.size_local == shown.transferred_size == prior.total_transfer_state.size_local
+                and 0 < shown.transferred_size < raw.size_local < total and 0 < progress <= raw.size_local
+                and type(raw.percent_local) is int and 0 < raw.percent_local < 100
+                and raw.percent_local == raw.size_local * 100 // total)
 
     def project(self, root_ids: Set[str], project_running: RunningProjection,
                 display_safe: Callable[[str], bool] | None, *,

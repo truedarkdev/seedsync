@@ -2030,6 +2030,13 @@ class ModelBuilder:
     def has_only_pending_active_transfer_delta(self) -> bool:
         return self.__invalidations.only_active_inputs()
 
+    def continuing_regular_counter(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile) -> bool:
+        key = row.file_id
+        return (self.__lftp_statuses.get(key) is row and self.__invalidations.regular_rebuild(key)
+                and self.__active_transfer_delta_global_state_is_safe({key})
+                and self.__live_progress_sources().continues(row, prior, shown, self.__pget_local_source(key, key),
+                                                             self.__transfer_retention.recent.get(key)))
+
     @property
     def __pending_invalidation_tokens(self) -> dict[int, tuple[str, frozenset[str] | None]]:
         return self.__invalidations.tokens

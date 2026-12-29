@@ -144,6 +144,7 @@ from .source_update import adopt_sources
 from .render_choice import RebuildEvidence, select_render
 
 from .render_choice import RenderChoice
+from .build_route import BuildRoute
 from .candidate_publication import CandidatePublication, PublicationRetry, clear_floor
 from .retirement_history import RetirementHistory
 from .omitted_stage import needs_stage_display
@@ -2318,6 +2319,15 @@ class ModelUpdater:
         self._observe_choice(choice, transfer, tracing)
         candidate = None
         if choice.route.required:
+            if (choice.route is BuildRoute.FULL and not choice.delta.applied and not choice.roots.applied
+                    and isinstance(model_builder, ModelBuilder) and transfer.rows.intake.fresh_healthy
+                    and not controller._Controller__malformed_status_only_file_ids
+                    and not getattr(controller, "_Controller__pending_queues", None)
+                    and getattr(getattr(controller, "_path_pair_refresh", None), "requested", None) is False):
+                transfer.progress.publish_rebuilding_files(
+                    model_builder, transfer.rows.consumed,
+                    lambda row: self._checkpoint_ownership.continues(_checkpoint_scope(controller), row),
+                )
             candidate = CandidatePublication.render(
                 folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
                 self.__retirement_history,
