@@ -179,6 +179,32 @@ def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | str | N
     return _Stage(replace(writer, named=identity), leaf, observed_ns, slots)
 
 
+def _published_probe_matches(controller, writer: _Writer, state, epoch: int) -> bool:
+    """A completed, unread Active probe can make a preview recheck redundant.
+
+    Never adopt or publish this peek. The normal scan drain must still validate
+    and consume the evidence before it can affect placement or the model.
+    """
+    try:
+        expiry = state.expires_at
+        if (writer.named is None or expiry is None or datetime.now() >= expiry
+                or state.healthy_lease != (expiry, epoch)):
+            return False
+        pending = controller._pending_completions
+        authority = regular_authority(controller, pending)
+        if authority.session != writer.scan_session or authority.binding(writer.key, writer.pair) != writer.binding:
+            return False
+        proof = pending.regular.presentation_probe(writer.key, authority, controller._Controller__active_scan_process)
+        if proof is None or proof["source_identity"] != writer.named:
+            return False
+        builder = controller._Controller__model_builder
+        remote = builder.get_remote_source_root(writer.key)
+        return (remote is not None and SourceVersion.of(remote) == writer.source
+                and builder.has_verified_pending_regular_source(writer.key, proof["root"]) is True)
+    except Exception:
+        return False
+
+
 def _capture(controller, epoch, event):
     """Observe existing guard results without asking a second time for authority."""
     def skip(reason):
@@ -247,6 +273,9 @@ def _capture(controller, epoch, event):
                 continue
             if pending.regular.has_proof(writer.key):
                 note(writer.key, "scanner_proved")
+                continue
+            if _published_probe_matches(controller, writer, state, epoch):
+                note(writer.key, "scanner_published")
                 continue
         prior[writer.key] = writer
         note(writer.key, "recheck")

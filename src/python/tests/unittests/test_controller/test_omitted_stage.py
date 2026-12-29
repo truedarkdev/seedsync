@@ -37,6 +37,10 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _con
     "complete_after_omission", "complete_later_reset", "complete_overlay", "complete_sibling",
     "complete_partial_rebuild", "complete_partial_replace", "complete_partial_new_job",
     "complete_then_partial", "complete_process_changed", "complete_stale", "complete_invalid_census",
+    "complete_probe_ready", "complete_probe_late", "complete_probe_partial", "complete_probe_expired",
+    "complete_probe_other_job", "complete_probe_replaced", "complete_probe_session", "complete_probe_error",
+    "complete_probe_disabled", "complete_probe_broken", "complete_probe_other_pair", "complete_probe_generation",
+    "complete_probe_reset", "complete_probe_replacement",
 ])
 def test_native_omission_needs_verified_closed_stage(tmp_path, case):
     complete_poll = case.startswith("complete_")
@@ -307,6 +311,81 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 state.begin_poll(asynchronous=True)
                 _turn(owner)
             assert _record(owner, key)["view"]["status"] == "moving"
+            if case.startswith("probe_"):
+                from controller import omitted_stage
+                from controller.automatic_placement import regular_authority
+
+                process = owner._Controller__active_scan_process
+                authority = regular_authority(owner, owner._pending_completions)
+                previous, = state.adopted.staged_display
+                late = case == "probe_late"
+                if not late:
+                    process._ScannerProcess__run_inline_scan()
+                    proof = pending.presentation_probe(key, authority, process)
+                    assert proof and proof["source_identity"] == previous.writer.named
+                assert not pending.has_proof(key) and stage.exists()
+                if case == "probe_expired":
+                    state.expires_at = datetime.min
+                if case in ("probe_reset", "probe_replacement"):
+                    stage.rename(temp)
+                    if case == "probe_reset":
+                        checkpoint.write_text("size=100\n0.pos=20\n")
+                    else:
+                        temp.rename(tmp_path / "retained")
+                        stage.write_bytes(b"y" * 100)
+                if case == "probe_session":
+                    missing = process.published_regular_probe(key, "prior-session")
+                    assert missing is None
+                    stack.enter_context(patch.object(process, "published_regular_probe", return_value=missing))
+                if case in ("probe_other_job", "probe_replaced", "probe_generation", "probe_other_pair"):
+                    generation, raw = process.published_regular_probe(key, authority.session)
+                    altered = dict(raw)
+                    if case == "probe_other_job":
+                        altered["job"] = (999, "pget")
+                    elif case == "probe_other_pair":
+                        altered["pair_id"] = "two"
+                    elif case == "probe_generation":
+                        generation = 0
+                    else:
+                        altered["source_identity"] = (*raw["source_identity"][:-1], -1)
+                    stack.enter_context(patch.object(process, "published_regular_probe", return_value=(generation, altered)))
+                if case == "probe_error":
+                    stack.enter_context(patch.object(process, "published_regular_probe", side_effect=OSError))
+                diagnostics = PerformanceDiagnosticsCollector(lambda: case != "probe_disabled")
+                owner._Controller__context.performance_diagnostics = diagnostics
+                owner.peer_observations = PeerObservations()
+                generation = diagnostics.duration_generation()
+                if case == "probe_broken":
+                    stack.enter_context(patch.object(native_poll, "note_candidate", side_effect=RuntimeError))
+                complete = case != "probe_partial"
+                skip = case in ("probe_ready", "probe_partial", "probe_disabled", "probe_broken",
+                                "probe_reset", "probe_replacement")
+                with patch.object(omitted_stage, "_probe_pending_regular",
+                                  wraps=omitted_stage._probe_pending_regular) as check:
+                    result = publish([a, _running(3, 18)], complete, active_scan=late)
+                assert check.call_count == int(not skip)
+                assert bool(result.staged_display) is (not skip)
+                assert _record(owner, c.file_id)["transferred_size"] == 18
+                if case in ("probe_reset", "probe_replacement"):
+                    # The peek must not grant placement after physical custody changes.
+                    assert key in owner._pending_completions and not (tmp_path / "final/one" / b.name).exists()
+                    assert key not in owner._Controller__persist.final_move_succeeded_file_names
+                    if case == "probe_reset":
+                        assert temp.exists() and checkpoint.exists() and not stage.exists()
+                    else:
+                        assert stage.read_bytes() == b"y" * 100
+                    return
+                if case == "probe_ready":
+                    poll, = owner.peer_observations.snapshot(generation)["native_polls"]
+                    assert {"completion_correlation": "completion:" + opaque_trace_correlation(key),
+                            "outcome": "scanner_published"} in poll["stage_candidates"]
+                if not complete:
+                    assert key in owner._pending_completions and stage.exists()
+                    assert _record(owner, key)["view"]["status"] == "moving"
+                    publish(peers, True, active_scan=False)
+                assert key not in owner._pending_completions and not stage.exists()
+                assert (tmp_path / "final/one" / b.name).read_bytes() == source.read_bytes()
+                return
             if case.startswith("partial_"):
                 if case == "partial_replace":
                     stage.rename(stage.with_suffix(".old"))
