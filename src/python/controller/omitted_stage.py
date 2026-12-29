@@ -20,6 +20,7 @@ from system import SystemFile, SystemScanner
 from .automatic_placement import move_publication_binding, regular_authority
 from .lftp_status_intake import LftpStatusState
 from .model_row_projection import fill_model_file
+from .path_pair_runtime import staging_path
 from .placement_commands import ScopedOwnerOverlap, retry_paths_overlap
 from .placement_completion import MoveBinding
 from .retained_transfer_progress import SourceVersion
@@ -159,7 +160,7 @@ def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | str | N
 
 def _capture(controller, epoch):
     backend = controller._Controller__lftp
-    if not isinstance(backend, Lftp) or not controller._Controller__explicit_staging_path_configured:
+    if not isinstance(backend, Lftp):
         return ()
     receipt = controller._lftp_status.origin(epoch)
     if (receipt is None or controller._path_pair_refresh.requested or controller._lftp_status.retry_active
@@ -197,6 +198,11 @@ def _capture(controller, epoch):
             continue
         binding = move_publication_binding(controller, key, pair)
         if type(binding.lifecycle_epoch) is not int or not binding.final_root or not binding.staging_root:
+            continue
+        # With no shared override each enabled pair still owns a
+        # dedicated Stage. Require its exact runtime-resolved default.
+        if (not controller._Controller__explicit_staging_path_configured
+                and binding.staging_root != staging_path(binding.final_root)):
             continue
         prior[key] = _Writer(key, pair, status.name, status.id, binding, SourceVersion.of(remote),
                              custody[0][1], session, controller._Controller__active_scan_process.session_token)
