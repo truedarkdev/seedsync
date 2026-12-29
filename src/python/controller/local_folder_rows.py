@@ -22,6 +22,26 @@ def _snapshot(source: SystemFile) -> SystemFile:
     return source.copy(children=[_snapshot(child) for child in source.iter_children()], aggregate_size=source.size)
 
 
+def _passive_tree(root: SystemFile) -> bool:
+    """Reject gaps even in extra Local branches outside the Remote coverage walk."""
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if (node.scan_incomplete or node.name_lossy or node.is_staging or node.has_staging_origin
+                or node.has_staging_collision or node.status_sidecar_ready or node.status_sidecar_coverage is not None):
+            return False
+        if node.has_children:
+            pending.extend(node.iter_children())
+    return True
+
+
+class _Refresh(NamedTuple):
+    session: str
+    generation: int
+    scope: _LocalScanScope | None
+    remote_ready: bool
+
+
 class LocalInput(NamedTuple):
     source: SystemFile
     downloaded: bool
@@ -29,7 +49,7 @@ class LocalInput(NamedTuple):
     timestamp: float | None
     remote: SystemFile | None
     scoped: bool
-    refresh: tuple[str, int, _LocalScanScope | None] | None
+    refresh: _Refresh | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,11 +128,19 @@ class LocalRender:
                 return None
             if prior is None or prior.inputs.scoped or prior.inputs.refresh is not None:
                 authority = self._authority
-                if authority is None or local.path_pair_id not in authority[2]:
+                if authority is None:
                     return None
-                scoped = remote is not None and selected_local_source_current(self._sources, key, local, authority)
+                remote_ready = local.path_pair_id in authority[2]
+                scope = authority[3].get(local.path_pair_id)
+                # An unfinished Remote refresh cannot establish presence or
+                # absence. Keep the existing paired projection private to this
+                # cut, distinct even from a ready pair without a Local token.
+                if not remote_ready and (remote is None or not authority[1] or scope is not None):
+                    return None
+                scoped = (remote_ready and remote is not None
+                          and selected_local_source_current(self._sources, key, local, authority))
                 if not scoped:
-                    refresh = (authority[0], authority[1], authority[3].get(local.path_pair_id))
+                    refresh = _Refresh(authority[0], authority[1], scope, remote_ready)
         if remote is not None and (
                 not remote.is_dir or remote.path_pair_id != local.path_pair_id
                 or remote.scan_incomplete or local.scan_incomplete or facts.published is not None):
@@ -200,6 +228,9 @@ class LocalRender:
         if inputs.remote is not None and (
                 not result.row.complete_local_coverage or result.row.state != ModelFile.State.DOWNLOADED):
             return
+        if inputs.refresh is not None and not inputs.refresh.remote_ready:
+            if inputs.remote is None or not _passive_tree(inputs.source) or not _passive_tree(inputs.remote):
+                return
         ids = frozenset(result.seen_file_ids)
         if ids and ids.isdisjoint(self._changing):
             markers = self._markers(ids)
