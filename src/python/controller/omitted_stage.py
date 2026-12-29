@@ -89,17 +89,25 @@ def _writer_refusal(process, inode: tuple, required: tuple[str, ...] = ()) -> st
     before = descriptors()
     if not before:
         return "descriptors_unknown"
+    relevant = {inode[:2], *expected.values()}
     for fd in before:
+        # Every descriptor must be identifiable. Only the retiring file
+        # and required peers need an access-mode read. Opening fdinfo for
+        # unrelated files can delay the entire poll during a model build.
+        path = f"{directory}/{fd}"
+        opened = os.stat(path)
+        identity = opened.st_dev, opened.st_ino
+        if not stat.S_ISREG(opened.st_mode) or identity not in relevant:
+            continue
         with open(f"/proc/{pid}/fdinfo/{fd}", "rb") as stream:
             flags, = (int(line.split()[1], 8) for line in stream.read(4096).splitlines()
                       if line.startswith(b"flags:"))
+        if not os.path.samestat(opened, os.stat(path)):
+            return "descriptors_unknown"
         if flags & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR):
-            opened = os.stat(f"{directory}/{fd}")
-            if stat.S_ISREG(opened.st_mode):
-                identity = opened.st_dev, opened.st_ino
-                if identity == inode[:2]:
-                    return "still_open"
-                writable.add(identity)
+            if identity == inode[:2]:
+                return "still_open"
+            writable.add(identity)
     if before != descriptors() or process.pid != pid or process.isalive() is not True:
         return "descriptors_unknown"
     for path, value in expected.items():
