@@ -358,6 +358,65 @@ def test_bulk_fallback_records_its_own_cost_without_changing_delivery(enabled):
         collector.close(timeout=3)
 
 
+@pytest.mark.parametrize("change", ["full", "drained", "unknown", "policy"])
+def test_saturated_publications_only_encode_reachable_keys(change):
+    from controller import render_diagnostics
+
+    collector = BreadcrumbTraceCollector(lambda: True, max_entries=8)
+    emitter = collector.create_emitter()
+    accepted = []
+    original = emitter.record_observation
+
+    def observe(stamp, source, message, details, metadata):
+        result = original(stamp, source, message, details, metadata)
+        if result == "enqueued" and "index" in details:
+            accepted.append(details["index"])
+        return result
+
+    trace = ModelRenderTrace(getLogger(__name__))
+    trace.set_emitter(emitter)
+    try:
+        for i in range(8):
+            assert emitter.record("model_builder", "model_candidate", {"seed": i}) == "enqueued"
+        emitter.record_observation = observe
+        lane = collector._BreadcrumbTraceCollector__normal_external_records
+        full = lane.full
+        probes = []
+
+        def pressure():
+            probes.append(True)
+            if len(probes) == 4:
+                if change == "drained":
+                    collector.snapshot()
+                elif change == "unknown":
+                    raise OSError("no pressure reading")
+                elif change == "policy":
+                    collector.apply_policy({"rules": {"lifecycle.persist": "off"}})
+            return full()
+
+        with patch.object(lane, "full", side_effect=pressure), patch.object(
+            render_diagnostics, "coalesce_key", wraps=render_diagnostics.coalesce_key,
+        ) as encode, render_observations():
+            for i in range(128):
+                trace.persist_file("model_candidate", f"subject-{i}", {"index": i})
+                if i == 63:
+                    record_render(emitter, "model_candidate", {"critical": True}, level="error")
+        health = collector.performance_diagnostic_health_snapshot()["ingress"]
+        expected = {"full": 128, "drained": 120, "unknown": 128, "policy": 4}[change]
+        assert health["normal_queue_full"] == health["normal_rejected"] == expected
+        assert health["critical_rejected"] == 0
+        assert collector.ingress_snapshot()["critical_pending"] == 1
+        if change != "policy":
+            assert encode.call_count < 20
+        # Inspect actual ingress. The two retention lanes drain independently
+        # and a later critical entry can displace an accepted normal entry.
+        assert accepted == (list(range(3, 11)) if change == "drained" else [])
+        collector.close(timeout=3)
+        assert collector.ingress_snapshot()["shutdown_leftovers"] == 0
+    finally:
+        collector.close(timeout=3)
+
+
 def test_turn_overflow_reuses_the_sender_and_preserves_every_record():
     from threading import Event
     from controller.render_diagnostics import RenderDelivery

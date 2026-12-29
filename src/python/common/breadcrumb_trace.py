@@ -2185,6 +2185,31 @@ class BreadcrumbTraceEmitter:
         except (TypeError, ValueError, UnicodeError, json.JSONDecodeError):
             return None
 
+    def reject_full_render_prefix(self, gates: list[tuple[str, str]]) -> int:
+        """Share admission and accounting only for confirmed normal-lane losses."""
+        if self.__ingress_inflight_count is None or not gates or len(gates) > 64:
+            return 0
+        admitted, _ = self.__begin_ingress_token()
+        if not admitted:
+            return 0
+        rejected = 0
+        try:
+            for category, level in gates:
+                # The reader can free a slot or the policy can change between
+                # records. Never extrapolate pressure from a previous check.
+                if (not self.__ingress_state_is_open() or not self.is_effectively_enabled(category, level)
+                        or self.__record_queue.full() is not True):
+                    break
+                rejected += 1
+        except Exception:
+            # Unknown pressure leaves the unconfirmed suffix on ordinary ingress.
+            pass
+        finally:
+            if rejected:
+                self.__reject(False, full=True, count=rejected)
+            self.__end_ingress_token()
+        return rejected
+
     def reject_render_overflow(self, category: str, level: str, count: int) -> int:
         """Account for normal observations declined before the process queue."""
         if count <= 0 or not self.__begin_rejection_token():

@@ -52,8 +52,38 @@ def defer_publication(emitter: BreadcrumbTraceEmitter | None, event: str, file_i
     return True
 
 
+def _full_prefix(records: list[_Record], start: int) -> int:
+    """Keep critical and progress records on their own admission paths."""
+    emitter = records[start].emitter
+    gates = []
+    for event in records[start:start + 64]:
+        meta = event.metadata
+        if (event.emitter is not emitter or "_root_progress" in meta
+                or is_critical_breadcrumb("model_builder", event.message, event.details, meta)):
+            break
+        gates.append((meta.get("category", "model_builder"), meta.get("level", "info")))
+    return emitter.reject_full_render_prefix(gates) if gates else 0
+
+
 def _send(records: list[_Record]) -> None:
-    for event in records:
+    dropped = False
+    index = 0
+    retry = 0
+    while index < len(records):
+        if dropped and index >= retry:
+            # A policy refusal may also report "dropped". Bound speculative
+            # work when there is no confirmed pressure.
+            retry = index + 64
+            with suppress(Exception):
+                rejected = _full_prefix(records, index)
+                if rejected:
+                    index += rejected
+                    retry = index
+                    if index == len(records):
+                        break
+        event = records[index]
+        index += 1
+        dropped = False
         with suppress(Exception):
             if event.publication:
                 details = cast(dict[str, object], event.details)
@@ -62,9 +92,11 @@ def _send(records: list[_Record]) -> None:
                 event.metadata["_coalesce_key"] = coalesce_key(
                     event.message, event.metadata["stage"], event.metadata["corr_id"], semantic,
                 )
-            event.emitter.record_observation(
+            dropped = event.emitter.record_observation(
                 event.observed_ns, "model_builder", event.message, event.details, event.metadata,
-            )
+            ) == "dropped"
+            if not dropped:
+                retry = index
     records.clear()
 
 
