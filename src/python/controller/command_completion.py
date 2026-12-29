@@ -246,6 +246,10 @@ class CommandCompletions:
             file_path, ancestor_path = ancestor_path, os.path.dirname(ancestor_path)
         return invalidated
 
+    def finish_stop(self, file_id: str) -> None:
+        if self.pending.regular.release_stop(file_id):
+            self.consume(file_id)
+
     def consume(self, file_id: str) -> None:
         """Clear exact retired-job lifecycle state at an explicit reset boundary."""
         if not isinstance(file_id, str):

@@ -92,6 +92,13 @@ class _FirstObservation:
     preview: tuple[SystemFile, object, object, object] | None = None
 
 
+class _Stopping(NamedTuple):
+    retired: RegularRetirement
+    pair_name: str | None
+    sequence: int
+    displaced: bool = False
+
+
 class PendingRegular:
     """Own transient jobs, the latest proof set and the bounded probe rotation."""
 
@@ -103,6 +110,7 @@ class PendingRegular:
         self._moving: dict[str, tuple[SystemFile, object]] = {}
         self._verified_stage: set[str] = set()
         self._local_baseline: dict[str, ScanToken] = {}
+        self._stopping: dict[str, _Stopping] = {}
         self._queued: set[str] = set()
         self._unsupported_links: set[str] = set()
         self._window = RegularProbeWindow()
@@ -118,6 +126,47 @@ class PendingRegular:
 
     def has_proof(self, file_id):
         return file_id in self._proofs
+
+    def stopping(self, key: str) -> bool:
+        return key in self._stopping
+
+    def hold_stop(self, file: ModelFile, sequence: int) -> None:
+        """A provisional Stop marker can retire the row before the operation settles."""
+        key = file.file_id
+        previous = self._stopping.get(key)
+        if previous is not None:
+            self._stopping[key] = previous._replace(sequence=sequence)
+            return
+        record = self.record(key)
+        if record is not None and regular_job_identity(record.job) is not None:
+            self._stopping[key] = _Stopping(record, file.path_pair_name, sequence)
+
+    def release_stop(self, key: str) -> bool:
+        held = self._stopping.pop(key, None)
+        return held is None or not held.displaced
+
+    def rollback_stop(self, key: str, sequence: int, controller, *, marked: bool) -> None:
+        held = self._stopping.get(key)
+        if marked or held is None or held.sequence != sequence:
+            return
+        from .automatic_placement import move_publication_binding
+
+        if not self.release_stop(key):
+            return
+        record = held.retired
+        binding = move_publication_binding(controller, key, record.pair_id)
+        if (self.record(key) is not None or binding != (
+                record.lifecycle + 1, record.refresh_generation, record.final_root, record.staging_root)):
+            return
+        # A failed Stop restores the obligation to check the file. No previous
+        # scan, transfer counter or placement receipt crosses the lifecycle.
+        pending = controller._pending_completions
+        if not pending.contains_scope(record.name, record.pair_id):
+            pending.add((record.name, record.pair_id, held.pair_name))
+        pending.invalidate_authority(key)
+        self.retire(key, record.name, record.pair_id, record.job, binding,
+                    local_process=controller._Controller__local_scan_process)
+        controller._Controller__model_builder.request_rebuild()
 
     def protects_stage(self, file: ModelFile, queue: bool, scans) -> bool:
         """Only positive evidence can distinguish a partial restart from a missing probe."""
@@ -184,6 +233,11 @@ class PendingRegular:
         self._proofs.pop(file_id, None)
 
     def take_over(self, file_id, job_id):
+        held = self._stopping.get(file_id)
+        if held is not None and type(job_id) is int and job_id > held.retired.job[0]:
+            # The replacement is not evidence that Stop settled. Its own
+            # registration must survive a late result for the earlier job.
+            self._stopping[file_id] = held._replace(displaced=True)
         record = self.record(file_id)
         if record is not None and type(job_id) is int and (
                 isinstance(record.job, QueueCheck) or job_id >= record.job[0]):

@@ -855,6 +855,7 @@ class Controller:
             file_id, sequence, self.__persist.stopped_file_names, self.__pending_queues,
             self.download_starts, self._folder_resume().write,
         )
+        self._pending_completions.regular.rollback_stop(file_id, sequence, self, marked=marker_after)
         stop_trace.transition(self.__context,
             file_id, source="rollback", marker_before=marker_before, marker_after=marker_after,
             backend_outcome=backend_outcome, marker_observed=marker_after, operation_sequence=sequence,
@@ -879,7 +880,7 @@ class Controller:
     def _stop_observer(self) -> StopObserver:
         return StopObserver.bind(
             self.__pending_queues, self.logger,
-            lambda key: self._command_completions().consume(key),
+            lambda key: self._command_completions().finish_stop(key),
         )
 
     def __settle_stops_from_snapshot(self, rows: tuple, healthy: bool,
@@ -989,7 +990,6 @@ class Controller:
             stop_rollback=partial(Controller.__rollback_stop_admission, self),
             settle_stop=Controller._stop_observer(self).settle, retire_startup=lambda key: self._folder_resume().clear_presentation(key),
         )
-
 
     def __bind_transfer_status(self) -> None:
         from .omitted_stage import bind_stage_observation
@@ -2314,6 +2314,8 @@ class Controller:
 
     def __pending_regular_stage(self, command: ControllerCommand, file: ModelFile) -> bool:
         pending = self._pending_completions
+        if pending.regular.stopping(file.file_id):
+            return True
         queue = command.action is ControllerCommand.Action.QUEUE
         # Preserve Queue's existing already-active acknowledgement.
         if (queue and file.state == ModelFile.State.DOWNLOADING

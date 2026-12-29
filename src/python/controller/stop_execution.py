@@ -121,7 +121,8 @@ class StopExecution:
                 deferred.stop_settlement if deferred is not None else None, self.logger,
         ):
             return
-        completion = owns_completion_publication(self.completions.pending, self.completions.progress, file_id)
+        completion = (owns_completion_publication(self.completions.pending, self.completions.progress, file_id)
+                      or self.completions.pending.regular.stopping(file_id))
         predecessor, folder = pending.get(file_id), self.folders.for_file(file)
         markers = self.markers
         target = self.persist_path
@@ -192,13 +193,15 @@ class StopExecution:
                 launch.reject_kill(stop, dispatch, sequence, self.folder_scheduling.park_stop_restore, self.rollback, fail)
                 return
             waiting = dispatch.outcome == "pending"
+            if waiting and stop.pending_completion and not file.is_dir:
+                self.completions.pending.regular.hold_stop(file, sequence)
             stop_trace.transition(self.context,
                 file_id, source="stop", marker_before=admission.marker_before, marker_after=True,
                 backend_outcome=dispatch.outcome, marker_observed=True, operation_sequence=sequence,
                 message="transfer_stop_marker_transition", stop_poll_correlation=dispatch.poll_correlation,
             )
         elif route is StopRoute.PENDING_COMPLETION:
-            self.completions.consume(file_id)
+            self.completions.finish_stop(file_id)
         self.advance(file_id, explicit_stop=route is not StopRoute.PENDING_COMPLETION)
         if route is StopRoute.SAVED_STARTUP:
             self.folders.clear_presentation(file_id)
