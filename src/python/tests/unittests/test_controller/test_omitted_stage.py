@@ -20,7 +20,7 @@ from lftp import Lftp
 from model import ActiveProgressOverlay
 from model.transfer import TransferPoll
 from tests.unittests.test_controller.test_deferred_regular_handoff import _observe, _record, _running, _turn
-from tests.unittests.test_controller.test_independent_download_updates import _submit
+from tests.unittests.test_controller.test_independent_download_updates import _drive, _submit
 from tests.unittests.test_controller.test_scan.test_partial_coverage import _controller, _denied
 
 
@@ -347,3 +347,125 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         render_model_records({"records": records})
         assert records and all(r["view"]["status"] == "moving" and not r["view"]["actions"]
                                and r["downloading_speed"] is None and r["eta"] is None for r in records)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux descriptor metadata")
+@pytest.mark.parametrize("event", [
+    "last", "one_peer", "queue", "held", "missing", "replacement", "reset", "stopped", "new_job",
+])
+def test_delayed_zero_before_verified_rename(tmp_path, event):
+    with _controller(tmp_path, tmp_path / "final") as (owner, scan), ExitStack() as stack:
+        owner._Controller__explicit_staging_path_configured = True
+        scanner = owner._Controller__active_scanner
+        scanner._MultiPathActiveScanner__use_temp_file = True
+        for reader in scanner._MultiPathActiveScanner__scanners.values():
+            reader.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+        job = _running(1, 99)
+        peers = [_running(2, 60)] if event == "one_peer" else []
+        key = job.file_id
+        source = tmp_path / "one/remote" / job.name
+        stage = tmp_path / "one/stage" / job.name
+        final = tmp_path / "final/one" / job.name
+        temp = stage.with_name(stage.name + Constants.LFTP_TEMP_FILE_SUFFIX)
+        checkpoint = temp.with_name(temp.name + ".lftp-pget-status")
+        source.write_bytes(b"x" * 100)
+        os.utime(source, (1700000000,) * 2)
+        for peer in peers:
+            shutil.copy2(source, source.with_name(peer.name))
+            peer.remote_path = str(source.with_name(peer.name))
+            peer.local_path = str(stage.with_name(peer.name))
+        versions = _observe(owner, key)
+        scan()
+        queued = _submit(owner, Controller.Command.Action.QUEUE, key)
+        owner.process()
+        assert queued == ["ok"]
+        _turn(owner, job, *peers)
+        shutil.copy2(source, temp)
+        checkpoint.write_text("size=100\n0.pos=58\n")
+        _turn(owner, job, *peers, active=True)
+        assert _record(owner, key)["local_size"] == 58
+        assert owner._Controller__model.published_file_with_job_identity(key)[1] is None
+        witness = owner._Controller__model_builder.active_staging_custody(key)[0][1]
+        child = pexpect.spawn(sys.executable, ["-u", "-c",
+            "import sys; f=open(sys.argv[1], 'ab'); print('armed'); input(); f.close(); print('closed'); input()",
+            str(temp)], echo=False, timeout=3)
+        stack.callback(child.close, force=True)
+        child.expect_exact(b"armed")
+        assert _writer_refusal(child, witness) == "still_open"
+        if event != "held":
+            child.sendline(b"release")
+            child.expect_exact(b"closed")
+        # A temporary inode with no sidecar contributes zero, even at full apparent size.
+        active = owner._Controller__active_scan_process
+        checkpoint.unlink()
+        active._ScannerProcess__run_inline_scan()
+        assert active.has_pending_results()
+        temp.rename(stage)
+        if event == "missing":
+            stage.unlink()
+        elif event == "replacement":
+            stage.rename(tmp_path / "previous")
+            shutil.copy2(source, stage)
+        elif event == "stopped":
+            owner._Controller__persist.stopped_file_names.add(key)
+        elif event == "new_job":
+            successor = _running(1, 17)
+            successor.id = 42
+            peers.append(successor)
+        backend = MagicMock(spec=Lftp)
+        backend.last_status_poll_healthy = True
+        backend.writer_session.return_value = (child, 2)
+        owner._Controller__lftp = backend
+        backend._status_with_private_census.return_value = (peers, True, True)
+        versions.clear()
+        assert owner._get_lftp_status_snapshot() is None
+        reply = owner._Controller__lftp_owner.status_future.result(timeout=3)
+        if event == "reset":
+            assert reply.staged_display
+            stage.rename(temp)
+            active._ScannerProcess__run_inline_scan()
+        owner._lftp_status.next_poll_at = None
+        owner.process()
+        assert owner._lftp_status.adopted.statuses is reply.statuses and reply.complete
+        pending = owner._pending_completions.regular
+        assert not final.exists() and not pending.has_proof(key)
+        row = _record(owner, key)
+        if event == "queue":
+            original = pending.record(key)
+            transport = Lftp.__new__(Lftp)
+            transport.logger = MagicMock()
+            transport._Lftp__run_command = MagicMock()
+            backend.queue.side_effect = transport.queue
+            attempted = _submit(owner, Controller.Command.Action.QUEUE, key)
+            _drive(owner, lambda: attempted)
+            # An already active row accepts Queue idempotently.
+            transport._Lftp__run_command.assert_not_called()
+            backend.queue.assert_not_called()
+            assert attempted == ["ok"] and pending.record(key) is original
+        if event not in ("last", "one_peer", "queue"):
+            assert row["view"]["status"] != "moving" and not row["final_move_succeeded"]
+            if event in ("missing", "replacement", "held", "new_job"):
+                assert not reply.staged_display
+            if event == "new_job":
+                assert row["view"]["status"] == "downloading" and pending.record(key) is None
+            return
+        assert pending.record(key).job == (1, "pget") and reply.staged_display
+        assert row["view"]["status"] == "moving", (row["local_size"], row["transferred_size"])
+        assert versions[0][2].summary.project().visible_state == "moving"
+        assert not row["view"]["actions"] and row["transferred_size"] == 99 and row["view"]["percent"] == 100
+        with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
+            if peers:
+                owner._lftp_status.begin_poll(asynchronous=True)
+            _turn(owner)
+        assert _record(owner, key)["view"]["status"] == "moving"
+        active._ScannerProcess__run_inline_scan()
+        assert owner._get_lftp_status_snapshot() is None
+        owner._Controller__lftp_owner.status_future.result(timeout=3)
+        owner._lftp_status.refresh_at()
+        owner.process()
+        if not peers:
+            assert pending.has_proof(key) and stage.exists()
+            scan()
+        _drive(owner, lambda: _record(owner, key)["view"]["status"] == "downloaded")
+        assert final.read_bytes() == source.read_bytes() and not stage.exists()
+        assert all(entry.summary.project().visible_state in ("moving", "downloaded") for _, _, entry in versions)

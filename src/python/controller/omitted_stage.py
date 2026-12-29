@@ -106,7 +106,7 @@ def _writer_refusal(process, inode: tuple, required: tuple[str, ...] = ()) -> st
     return None
 
 
-def _running_slots(writer: _Writer, rows) -> frozenset[tuple[int, str, bool]] | None:
+def _running_slots(writer: _Writer, rows, *, complete: bool) -> frozenset[tuple[int, str, bool]] | None:
     jobs, targets = {}, set()
     for row in rows:
         if (row.path_pair_id != writer.pair or not row.name or "/" in row.name or "\\" in row.name
@@ -121,11 +121,15 @@ def _running_slots(writer: _Writer, rows) -> frozenset[tuple[int, str, bool]] | 
             if size is not None and (type(size) is not int or size < 0):
                 return None
             jobs[row.id] = (row.id, row.name, bool(size))
-    return frozenset(jobs.values()) if len(jobs) == writer.session[2] else None
+    # A complete census can independently retire the job even when it
+    # was the last writer. Incomplete polls still need every slot filled.
+    if len(jobs) > writer.session[2] or (not complete and len(jobs) != writer.session[2]):
+        return None
+    return frozenset(jobs.values())
 
 
-def _observe(backend, writer: _Writer, rows) -> _Stage | str | None:
-    slots = _running_slots(writer, rows)
+def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | str | None:
+    slots = _running_slots(writer, rows, complete=complete)
     if slots is None:
         return None if any(row.file_id == writer.key for row in rows) else "slots_unverified"
     if _session(backend) != writer.session:
@@ -217,12 +221,12 @@ def bind_stage_observation(controller, poll, epoch):
 
     def run():
         result = poll()
-        if not result.healthy or not result.statuses:
+        if not result.healthy or not (result.statuses or result.complete):
             return result
         checked = []
         for writer in writers:
             try:
-                observation = _observe(backend, writer, result.statuses)
+                observation = _observe(backend, writer, result.statuses, result.complete)
             except Exception:
                 observation = "probe_unavailable"
             if isinstance(observation, _Stage):
@@ -299,17 +303,21 @@ def display_rows(update):
         if (receipt.statuses is not rows.intake.rows or state.latest is None
                 or state.latest.statuses is not receipt.statuses or state.latest.staged_display is not receipt.staged_display):
             return
-    elif (rows.intake.source != "cached_inflight" or state.latest is not None
-          or len(rows.intake.rows) != len(receipt.statuses)
-          or any(a is not b for a, b in zip(rows.intake.rows, receipt.statuses))):
-        return
+    else:
+        refreshing = rows.intake.source in ("cached_inflight", "inflight_empty") and state.latest is None
+        standing = (receipt.complete and rows.intake.source in ("cached_idle", "cached_retry")
+                    and state.latest is receipt)
+        if (not (refreshing or standing) or len(rows.intake.rows) != len(receipt.statuses)
+                or any(a is not b for a, b in zip(rows.intake.rows, receipt.statuses))):
+            return
     builder = update.model_builder
     for stage in receipt.staged_display:
         writer = stage.writer
         key = writer.key
         if (stage.observed_ns > receipt.accepted_ns
                 or time.monotonic_ns() - stage.observed_ns > state.max_age_seconds * 1_000_000_000
-                or key in rows.raw_index or _running_slots(writer, rows.filtered) != stage.slots or not update.allows(key)):
+                or key in rows.raw_index or not update.allows(key)
+                or _running_slots(writer, rows.filtered, complete=receipt.complete) != stage.slots):
             continue
         if not receipt.complete:
             omitted = [row for row in receipt.unobserved if row.file_id == key]
@@ -329,8 +337,17 @@ def display_rows(update):
                     or fresh and update.retired_publication(new, (writer.job, TransferKind.SEGMENTED.value)) is None):
                 continue
         remote, local = update.source_roots(new)
+        active = update.scan_wave.drain.active
+        # A temporary file without a sidecar is rendered as zero. Only
+        # a later verified rename of that same inode supersedes this read.
+        unmeasured_temp = (
+            receipt.complete and new.state is ModelFile.State.DEFAULT and new.local_size == 0
+            and local is None and (active is not None or old.final_move_pending)
+            and not new.resume_checkpoint_present
+        )
         if (not fresh and not old.final_move_pending
-                or new.state is not ModelFile.State.DOWNLOADING or new.is_dir or new.explicitly_stopped
+                or (not unmeasured_temp and new.state is not ModelFile.State.DOWNLOADING)
+                or new.is_dir or new.explicitly_stopped
                 or new.final_move_succeeded or new.final_move_active or old.final_move_succeeded
                 or not new.remote_present or new.remote_size != old.remote_size or remote is None
                 or SourceVersion.of(remote) != writer.source
@@ -343,7 +360,8 @@ def display_rows(update):
         custody = builder.active_staging_custody(key)
         if not custody or len(custody) != 1 or custody[0][1][:4] != writer.inode[:4]:
             continue
-        active = update.scan_wave.drain.active
+        if unmeasured_temp and custody[0][1] != writer.inode:
+            continue
         if active is not None:
             current = [leaf for leaf in active.files
                        if (leaf.path_pair_id, leaf.name) == (writer.pair, writer.name)]
@@ -354,13 +372,15 @@ def display_rows(update):
             # later temporary observation still contradicts that proof.
             earlier_temp = (
                 custody[0][1] == writer.inode and current[0].active_stat_witness == writer.inode
-                and current[0].status_sidecar_ready and 0 < current[0].size < stage.leaf.size
+                and ((current[0].status_sidecar_ready and 0 < current[0].size < stage.leaf.size)
+                     or (unmeasured_temp and current[0].size == 0 and not current[0].status_sidecar_ready))
                 and active.session_token == writer.scan_session and active.active_read_finished_ns is not None
                 and active.active_read_finished_ns < stage.observed_ns
             )
-            if not earlier_temp and (custody[0][1][4] != "named_ctime" or current[0].status_sidecar_ready
-                                     or current[0].timestamp_created != stage.leaf.timestamp_created
-                                     or SourceVersion.of(current[0]) != writer.source):
+            if not earlier_temp and (
+                    unmeasured_temp or custody[0][1][4] != "named_ctime" or current[0].status_sidecar_ready
+                    or current[0].timestamp_created != stage.leaf.timestamp_created
+                    or SourceVersion.of(current[0]) != writer.source):
                 continue
         scans = controller._Controller__progressive_local_scan_state
         survey = scans.partial_inventory(writer.pair)
@@ -369,7 +389,8 @@ def display_rows(update):
         row = new.detached_snapshot()
         fill_model_file(row, remote, stage.leaf, None, remote_has_content=new.remote_has_transferable_content)
         row.state = ModelFile.State.DOWNLOADING
-        row.transferred_size, row.download_progress = new.transferred_size, new.download_progress
+        measured = old if unmeasured_temp else new
+        row.transferred_size, row.download_progress = measured.transferred_size, measured.download_progress
         row.complete_local_coverage = row.final_move_pending = True
         row.display_size_total = row.display_transferred_size = row.remote_size
         row.downloading_speed = row.eta = None
