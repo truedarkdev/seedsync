@@ -14,7 +14,9 @@ from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 from system import SystemFile
 
 from .active_delta import DeltaResult, reconcile_active_delta
-from .active_progress_publication import replacement_status_evidence, status_rows_by_file_id, unique_status_rows
+from .active_progress_publication import (
+    admit_direct_root_counters, replacement_status_evidence, status_rows_by_file_id, unique_status_rows,
+)
 from .direct_progress import CounterPoll, DirectProgress
 from .lftp_status_intake import positive_running_mirror_identity
 from .pending_completion_floor import (
@@ -192,7 +194,7 @@ class ProgressPublication:
         return CounterPoll(True, selected, raw, len(selected), counters.malformed)
 
     def publish_rebuilding_files(self, builder: ModelBuilder, rows: Sequence[TransferStatus],
-                                 continues: Callable[[TransferStatus], bool]) -> None:
+                                 continues: Callable[[TransferStatus, bool], bool]) -> None:
         """Publish the new counters only. The already selected full render still runs."""
         poll = self._poll
         if (self.direct.outcome != "poll_gate" or not poll.intake.fresh_healthy or not rows
@@ -210,20 +212,79 @@ class ProgressPublication:
             return
         previous = status_rows_by_file_id(poll.prior)
         selected = []
+        initial = []
         for row in rows:
             key = row.file_id
             if (row.type is not TransferKind.SEGMENTED or self.statuses.get(key) is not row
-                    or key in self._pending or len(previous.get(key, ())) != 1 or not continues(row)):
+                    or key in self._pending or len(previous.get(key, ())) != 1 or not continues(row, False)):
                 continue
             prior, job = self._model.published_file_with_job_identity(key)
             if (prior is not None and (job is None or job == (row.id, row.type.value))
                     and builder.continuing_regular_counter(row, previous[key][0], prior)):
-                selected.append(row)
+                if prior.is_stoppable:
+                    selected.append(row)
+                elif job is None and builder.can_publish_during_rebuild(key):
+                    initial.append((row, prior))
         if selected:
             raw = {row.file_id: poll.raw[row.file_id] for row in selected}
             self.direct.publish(self._model, builder, CounterPoll(True, selected, raw, len(selected), set()),
                                 known=self._contains, stopped=self._authority.stopped, current=self._current,
                                 lifecycle=self._authority.root_epoch, before_rebuild=True)
+        if not self.direct.accepted or not self.direct.published:
+            return
+        # A non-stoppable file cannot own an active overlay. Render just
+        # this row in isolation and discard that builder's receipts.
+        for row, prior in initial:
+            key = row.file_id
+            try:
+                rendered = builder.build_active_transfer_roots({key}).model.get_file(key)
+                overlay = ActiveProgressOverlay(rendered.download_progress, rendered.transferred_size,
+                                                rendered.downloading_speed, rendered.eta)
+                if (admit_direct_root_counters([row], {key: overlay}, {}).outcome != "accepted"
+                        or rendered.transferred_size != row.total_transfer_state.size_local
+                        or rendered.download_progress != row.total_transfer_state.percent_local
+                        or not builder.can_publish_during_rebuild(key)
+                        or not builder.continuing_regular_counter(row, previous[key][0], prior)
+                        or key in self._pending or not self._current() or poll.state.retry_active
+                        or poll.state.latest is not receipt or poll.state.origin(poll.epoch) is not receipt
+                        or poll.state.healthy_lease != (poll.state.expires_at, poll.epoch)
+                        or not continues(row, True)):
+                    continue
+                self._model.publish_initial_pget_measurement(prior, rendered)
+            except Exception:
+                # This optional projection must never consume the full render.
+                continue
+
+    def reconcile_initial_measurements(self, candidate: Model) -> None:
+        """A failed build may leave a measured preview ahead of the structural base.
+
+        A later authoritative render equal to that base produces no diff. Only
+        refresh it if a fresh measurement independently confirms the same bytes.
+        """
+        poll = self._poll
+        if not poll.intake.fresh_healthy or not poll.filtered or not self._current():
+            return
+        receipt = poll.state.origin(poll.epoch)
+        if (receipt is None or receipt is not poll.state.latest or receipt.statuses is not poll.intake.rows
+                or not receipt.complete or receipt.unobserved or receipt.exits or poll.state.retry_active):
+            return
+        for row in poll.filtered:
+            key = row.file_id
+            if (row.type is not TransferKind.SEGMENTED or row.state != TransferStatus.State.RUNNING
+                    or self.statuses.get(key) is not row or key in self._pending):
+                continue
+            shown = self._model.published_file(key)
+            if (shown is None or shown.is_stoppable or shown.is_dir or shown.local_size != 0
+                    or type(shown.download_progress) is not int or not 0 < shown.download_progress < 100
+                    or type(shown.transferred_size) is not int or not candidate.has_root_file(key)):
+                continue
+            rendered = candidate.get_file(key)
+            raw = row.total_transfer_state
+            if (rendered.download_progress == raw.percent_local == 0
+                    and type(raw.size_local) is int and 0 < raw.size_local < shown.transferred_size
+                    and rendered.transferred_size == raw.size_local and rendered.remote_size == raw.size_remote
+                    and not self._authority.stopped(row.name, row.path_pair_id)):
+                self._model.publish_initial_pget_measurement(shown, rendered, reconcile=True)
 
     @cached_property
     def _mirror_ownership_index(self) -> dict[str, JobIdentity]:

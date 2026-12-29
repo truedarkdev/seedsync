@@ -909,6 +909,29 @@ class Model:
         self.__notify_legacy_overlay_correction_if_needed(file_id, file)
         self.__notify_versioned_change(file, global_version, scope_version)
 
+    def publish_initial_pget_measurement(self, expected: ModelFile, rendered: ModelFile, *, reconcile: bool = False) -> None:
+        """Publish only a counter change. The mandatory render still owns the base and all actions."""
+        key = expected.file_id
+        base = self.__files_by_id.get(key)
+        if (self.__published_files_by_id.get(key) is not expected or base is None
+                or base != (rendered if reconcile else expected)
+                or key in self.__active or key in self.__published_file_job_identities
+                or key in self.__retiring_progress_overlay_job_identities or key in self.__pending_legacy_overlay_corrections
+                or expected.state != ModelFile.State.DOWNLOADING or expected.is_dir or expected.is_stoppable
+                or expected.explicitly_stopped or expected.display_size_total is not None
+                or expected.display_transferred_size is not None or base.resume_checkpoint_present
+                or expected.resume_checkpoint_present or rendered.resume_checkpoint_present):
+            return
+        snapshot = expected.detached_snapshot()
+        snapshot.transferred_size = rendered.transferred_size
+        snapshot.download_progress = rendered.download_progress
+        snapshot.downloading_speed = rendered.downloading_speed
+        snapshot.eta = rendered.eta
+        if snapshot == rendered:
+            self.__refresh_published_file(snapshot, caller="initial_pget_measurement")
+            version, scope = self.__advance_version(snapshot)
+            self.__notify_versioned_change(snapshot, version, scope, isolated_failures=[0])
+
     def publish_child_move(self, file_id: str) -> None:
         """Publish the start of child placement without rebuilding or retiring peer counters."""
         root = self.__files_by_id.get(file_id)

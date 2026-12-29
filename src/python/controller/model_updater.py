@@ -2291,8 +2291,8 @@ class ModelUpdater:
             },
         )
 
-    def _continues_regular_counter(self, row: TransferStatus) -> bool:
-        return self._checkpoint_ownership.continues(_checkpoint_scope(self._controller), row)
+    def _continues_regular_counter(self, row: TransferStatus, require_current_scan: bool) -> bool:
+        return self._checkpoint_ownership.continues(_checkpoint_scope(self._controller), row, require_current_scan)
 
     def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace) -> bool:
         controller = self._controller
@@ -2348,6 +2348,8 @@ class ModelUpdater:
                 candidate, observation, self._evict_recent_completion_snapshots,
                 self.completion_trace, self.__archive_trace, tracing, warnings,
             )
+            if choice.route is BuildRoute.FULL:
+                transfer.progress.reconcile_initial_measurements(candidate.new_model)
         finish_adoption(candidate, sources, folders, evidence, scan_wave, transfer, choice)
         observation.finish(controller, model_builder, scan_wave, transfer, choice, candidate)
 

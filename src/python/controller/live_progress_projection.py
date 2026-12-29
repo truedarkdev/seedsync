@@ -69,19 +69,36 @@ class LiveProgressSources:
                 or (local is not None and (not local.is_staging or local.has_staging_collision or local.scan_incomplete))
                 or stage is None or stage.is_dir or stage.name_lossy or stage.scan_incomplete or stage.has_staging_collision
                 or (stage.name, stage.path_pair_id) != (row.name, row.path_pair_id)
-                or not stage.is_staging or not stage.status_sidecar_ready or stage.status_sidecar_coverage is None):
+                or not stage.is_staging):
             return False
-        progress, total = stage.status_sidecar_coverage
+        if shown.is_stoppable:
+            if not stage.status_sidecar_ready or stage.status_sidecar_coverage is None:
+                return False
+            progress, total = stage.status_sidecar_coverage
+            if type(progress) is not int or type(raw.size_local) is not int or not 0 < progress <= raw.size_local:
+                return False
+        else:
+            # A temporary PGET can already have real measured bytes while
+            # the first checkpoint is still absent. Give no scan credit.
+            witness = stage.active_stat_witness
+            if (local is not None or not shown.local_present or shown.local_size != 0 or stage.size != 0
+                    or not witness or witness[3:] != (1, "temporary_ctime")
+                    or shown.resume_checkpoint_present or stage.status_sidecar_ready
+                    or stage.status_sidecar_coverage is not None or shown.download_progress != 0
+                    or prior.total_transfer_state.percent_local != 0 or type(shown.transferred_size) is not int
+                    or shown.transferred_size * 100 >= remote.size):
+                return False
+            total = remote.size
         return (shown.file_id == key and not shown.is_dir and shown.state == ModelFile.State.DOWNLOADING
-                and shown.is_stoppable and not shown.explicitly_stopped and shown.remote_present
+                and not shown.explicitly_stopped and shown.remote_present
                 and not shown.complete_local_coverage and not shown.final_move_pending
                 and not shown.final_move_active and not shown.final_move_succeeded
                 and shown.remote_modified_timestamp == remote.timestamp_modified
-                and type(total) is int and type(progress) is int
+                and type(total) is int
                 and total == remote.size == shown.remote_size == raw.size_remote == prior.total_transfer_state.size_remote
                 and type(raw.size_local) is int and type(shown.transferred_size) is int
                 and recent.size_local == shown.transferred_size == prior.total_transfer_state.size_local
-                and 0 < shown.transferred_size < raw.size_local < total and 0 < progress <= raw.size_local
+                and 0 < shown.transferred_size < raw.size_local < total
                 and type(raw.percent_local) is int and 0 < raw.percent_local < 100
                 and raw.percent_local == raw.size_local * 100 // total)
 

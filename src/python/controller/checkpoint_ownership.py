@@ -109,10 +109,13 @@ class CheckpointOwnership:
             self._committed = self._pending
         self._pending = None
 
-    def continues(self, scope: CheckpointScope, row: TransferStatus) -> bool:
+    def continues(self, scope: CheckpointScope, row: TransferStatus, require_current_scan: bool = False) -> bool:
         """Check the last committed owner without refreshing its lifetime."""
         key = row.file_id
         previous = self._committed.get(key)
+        if require_current_scan and (self._session != scope.session or self._generation <= 0
+                                     or self._generation != scope.generation or key not in scope.accepted()):
+            return False
         if (previous is None or key in self.rechecks or key in scope.markers or not scope.current()
                 or scope.retry or previous.expiry <= scope.now):
             return False
