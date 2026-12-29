@@ -114,12 +114,21 @@ class DeleteExecution:
         paths = self.paths()
         path_pair = paths.pairs.get(file.path_pair_id)
         stage = paths.stage(file.path_pair_id)
+        partial_size = None
+        if (file.parent is not None and not file.is_dir and file.state == ModelFile.State.DEFAULT and file.local_size is not None
+                and file.remote_size is not None and 0 < file.local_size < file.remote_size):
+            root = file.full_path.partition("/")[0]
+            key = ModelFile.build_file_id(root, file.path_pair_id)
+            if (self.completions().pending.folders.mirror(key) is not None
+                    and not has_persist_marker(self.persist.stopped_file_names, root, file.path_pair_id)):
+                partial_size = file.local_size
         return LocalDeleteScope(
             path_pair.local_path if path_pair is not None else paths.legacy_final,
             stage if path_pair is not None or file.path_pair_id is None else paths.stage(),
             stage,
             transfer_relative_path(file), bool(file.is_dir),
             file.local_size is not None, file.state == ModelFile.State.MOVE_FAILED,
+            partial_size=partial_size,
         )
 
     def repair_blocker(self, file: ModelFile) -> Optional[str]:

@@ -12277,9 +12277,9 @@ class TestController(unittest.TestCase):
         self.assertIn(root_id, completion_progress_field(self.controller, 'counters'))
         self.assertEqual((17, "MIRROR"), completion_progress_field(self.controller, 'floor_identities')[root_id])
 
-    def test_real_delete_local_cleanup_invalidates_retired_parent_floor_before_rebuild(self):
+    def _partial_child_after_mirror_retirement(self):
         pair_id = "test-pair"
-        staging_root = tempfile.mkdtemp(prefix="delete-parent-floor-")
+        staging_root = self.enterContext(tempfile.TemporaryDirectory(prefix="delete-parent-floor-"))
         target_path = os.path.join(staging_root, "ExampleRoot", "target.iso")
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
         with open(target_path, "wb") as handle:
@@ -12326,6 +12326,61 @@ class TestController(unittest.TestCase):
             child for child in self.controller._Controller__model.get_file(root_id).get_children()
             if child.name == "target.iso"
         )
+        return root_id, target, target_path, builder, trace
+
+    def test_partial_cleanup_refuses_stale_or_protected_mirror_child(self):
+        root_id, target, path, builder, _ = self._partial_child_after_mirror_retirement()
+        selected = Path(path)
+        sibling = selected.with_name("companion.bin")
+        sibling.write_bytes(b"untouched")
+        peer = sibling.stat()
+        pending = self.controller._pending_completions
+        retired = pending.folders.mirror(root_id)
+        self.assertIsNotNone(retired)
+
+        def refused(action, origin="manual"):
+            command = Controller.Command(action, target.file_id, origin=origin)
+            reply = MagicMock()
+            command.add_callback(reply)
+            with patch.object(DeleteCommand, "start_worker") as worker:
+                self.controller.queue_command(command)
+                self.controller._Controller__process_commands()
+                worker.assert_not_called()
+            reply.on_failure.assert_called_once_with(ANY, 409)
+
+        refused(Controller.Command.Action.DELETE_REMOTE)
+        refused(Controller.Command.Action.DELETE_LOCAL, "auto_purge")
+        self.assertEqual(1000, self.controller._delete_execution().scope_for(target).partial_size)
+        selected.write_bytes(b"y" * 3000)
+        full = selected.stat()
+        refused(Controller.Command.Action.DELETE_LOCAL)
+        self.assertEqual(b"y" * 3000, selected.read_bytes())
+        self.assertTrue(os.path.samestat(full, selected.stat()))
+        selected.write_bytes(b"x" * 1000)
+        original = selected.stat()
+        stage = SystemFile(target.parent.name, 3000, True, is_staging=True)
+        stage.path_pair_id = target.path_pair_id
+        builder.set_active_files([stage])
+        self.assertIsNotNone(builder.get_active_source_root(root_id))
+        refused(Controller.Command.Action.DELETE_LOCAL)
+        builder.set_active_files([])
+        self.assertIsNone(builder.get_active_source_root(root_id))
+        session, generation = retired.baseline
+        scans = MagicMock()
+        scans.current_root_scan_source_with_proof.return_value = (stage, session, generation + 1)
+        self.assertTrue(pending.folders.reconcile(session, generation + 1, scans, lambda _: stage))
+        self.assertTrue(pending.folders.mirror(root_id).stage_adopted)
+        refused(Controller.Command.Action.DELETE_LOCAL)
+        self.assertTrue(os.path.samestat(original, selected.stat()))
+        self.assertEqual(b"x" * 1000, selected.read_bytes())
+        self.assertTrue(os.path.samestat(peer, sibling.stat()))
+        self.assertEqual(b"untouched", sibling.read_bytes())
+        self.assertIn(root_id, completion_progress_field(self.controller, 'counters'))
+
+    def test_real_delete_local_cleanup_invalidates_retired_parent_floor_before_rebuild(self):
+        root_id, target, target_path, builder, trace = self._partial_child_after_mirror_retirement()
+        pair_id, root_name = target.path_pair_id, target.parent.name
+        staging_root = self.controller._Controller__path_pair_staging_paths[pair_id]
         command = Controller.Command(Controller.Command.Action.DELETE_LOCAL, target.file_id)
         callback = MagicMock()
         command.add_callback(callback)

@@ -82,7 +82,7 @@ def owns_completion_publication(
 
 def pending_mirror_child(
         file: ModelFile, pending: PendingCompletions, builder: ModelBuilder,
-        stopped: Callable[[str, str | None], bool],
+        stopped: Callable[[str, str | None], bool], *, manual_delete_local: bool,
 ) -> bool:
     """Local adoption ends the scan wait before individual moves acquire native custody."""
     if file.parent is None or not file.remote_present or not pending:
@@ -90,20 +90,36 @@ def pending_mirror_child(
     pair = file.path_pair_id
     root, *parts = file.full_path.split("/")
     key = ModelFile.build_file_id(root, pair)
-    if pending.folders.mirror(key) is None or not pending.contains_scope(root, pair) or stopped(root, pair):
+    retired = pending.folders.mirror(key)
+    if retired is None or not pending.contains_scope(root, pair) or stopped(root, pair):
         return False
     # A committed sibling can be selected again while other leaves wait.
     # Require the actual Final source, independent of displayed progress.
     remote, local = builder.get_remote_source_root(key), builder.get_local_source_root(key)
+    owner = file
     for part in parts:
         if (remote is None or local is None or local.has_staging_collision
                 or remote.scan_incomplete or local.scan_incomplete):
             return True
+        if local.is_staging or local.has_staging_origin:
+            manual_delete_local = False
+        if owner.parent is not None:
+            owner = owner.parent
         remote, _ = lookup_scan_child(remote, part)
         local, _ = lookup_scan_child(local, part)
-    return not (remote is not None and local is not None and not local.status_sidecar_ready
-                and not (remote.scan_incomplete or local.scan_incomplete)
-                and matches_portable_final_identity(remote, local))
+    if (remote is None or local is None or local.status_sidecar_ready or local.has_staging_collision
+            or remote.scan_incomplete or local.scan_incomplete):
+        return True
+    if matches_portable_final_identity(remote, local):
+        return False
+    # Manual cleanup of a known partial leaf still goes through Delete
+    # Local's overlap checks and its size-bound worker proof.
+    return not (manual_delete_local and not retired.stage_adopted and retired.custody is None
+                and not (owner.final_move_pending or owner.final_move_active or owner.current_child_active)
+                and not (file.is_dir or local.is_dir or remote.is_dir or local.is_staging or local.has_staging_origin)
+                and file.state == ModelFile.State.DEFAULT and not file.complete_local_coverage
+                and 0 < local.size < remote.size and file.local_size == local.size and file.remote_size == remote.size
+                and builder.get_active_source_root(key) is None)
 
 
 class CompletionBusy(Protocol):

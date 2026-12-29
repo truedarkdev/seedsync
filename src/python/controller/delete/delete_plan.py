@@ -144,6 +144,7 @@ class LocalDeleteScope:
     recursive: bool
     modeled_local: bool
     move_failed: bool
+    partial_size: int | None = None
 
     def prepare(self, *, auto_purge: bool = False) -> LocalDeletePlan:
         if auto_purge:
@@ -157,6 +158,14 @@ class LocalDeleteScope:
         paths = tuple(os.path.join(root, name) for root, name, _ in targets.additional) + plan.artifact_paths
         if targets.count:
             paths = (os.path.join(*targets.primary), *paths)
+        if self.partial_size is not None:
+            if (self.recursive or targets.count != 1 or plan.artifact_paths
+                    or targets.primary[1] != _local_name(self.relative_name)):
+                raise LftpError("Delete Local target could not be verified")
+            entry = os.lstat(paths[0])
+            if entry.st_size != self.partial_size or entry.st_nlink != 1 or not stat.S_ISREG(entry.st_mode):
+                raise LftpError("Delete Local target could not be verified")
+            return replace(plan, witness=(_witness(paths[0], entry),))
         return replace(plan, witness=tuple(_witness(path) for path in paths))
 
     def _artifacts(self) -> tuple[str | None, tuple[str, ...]]:
@@ -256,11 +265,14 @@ class LocalDeleteProof:
                 raise FileNotFoundError(path)
         raise OSError("Delete Local target could not be verified")
 
-    def verify_auto_purge_leaf(self, path: str) -> None:
-        if self.plan.mode is LocalDeleteMode.AUTO_PURGE:
+    def verify_selected_leaf(self, path: str) -> None:
+        expected = 0 if self.plan.mode is LocalDeleteMode.AUTO_PURGE else self.scope.partial_size
+        if expected is not None:
             entry = os.lstat(path)
-            if entry.st_size != 0 or (_witness(path, entry),) != self.plan.witness:
-                raise OSError("Auto-purge target changed before deletion")
+            if entry.st_size != expected or (_witness(path, entry),) != self.plan.witness:
+                if self.plan.mode is LocalDeleteMode.AUTO_PURGE:
+                    raise OSError("Auto-purge target changed before deletion")
+                raise OSError("Delete Local target changed before deletion")
 
 
 def _local_name(relative_name: str) -> str:

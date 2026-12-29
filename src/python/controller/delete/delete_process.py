@@ -173,7 +173,7 @@ class DeleteLocalProcess(DeleteProcess):
                         raise OSError("Delete Local target is not a regular file: {}".format(file_path))
                     try:
                         if self.__proof is not None:
-                            self.__proof.verify_auto_purge_leaf(file_path)
+                            self.__proof.verify_selected_leaf(file_path)
                         os.unlink(file_path)
                     except OSError:
                         self.logger.exception("Failed to delete local file {}".format(file_path))

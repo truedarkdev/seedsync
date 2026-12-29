@@ -153,6 +153,50 @@ def test_native_delete_rechecks_both_roots_before_mutating_a_replaced_selection(
     assert (stage / "payload.lftp.lftp-pget-status").read_bytes() == b"map"
 
 
+@pytest.mark.parametrize("change", ["growth", "replacement", "late_growth", "extra_target", "sidecar"])
+def test_partial_mirror_cleanup_rechecks_selected_leaf_before_unlink(tmp_path, monkeypatch, change):
+    final, stage = tmp_path / "final", tmp_path / "stage"
+    for root in (final, stage):
+        root.mkdir()
+    selected, sibling = stage / "payload", stage / "other"
+    selected.write_bytes(b"old")
+    sibling.write_bytes(b"untouched")
+    scope = LocalDeleteScope(str(final), str(stage), str(stage), "payload", False, True, False, partial_size=3)
+    if change == "extra_target":
+        (final / "payload").write_bytes(b"new")
+    if change == "sidecar":
+        (stage / "payload.lftp-pget-status").write_bytes(b"resume")
+    if change in ("extra_target", "sidecar"):
+        with pytest.raises(LftpError, match="could not be verified"):
+            scope.prepare()
+        return
+    proof = LocalDeleteProof(scope, scope.prepare())
+    if change == "replacement":
+        replacement = stage / "new"
+        replacement.write_bytes(b"new")
+        replacement.replace(selected)
+    elif change == "growth":
+        selected.write_bytes(b"completed")
+    else:
+        recheck = LocalDeleteProof.recheck
+
+        def finish_after_recheck(current):
+            recheck(current)
+            selected.write_bytes(b"completed")
+
+        monkeypatch.setattr(LocalDeleteProof, "recheck", finish_after_recheck)
+    before = selected.stat(), sibling.stat()
+    process = DeleteLocalProcess(proof=proof)
+    try:
+        with pytest.raises(OSError, match="could not be verified|changed before deletion"):
+            process.run_once()
+    finally:
+        process.close_queues()
+    assert os.path.samestat(before[0], selected.stat()) and os.path.samestat(before[1], sibling.stat())
+    assert selected.read_bytes() == (b"new" if change == "replacement" else b"completed")
+    assert sibling.read_bytes() == b"untouched"
+
+
 def test_auto_purge_removes_only_the_first_empty_location(tmp_path):
     final = tmp_path / "final"
     stage = tmp_path / "stage"

@@ -2301,6 +2301,8 @@ class Controller:
     def __placement_blocks_command(self, command: ControllerCommand, file: ModelFile) -> bool:
         return self.native_recovery.blocks_command(command, file) or pending_mirror_child(
             file, self._pending_completions, self.__model_builder, self.__is_explicitly_stopped,
+            manual_delete_local=(command.action is ControllerCommand.Action.DELETE_LOCAL
+                                 and command.origin == "manual" and command.auto_purge is None),
         )
 
     def __join_command_proofs(self) -> None:
