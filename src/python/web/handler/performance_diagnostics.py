@@ -9,6 +9,8 @@ from bottle import HTTPResponse
 from common import Context, overrides
 from common.breadcrumb_trace import unavailable_trace_health
 from controller import Controller
+from controller.lock_observation import LockObservations
+from controller.observed_lock import HOLD_LIMIT_NS
 from controller.peer_observation import PeerObservations
 from ..web_app import IHandler, WebApp
 
@@ -61,6 +63,15 @@ class PerformanceDiagnosticsHandler(IHandler):
                     payload["peer_placement"] = observations.snapshot(generation)
             except Exception:
                 pass
+            try:
+                locks = getattr(self.__controller, "lock_observations", None)
+                if isinstance(locks, LockObservations):
+                    polls = payload.get("peer_placement", {}).get("native_polls", [])
+                    payload["controller_locks"] = locks.snapshot(
+                        self.__context.performance_diagnostics.duration_generation(), polls, HOLD_LIMIT_NS,
+                    )
+            except Exception:
+                payload["controller_locks"] = {"unavailable": "snapshot_failed"}
         breadcrumb_trace = getattr(self.__context, "breadcrumb_trace", None)
         health_snapshot = getattr(breadcrumb_trace, "performance_diagnostic_health_snapshot", None)
         if callable(health_snapshot):

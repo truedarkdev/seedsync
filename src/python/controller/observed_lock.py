@@ -1,12 +1,13 @@
 """Controller lock timing independent of the protected state."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import sys
 from threading import Event, Lock, RLock, Thread, get_ident, local
 from time import monotonic_ns
 
 from .lock_diagnostics import owner_location
+from .lock_observation import LockObservations
 
 
 HOLD_LIMIT_NS = 1_000_000_000
@@ -29,11 +30,12 @@ def defer_lock_observations():
             lock._log(level, format_string, *values)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Hold:
     thread_id: int
     site: str
     started_ns: int
+    ended_ns: int | None = None
 
 
 def lock_caller_site() -> str:
@@ -51,6 +53,10 @@ class ObservedLock:
         self._hold = None
         self._depth = 0
         self._reported = None
+        self.observations: LockObservations | None = None
+
+    def current_hold(self):
+        return self._hold
 
     def set_logger(self, logger):
         self._logger = logger
@@ -73,9 +79,21 @@ class ObservedLock:
                 "Controller lock contention lock=%s wait_site=%s waiter=%d owner_site=%s owner=%s",
                 self.name, site, get_ident(), owner.site if owner else "unknown", owner.thread_id if owner else "unknown",
             )
+            wait = None
+            if self.observations is not None:
+                with suppress(Exception):
+                    wait = self.observations.start(self.name, site, owner, blocking and timeout != 0)
             if not blocking:
                 return False
-            if not self._lock.acquire(timeout=timeout):
+            acquired = None
+            try:
+                acquired = self._lock.acquire(timeout=timeout)
+            finally:
+                if wait is not None and timeout != 0:
+                    with suppress(Exception):
+                        result = "interrupted" if acquired is None else "acquired" if acquired else "timeout"
+                        wait.result = (monotonic_ns(), result)
+            if not acquired:
                 if timeout > 0:
                     self._report_timeout(site, timeout, owner)
                 return False
@@ -93,6 +111,7 @@ class ObservedLock:
         if self._depth == 0:
             self._hold = None
             ended_ns = monotonic_ns()
+            owner.ended_ns = ended_ns
         self._lock.release()
         if ended_ns is not None:
             self._report_slow_hold(owner, ended_ns)
@@ -151,8 +170,9 @@ class ObservedLock:
 class ControllerLockMonitor:
     """Report an overdue owner even when the controller cannot run its next tick."""
 
-    def __init__(self, locks):
+    def __init__(self, locks, diagnostics=None):
         self._locks = locks
+        self.observations = LockObservations(locks, diagnostics) if diagnostics is not None else None
         self._stop = Event()
         self._thread = None
 

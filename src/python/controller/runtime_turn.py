@@ -13,6 +13,7 @@ from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE, StageTimer,
 )
 from .command_reply import terminal_replies
+from .lock_observation import writer_turn
 from .owner_decisions import OwnerDecisions
 from .render_diagnostics import RenderDelivery, render_observations
 from .runtime_diagnostics import QueueRecoveryObservation, observe_cycle
@@ -106,7 +107,8 @@ class RuntimeTurn:
 
     def run(self) -> None:
         context = self.context()
-        with (self.decisions.turn(), observe_cycle(context, self.poll_correlation()) as timer,
+        with (self.decisions.turn(), writer_turn(self.decisions.admission),
+              observe_cycle(context, self.poll_correlation()) as timer,
               render_observations(timer, self.render_delivery, getattr(context, "performance_diagnostics", None))):
             publications: Effects = []
             with terminal_replies(self.logger) as deliveries:

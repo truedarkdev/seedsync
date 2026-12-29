@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_correlation, safe_lftp_poll_correlation
 from common import native_poll
 from common.performance_diagnostics import DEFERRED_MOVE_SOURCES
+from .lock_observation import accepted_poll
 from .lftp_status_intake import LFTP_STATUS_SOURCES, LftpStatusIntake
 
 if TYPE_CHECKING:
@@ -189,6 +190,7 @@ def observe_native_poll(controller: Controller, scope, membership) -> None:
     if receipt.complete:
         event.pop("reason", None)
     controller.peer_observations.append_poll(timing["generation"], event)
+    accepted_poll(timing["generation"], receipt.accepted_ns)
 
 
 def observe_stage_display(controller: Controller, receipt, outcome: str, key: str) -> None:

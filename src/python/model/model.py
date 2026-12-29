@@ -94,14 +94,14 @@ class Model:
     """
     Represents the entire state of lftp
     """
-    def __init__(self, pending_startup_folders: Iterable[str] = ()):
+    def __init__(self, pending_startup_folders: Iterable[str] = (), *, listeners_lock=None):
         self.logger = logging.getLogger("Model")
         self.__files_by_id: Dict[str, ModelFile] = {}
         self.__ordered_file_ids: list[str] = []
         self.__pairless_root_count = 0
         self.__file_ids_by_name: Dict[str, Set[str]] = {}
         self.__listeners: list[IModelListener] = []
-        self.__listeners_lock = Lock()
+        self.__listeners_lock = Lock() if listeners_lock is None else listeners_lock
         # This is deliberately owned by the mutation boundary, rather than by
         # an individual renderer.  Consumers can use it to reject a page whose
         # cursor was produced from an older model without retaining a tree.

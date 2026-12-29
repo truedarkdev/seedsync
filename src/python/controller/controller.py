@@ -457,7 +457,8 @@ class Controller:
         self.__retry_moves = self.__make_retry_moves()
 
         # The model
-        self.__model = Model(self.__persist.folder_resume_intents)
+        listeners_lock = ObservedLock("model_listeners", self.logger)
+        self.__model = Model(self.__persist.folder_resume_intents, listeners_lock=listeners_lock)
         self.__model.start_download_snapshots()
         self.__model.set_base_logger(self.logger)
         completion_trace = CompletionTrace(getattr(context, "breadcrumb_trace", None))
@@ -467,8 +468,12 @@ class Controller:
         self.__model_lock = ObservedLock("model", self.logger, reentrant=True)
         self.__bind_model_reads()
         self.__persist_state_lock = persist.state_lock_for_monitor(self.logger)
-        self.__lock_monitor = ControllerLockMonitor((self.__work_state_lock, self.__model_lock,
-                                                      self.__command_flow_lock, self.__persist_state_lock, self.decisions.admission))
+        self.__lock_monitor = ControllerLockMonitor(
+            (self.__work_state_lock, self.__model_lock, listeners_lock, self.__command_flow_lock,
+             self.__persist_state_lock, self.decisions.admission),
+            getattr(context, "performance_diagnostics", None),
+        )
+        self.lock_observations = self.__lock_monitor.observations
         self.__progress_publication_epoch = 0
         self.download_starts = DownloadStartLifecycle()
         self._path_pair_refresh = PathPairRefreshRequests()

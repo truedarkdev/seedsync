@@ -2,7 +2,8 @@ import json
 import os
 import tempfile
 import unittest
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from time import monotonic_ns
 from datetime import datetime, timedelta
 from queue import Full, Queue
 from threading import Event, Lock, RLock, Thread
@@ -301,6 +302,109 @@ class TestPerformanceDiagnosticsRuntimeCounts(unittest.TestCase):
 
 
 class TestPerformanceDiagnosticsHandler(unittest.TestCase):
+    def test_writer_wait_visible_during_publication_and_after_release(self):
+        from controller.lock_observation import direct_publication
+        from controller.observed_lock import ControllerLockMonitor, ObservedLock
+        from controller.peer_observation import PeerObservations, observe_native_poll
+        from controller.runtime_turn import CommandPhases, RuntimeTurn, RuntimeTurnWork
+        from model import ModelFile
+
+        context = MagicMock()
+        context.args.html_path = "/tmp"
+        context.config = Config()
+        context.breadcrumb_trace = None
+        enabled = True
+        metrics = context.performance_diagnostics = PerformanceDiagnosticsCollector(lambda: enabled)
+        generation = metrics.duration_generation()
+        owner = _controller()
+        lock = ObservedLock("model_listeners", owner.logger)
+        model = owner._Controller__model = Model(listeners_lock=lock)
+        model.start_download_snapshots()
+        owner.peer_observations = PeerObservations()
+        monitor = ControllerLockMonitor((owner.decisions.admission, lock), metrics)
+        history = owner.lock_observations = monitor.observations
+        auth = ApiKeyStore()
+        token = auth.create_api_key("test", ["admin"])["secret"]
+        app = WebApp(context, owner, auth_store=auth)
+        PerformanceDiagnosticsHandler(context, owner).add_routes(app)
+        client = TestApp(app, extra_environ={"HTTP_AUTHORIZATION": "Bearer " + token})
+        path = "/server/admin/performance-diagnostics/v1"
+
+        def report():
+            return client.get(path).json
+
+        def update(publications, replies):
+            # Real native observation identity checks, synthetic completed poll.
+            rows = []
+            stamp = monotonic_ns()
+            receipt = SimpleNamespace(accepted_ns=stamp, epoch=1, statuses=rows, complete=True, poll=None)
+            timing = dict(generation=generation, end_ns=str(stamp), callback_ns=str(stamp), harvest_ns=str(stamp))
+            state = SimpleNamespace(latest=receipt, origin=lambda _: receipt, native_observation=timing)
+            intake = SimpleNamespace(source="fresh", healthy=True,
+                                     observation=SimpleNamespace(completed=True, polled_rows=rows))
+            observe_native_poll(SimpleNamespace(_lftp_status=state, peer_observations=owner.peer_observations),
+                                SimpleNamespace(epoch=1), SimpleNamespace(intake=intake, complete=True))
+            with direct_publication():
+                model.add_file(ModelFile("private-fixture", False))
+
+        turn = RuntimeTurn(
+            MagicMock(), CommandPhases(MagicMock(), MagicMock(), MagicMock()),
+            RuntimeTurnWork(MagicMock(), MagicMock(), update, MagicMock(), MagicMock()),
+            context=lambda: context, persist=lambda: owner._Controller__persist,
+            poll_correlation=lambda: None, logger=owner.logger, decisions=owner.decisions,
+        )
+        waiting = Event()
+        start = history.start
+
+        def observe(*args):
+            wait = start(*args)
+            waiting.set()
+            return wait
+
+        with patch.object(history, "start", side_effect=observe), ThreadPoolExecutor(1) as pool:
+            with lock:
+                future = pool.submit(turn.run)
+                self.assertTrue(waiting.wait(3))
+                # Exercise the complete admin route while all preliminary
+                # runtime probes are busy as well as the publication lock.
+                holders = [_hold_lock(mutex) for mutex in (
+                    owner._Controller__command_queue.mutex, owner._Controller__work_state_lock,
+                    owner._Controller__command_flow_lock, owner._Controller__persist._ControllerPersist__lock,
+                    owner._transfer_settings.lock,
+                )]
+                try:
+                    current = report()
+                    self.assertTrue(all(thread.is_alive() for thread, _ in holders))
+                    self.assertTrue(all(not section["known"] for section in current["runtime_counts"].values()))
+                    live = current["controller_locks"]
+                finally:
+                    for thread, release in holders:
+                        release.set()
+                        thread.join(2)
+                self.assertFalse(future.done())
+                self.assertEqual("waiting", live["waits"][0]["result"])
+                self.assertIsNone(live["progress"][0]["direct_wait_us"])
+            future.result(3)
+        response = report()
+        locks = response["controller_locks"]
+        self.assertNotIn("private-fixture", json.dumps(locks))
+        progress, = locks["progress"]
+        wait, = locks["waits"]
+        self.assertEqual(response["peer_placement"]["native_polls"][0]["accepted_ns"], progress["accepted_ns"])
+        self.assertEqual(progress["turn_ns"], wait["writer_turn_ns"])
+        self.assertEqual(wait["wait_us"], progress["direct_wait_us"])
+        self.assertEqual([wait["sequence"]], progress["direct_wait_sequences"])
+        self.assertEqual([], progress["ready_to_harvest_wait_sequences"])
+        self.assertGreater(wait["wait_us"], 0)
+        self.assertEqual("acquired", wait["result"])
+        self.assertTrue(model.has_root_file("private-fixture"))
+        with patch.object(history, "snapshot", side_effect=RuntimeError):
+            self.assertEqual({"unavailable": "snapshot_failed"}, report()["controller_locks"])
+        metrics.reset()
+        self.assertEqual([], report()["controller_locks"]["waits"])
+        enabled = False
+        self.assertNotIn("controller_locks", report())
+
     def test_trace_health_separates_full_queues_from_other_failures_and_writer_restarts(self):
         context = MagicMock()
         context.args.html_path = "/tmp"

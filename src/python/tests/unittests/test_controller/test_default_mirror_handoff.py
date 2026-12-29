@@ -3,6 +3,7 @@
 import os
 import shutil
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from threading import Event
@@ -47,7 +48,7 @@ def test_default_mirror_retirement_publishes_only_verified_stage_coverage(tmp_pa
 
 
 @contextmanager
-def _default_mirror_controller(tmp_path, trace=None):
+def _default_mirror_controller(tmp_path, trace=None, *, diagnostics=None):
     final, remote = tmp_path / "final", tmp_path / "remote"
     final.mkdir()
     remote.mkdir()
@@ -60,6 +61,8 @@ def _default_mirror_controller(tmp_path, trace=None):
     context.config.file_path = str(tmp_path / "settings.cfg")
     if trace is not None:
         context.breadcrumb_trace = trace
+    if diagnostics is not None:
+        context.performance_diagnostics = diagnostics
     context.config.lftp.use_temp_file = True
     context.config.lftp.num_max_parallel_downloads = 2
     assert context.config.lftp.staging_path is None
@@ -72,6 +75,8 @@ def _default_mirror_controller(tmp_path, trace=None):
 
     def start(runtime, config, logs, monitor, lftp):
         runtime.paths.preflight(config)
+        if diagnostics is not None:
+            monitor.start()
         for process in runtime._processes():
             process.run_init()
 
@@ -80,6 +85,14 @@ def _default_mirror_controller(tmp_path, trace=None):
         owner._lftp_status.refresh_at()
         assert owner._get_lftp_status_snapshot() is None
         result = owner._Controller__lftp_owner.status_future.result(timeout=3)
+        if diagnostics is not None:
+            # Future.result may wake before the done callback. Exercise a
+            # ready-to-harvest window with both producer boundaries present.
+            timing = owner._lftp_status.native_observation
+            deadline = time.monotonic() + 2
+            while "callback_ns" not in timing and time.monotonic() < deadline:
+                time.sleep(.001)
+            assert "callback_ns" in timing
         owner.process()
         assert owner._lftp_status.adopted.statuses is result.statuses and result.complete
 
@@ -93,6 +106,44 @@ def _default_mirror_controller(tmp_path, trace=None):
         yield owner, remote, stage, final, active, local, sources, poll, scanner
     finally:
         owner.exit()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native scanner runtime")
+def test_controller_joins_real_native_harvest_and_counter_attempt(tmp_path):
+    from datetime import datetime
+    from common.performance_diagnostics import PerformanceDiagnosticsCollector
+    from controller.observed_lock import HOLD_LIMIT_NS
+
+    metrics = PerformanceDiagnosticsCollector(lambda: True)
+    generation = metrics.duration_generation()
+    with _default_mirror_controller(tmp_path, diagnostics=metrics) as fixture, patch(
+        "controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.max,
+    ):
+        owner, remote, _, _, active, local, sources, poll, _ = fixture
+        monitor = owner._Controller__lock_monitor
+        assert monitor._thread.is_alive()
+        peer = _running(2, 60)
+        (remote / peer.name).write_bytes(b"z" * 100)
+        for process in active, local, sources:
+            process._ScannerProcess__run_inline_scan()
+        poll([])
+        poll([peer])
+        assert owner._Controller__lftp_owner.status_future is None
+        polls = owner.peer_observations.snapshot(generation)["native_polls"]
+        assert [row["rows"] for row in polls] == [0, 1]
+        snapshot = owner.lock_observations.snapshot(generation, polls, HOLD_LIMIT_NS)
+        assert set(snapshot["holds"]) == {
+            "work_state", "model", "model_listeners", "command_flow", "persist_state", "turn_admission",
+        }
+        progress = snapshot["progress"][-1]
+        assert progress["accepted_ns"] == polls[-1]["accepted_ns"]
+        assert progress["direct_us"] is not None
+        assert progress["ready_to_harvest_us"] == (
+            int(polls[-1]["harvest_ns"]) - int(polls[-1]["callback_ns"])
+        ) // 1000
+        assert progress["ready_to_harvest_wait_us"] == progress["direct_wait_us"] == 0
+    monitor._thread.join(2)
+    assert not monitor._thread.is_alive()
 
 
 def _exercise_mirror_handoff(tmp_path, event, *, trace=None):

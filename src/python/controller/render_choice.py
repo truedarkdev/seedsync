@@ -22,6 +22,7 @@ from model import ActiveProgressOverlay, Model, ModelError, ModelFile
 
 from . import private_observation
 from .completion_trace import CompletionTrace
+from .lock_observation import direct_publication
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildInputs, BuildRoute
 from .root_publication import (
@@ -381,9 +382,11 @@ def select_render(
             update_timing._controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
         with suppress(Exception):
             retired_counter = model.single_active_progress_owner()
-    transfer.progress.publish_direct(
-        model_builder, transfer.rows.consumed, len(transfer.rows.intake.rows), controller._Controller__malformed_status_only_file_ids,
-    )
+    with direct_publication():
+        transfer.progress.publish_direct(
+            model_builder, transfer.rows.consumed, len(transfer.rows.intake.rows),
+            controller._Controller__malformed_status_only_file_ids,
+        )
     direct = transfer.progress.direct
     if transfer.observations.selected:
         with private_observation.observe_phase(transfer.observations.selected, "terminal_overlay_admission"):

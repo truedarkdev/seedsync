@@ -1,0 +1,170 @@
+"""Exercise the raw acquisition path with a deliberately held controller lock."""
+
+import json
+from threading import Event, Thread
+from time import monotonic_ns
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from controller.lock_observation import accepted_poll, direct_publication, writer_turn
+from controller.observed_lock import ControllerLockMonitor, HOLD_LIMIT_NS, ObservedLock
+
+
+class TestLockObservation(TestCase):
+    def setUp(self):
+        self.metrics = Mock()
+        self.metrics.observation_generation.return_value = 1
+        self.lock = ObservedLock("model", Mock(), reentrant=True)
+        self.monitor = ControllerLockMonitor((self.lock,), self.metrics)
+        self.history = self.monitor.observations
+        self.polls = []
+
+    def snapshot(self):
+        return self.history.snapshot(1, self.polls, HOLD_LIMIT_NS)
+
+    def test_writer_and_bystander_have_different_effects(self):
+        for writer in (True, False):
+            with self.subTest(writer=writer):
+                self._held(writer)
+
+    def _held(self, writer):
+        launched = Event()
+        resumed = Event()
+        original = self.history.start
+
+        def observe(*args):
+            wait = original(*args)
+            launched.set()
+            return wait
+
+        def acquire():
+            with self.lock:
+                resumed.set()
+
+        def run():
+            if not writer:
+                acquire()
+                return
+            with writer_turn(self.lock):
+                callback = monotonic_ns()
+                acquire()
+                accepted = monotonic_ns()
+                self.polls.append(dict(callback_ns=str(callback), harvest_ns=str(accepted), accepted_ns=str(accepted)))
+                accepted_poll(1, accepted)
+                with direct_publication():
+                    pass
+
+        thread = Thread(target=run)
+        with patch.object(self.history, "start", side_effect=observe):
+            with self.lock, self.lock:
+                thread.start()
+                self.assertTrue(launched.wait(2))
+                if not writer:
+                    with writer_turn(self.lock):
+                        callback = monotonic_ns()
+                        self.assertFalse(resumed.wait(.03))
+                        accepted = monotonic_ns()
+                        self.polls.append(dict(callback_ns=str(callback), harvest_ns=str(accepted), accepted_ns=str(accepted)))
+                        accepted_poll(1, accepted)
+                        with direct_publication():
+                            pass
+                # Some supported runtimes use a coarse monotonic clock.
+                self.assertFalse(resumed.wait(.03))
+                sample = self.history.snapshot(1, self.polls, 1)
+                row = sample["waits"][-1]
+                self.assertEqual("waiting", row["result"])
+                self.assertEqual(writer, row["writer_turn_ns"] is not None)
+                self.assertEqual("model", row["lock"])
+                self.assertTrue(row["overdue"])
+                self.assertEqual(sample["holds"]["model"], row["initial_owner"])
+                self.assertIn("_held:", row["initial_owner"]["site"])
+                self.assertIn("acquire:", row["site"])
+                self.assertEqual(thread.ident, row["waiter"])
+                if writer:
+                    for _ in range(80):
+                        # A series of unrelated probes cannot erase this wait.
+                        probe = Thread(target=lambda: self.lock.acquire(False))
+                        probe.start()
+                        probe.join(2)
+                    self.assertEqual("waiting", self.snapshot()["waits"][0]["result"])
+            thread.join(2)
+        self.assertTrue(resumed.is_set())
+        sample = self.snapshot()
+        completed = next(item for item in sample["waits"] if item["sequence"] == row["sequence"])
+        self.assertEqual("acquired", completed["result"])
+        self.assertGreater(completed["wait_us"], 0)
+        self.assertIsNotNone(completed["initial_owner"]["end_ns"])
+        self.assertIsNone(sample["holds"]["model"])
+        progress = sample["progress"][-1]
+        self.assertGreater(progress["ready_to_harvest_us"], 0)
+        self.assertEqual(completed["wait_us"] if writer else 0, progress["ready_to_harvest_wait_us"])
+        self.assertEqual([completed["sequence"]] if writer else [], progress["ready_to_harvest_wait_sequences"])
+        self.assertEqual([], progress["direct_wait_sequences"])
+        self.assertEqual(0, progress["direct_wait_us"])
+        self.assertEqual(0, progress["accepted_to_direct_wait_us"])
+
+    def test_timeout_direct_attempt_missing_native_boundary_and_reset(self):
+        held, release = Event(), Event()
+
+        def hold():
+            with self.lock:
+                held.set()
+                release.wait(5)
+
+        thread = Thread(target=hold)
+        thread.start()
+        try:
+            self.assertTrue(held.wait(2))
+            with writer_turn(self.lock):
+                accepted_poll(1, monotonic_ns())
+                self.assertFalse(self.lock.acquire(False, site="/private/fixture"))
+                with direct_publication():
+                    self.assertFalse(self.lock.acquire(timeout=.02))
+                sample = self.snapshot()
+                self.assertNotIn("private", json.dumps(sample))
+                probe, wait = sample["waits"]
+                self.assertEqual(("probe", 0), (probe["result"], probe["wait_us"]))
+                self.assertEqual("timeout", wait["result"])
+                self.assertGreater(wait["wait_us"], 0)
+                progress, = sample["progress"]
+                self.assertEqual(wait["wait_us"], progress["direct_wait_us"])
+                self.assertEqual([wait["sequence"]], progress["direct_wait_sequences"])
+                self.assertIsNone(progress["ready_to_harvest_wait_us"])
+                self.assertEqual([], self.history.snapshot(2, [], HOLD_LIMIT_NS)["waits"])
+                self.metrics.observation_generation.return_value = None
+                self.assertFalse(self.lock.acquire(False))
+                sample = self.snapshot()
+                self.assertEqual(2, len(sample["waits"]))
+                self.assertIsNotNone(sample["last_gap_ns"])
+                self.assertIsNone(sample["progress"][0]["direct_wait_us"])
+                self.assertIsNone(sample["progress"][0]["direct_wait_sequences"])
+        finally:
+            release.set()
+            thread.join(2)
+
+    def test_poll_ready_in_an_unobserved_turn_has_unknown_wait(self):
+        self.metrics.observation_generation.side_effect = [OSError(), 1]
+        with writer_turn(self.lock):
+            callback = monotonic_ns()
+            Event().wait(.03)
+        with writer_turn(self.lock):
+            accepted = monotonic_ns()
+            accepted_poll(1, accepted)
+            self.polls.append(dict(callback_ns=str(callback), harvest_ns=str(accepted), accepted_ns=str(accepted)))
+        progress, = self.snapshot()["progress"]
+        self.assertGreater(progress["ready_to_harvest_us"], 0)
+        self.assertIsNone(progress["ready_to_harvest_wait_us"])
+
+    def test_disabled_failed_and_unblocked_paths_preserve_authority(self):
+        for value in (None, OSError("collector unavailable"), 1):
+            self.metrics.observation_generation.side_effect = [value]
+            with writer_turn(self.lock):
+                with self.lock, self.lock:
+                    self.assertFalse(self.lock.overdue_for_caller())
+                with self.assertRaisesRegex(ValueError, "original"):
+                    with direct_publication():
+                        raise ValueError("original")
+        self.assertEqual(1, self.snapshot()["turn_count"])
+        self.assertEqual([], self.snapshot()["waits"])
+        self.assertTrue(self.lock.acquire(False))
+        self.lock.release()
