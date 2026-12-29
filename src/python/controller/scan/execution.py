@@ -6,10 +6,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, cast
 
-from common.breadcrumb_trace import trace_session_digest
+from common.breadcrumb_trace import breadcrumb_effectively_enabled, trace_session_digest
 from common.performance_diagnostics import FixedDurationRecorder
 from system import SystemFile
 from .contract import IScanner, ScannerError, ScannerResult
+from .staging_origin import StageRun
 from .producer_trace import (
     BreadcrumbEmitter, record_root_shape_breadcrumb, record_scan_breadcrumb,
     scan_failure_origin_fields, scanner_side, terminal_failure_lineage, terminal_source_for_progress,
@@ -201,7 +202,16 @@ def execute_scan(
     """Emit each observation once, including the final aggregate, before tracing delivery."""
     setter = getattr(scanner, "set_scan_target_path_pair_ids", None)
     breadcrumb_setter = getattr(scanner, "set_breadcrumb_trace", None)
+    stage_setter = getattr(scanner, "set_stage_run", None)
     try:
+        if callable(stage_setter) and breadcrumb_trace is not None:
+            with suppress(Exception):
+                if breadcrumb_effectively_enabled(breadcrumb_trace, "scan.authority", "warning"):
+                    selected = next(("selected_" + name.replace("-", "_") for name in (
+                        "queue-local", "transfer-retirement", "placed-child",
+                    ) if flow_id == f"{name}:{generation}"), None)
+                    stage_setter(StageRun(breadcrumb_trace, generation, trace_session_digest(session_token),
+                                          scan_target_path_pair_ids is not None, selected))
         if callable(breadcrumb_setter):
             with suppress(Exception):
                 breadcrumb_setter(breadcrumb_trace)
@@ -230,6 +240,9 @@ def execute_scan(
         return result
     finally:
         scanner.set_progress_callback(None)
+        if callable(stage_setter):
+            with suppress(Exception):
+                stage_setter(None)
         if callable(breadcrumb_setter):
             with suppress(Exception):
                 breadcrumb_setter(None)

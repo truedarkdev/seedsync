@@ -10,6 +10,10 @@ from typing import TypeVar, cast
 
 _Engine = TypeVar("_Engine")
 _Result = TypeVar("_Result")
+SCAN_CALLERS = frozenset({
+    "path_pair_refresh", "debug_full_scan", "priority_fallback", "final_move", "queue_rescan", "delete_local",
+    "manual_move_retry", "transfer_retirement", "failed_completion_move", "auto_purge", "startup_recovery",
+})
 
 
 class StartupOrder:
@@ -35,7 +39,8 @@ class ScanSchedule:
 
     def __init__(self) -> None:
         self.mutex = Lock()
-        self.queue: dict[str | None, None] = {}
+        self.queue: dict[str | None, str] = {}
+        self._admitted_callers: dict[str | None, str] = {}
         self._priority: set[str] = set()
         self._waiting_roots: dict[str | None, set[str]] = {}
         self._first_roots: dict[str | None, set[str]] = {}
@@ -71,7 +76,7 @@ class ScanSchedule:
             earliest = min(self._completion_until.get(pair, 0.) for pair in configured if pair is not None)
             return max(cadence, earliest - monotonic())
 
-    def request(self, pair: str | None, *, first: tuple[str, ...] = ()) -> str:
+    def request(self, pair: str | None, *, first: tuple[str, ...] = (), caller: str = "unspecified") -> str:
         with self.mutex:
             if first:
                 self._waiting_roots.setdefault(pair, set()).update(first)
@@ -82,7 +87,7 @@ class ScanSchedule:
             replacing = pair is None and bool(self.queue)
             if replacing:
                 self.queue.clear()
-            self.queue[pair] = None
+            self.queue[pair] = caller if type(caller) is str and caller in SCAN_CALLERS else "unspecified"
             return "full_replaced" if replacing else "queued"
 
     def prioritize(self, pair: str, active: set[str] | None, *, successor: bool) -> str:
@@ -102,6 +107,9 @@ class ScanSchedule:
                 for pair in priority:
                     self.queue.pop(pair, None)
             periodic = not priority and not self.queue
+            # Retain only the request that admitted this scan. Coalesced
+            # requests can add hints but do not replace its caller.
+            self._admitted_callers = ({pair: "priority" for pair in priority} if priority else self.queue)
             targets = priority or self._take_ordinary()
             if self._completion_until:
                 now = monotonic()
@@ -129,6 +137,10 @@ class ScanSchedule:
         """Only reorder names in the manifest. A hint can never supply a path."""
         first = self._first_roots.get(pair)
         return sorted(names, key=lambda name: name not in first) if first else names
+
+    def visit_origin(self, pair: str | None, name: str) -> tuple[str, bool]:
+        caller = self._admitted_callers.get(pair, self._admitted_callers.get(None, "periodic"))
+        return caller, name in self._first_roots.get(pair, ())
 
     def _take_priority(self) -> set[str]:
         pairs, self._priority = self._priority, set()

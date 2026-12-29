@@ -232,6 +232,7 @@ class SystemScanner:
         self.exclude_suffixes: list[str] = [SystemScanner.__LFTP_STATUS_FILE_SUFFIX]
         self.__staging = staging
         self.__manifest_stage: os.stat_result | None = None
+        self.missing_operation: str | None = None
         # A local unlink may leave a temporary directory entry until the
         # last reader closes. Keep raw and remote enumeration unchanged.
         self.__skip_unlinked_fuse = staging or local_library
@@ -391,16 +392,22 @@ class SystemScanner:
 
         previous_root_name = self.__active_root_name
         self.__active_root_name = name
+        self.missing_operation = None
+        operation = "ordinary_stat"
         try:
             try:
                 info = os.stat(path)
             except FileNotFoundError:
                 if not temp_path:
+                    self.missing_operation = operation
                     return None
                 path = temp_path
+                operation = "temporary_stat"
                 info = os.stat(path)
                 if not stat.S_ISREG(info.st_mode):
+                    self.missing_operation = "temporary_type"
                     return None
+            operation = "temporary_read" if path == temp_path else "ordinary_read"
             return self.__create_system_file(
                 PseudoDirEntry(
                     name=name, path=path, is_dir=stat.S_ISDIR(info.st_mode) and not os.path.islink(path), stat=info,
@@ -409,7 +416,8 @@ class SystemScanner:
         except PermissionError as error:
             self.__denied(path, error)
             return None
-        except FileNotFoundError:
+        except FileNotFoundError as error:
+            self.missing_operation = "sidecar_open" if error.filename == path + self.__LFTP_STATUS_FILE_SUFFIX else operation
             return None
         finally:
             self.__active_root_name = previous_root_name
@@ -821,6 +829,19 @@ class SystemScanner:
             return False
         current = os.lstat(self.path_to_scan)
         return stat.S_ISDIR(current.st_mode) and os.path.samestat(before, current)
+
+    def manifest_stage_state(self) -> str:
+        """Diagnostic recheck only. A lost manifest entry need not mean a lost base."""
+        try:
+            if self.__manifest_stage is None:
+                return "unknown"
+            return "same" if self.__same_manifest_stage() else "unverified"
+        except FileNotFoundError:
+            return "missing"
+        except PermissionError:
+            return "denied"
+        except OSError:
+            return "unknown"
 
     def __entries(self, path: str, *, hidden: bool) -> Iterator[os.DirEntry[str]]:
         try:

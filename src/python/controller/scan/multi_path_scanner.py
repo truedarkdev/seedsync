@@ -6,6 +6,7 @@ from typing import Callable, List, Optional
 from .schedule import ScanSchedule, StartupOrder, run_bounded
 from .contract import IScanner, ScannerError, ScanProgressCallback, Traversal
 from .local_scanner import LocalScanner
+from .staging_origin import StageRun
 from .remote_scanner import GenerationInstall, RemoteScanLease, RemoteScanner
 from common import overrides
 from common.performance_diagnostics import (
@@ -51,6 +52,10 @@ class MultiPathLocalScanner(IScanner):
             setter = getattr(scanner, "set_breadcrumb_trace", None)
             if callable(setter):
                 setter(breadcrumb_trace)
+
+    def set_stage_run(self, run: StageRun | None) -> None:
+        for scanner in self.__scanners:
+            scanner.set_stage_run(run)
 
     def private_terminal_source(self, path_pair_id: Optional[str]) -> Optional[dict[str, object]]:
         matches = [scanner for scanner in self.__scanners if scanner.path_pair_id == path_pair_id]

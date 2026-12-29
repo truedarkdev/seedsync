@@ -5,6 +5,7 @@ import os
 import json
 import stat
 import time
+from contextlib import suppress
 from datetime import datetime
 from typing import List, Optional
 
@@ -12,6 +13,7 @@ from .contract import IScanner, ScannerError, ScanProgressCallback, Traversal
 from .coverage import TraversalGaps
 from .local_manifest import LocalRootManifest, confirm_final_folder
 from .schedule import ScanSchedule
+from .staging_origin import StageRun, StageVisit
 from common import overrides, Localization, Constants
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import (
@@ -75,6 +77,7 @@ class LocalScanner(IScanner):
         self.__path_pair_name = path_pair_name
         self.__progress_callback: Optional[ScanProgressCallback] = None
         self.__schedule: ScanSchedule | None = None
+        self.__stage_run: StageRun | None = None
         self.__performance_diagnostics = performance_diagnostics
         self.__breadcrumb_trace: object = None
         self.__terminal_manifest: dict[str, dict[str, object]] = {}
@@ -193,6 +196,9 @@ class LocalScanner(IScanner):
 
     def bind_schedule(self, schedule: ScanSchedule) -> None:
         self.__schedule = schedule
+
+    def set_stage_run(self, run: StageRun | None) -> None:
+        self.__stage_run = run
 
     def set_breadcrumb_trace(self, breadcrumb_trace: object) -> None:
         """Forward the worker-local emitter to all owned system scanners."""
@@ -509,16 +515,30 @@ class LocalScanner(IScanner):
                 parts[0] == self.__path_pair_id and ModelFile.build_file_id(parts[1], parts[0]) == target
         except Exception:
             pass
+        stage_visit = None
+
         def manifest_names(scanner: SystemScanner, role: str) -> List[str]:
-            if not capture_manifest:
-                return scanner.root_names()
-            try:
-                observer = self.__terminal_manifest_observer(role)
-            except Exception:
-                self.__terminal_manifest[role] = {"hidden_candidates": [], "candidates_omitted": True,
-                                                  "candidate_outcome": "manifest_observer_failed"}
-                return scanner.root_names()
-            return scanner.root_names(observer)
+            nonlocal stage_visit
+            observer = None
+            if capture_manifest:
+                try:
+                    observer = self.__terminal_manifest_observer(role)
+                except Exception:
+                    self.__terminal_manifest[role] = {"hidden_candidates": [], "candidates_omitted": True,
+                                                      "candidate_outcome": "manifest_observer_failed"}
+            if role == "staging" and self.__stage_run is not None:
+                with suppress(Exception):
+                    stage_visit = StageVisit(self.__stage_run, self.__use_temp_file)
+            if stage_visit is None:
+                return scanner.root_names(observer) if observer else scanner.root_names()
+
+            def observe(entry):
+                if observer:
+                    with suppress(Exception):
+                        observer(entry)
+                stage_visit.observe(entry)
+
+            return scanner.root_names(observe)
         try:
             self.__scanner.reset_scan_errors()
             if self.__staging_scanner is not None:
@@ -660,6 +680,10 @@ class LocalScanner(IScanner):
                         # Final roots.  A vanished root must not be published
                         # as a complete authoritative absence.
                         self.__record_missing_root("staging")
+                        if stage_visit is not None:
+                            with suppress(Exception):
+                                stage_visit.missing(self.__path_pair_id, root_name, self.__staging_scanner,
+                                                    self.__local_path, root_name in root_names, self.__schedule)
                         try:
                             if capture_manifest and root_name == parts[1] and self.__terminal_regular_lineage is not None:
                                 self.__terminal_regular_lineage.update(state="failed", root_outcome="missing_staging",

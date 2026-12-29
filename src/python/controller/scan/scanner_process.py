@@ -29,7 +29,7 @@ from system import SystemFile
 from .contract import IScanner, ScannerError as ScannerError, ScannerResult, ScanProgressCallback as ScanProgressCallback
 from .execution import execute_scan
 from .directory_readers import DirectoryReaders
-from .schedule import ScanSchedule, StartupOrder
+from .schedule import SCAN_CALLERS, ScanSchedule, StartupOrder
 from .producer_trace import (
     BreadcrumbEmitter as _BreadcrumbEmitter, build_root_shape_details, record_root_shape_breadcrumb,
     record_scan_breadcrumb as _record_scan_breadcrumb, scanner_side as _scanner_side,
@@ -1217,17 +1217,13 @@ class ScannerProcess:
                 requested_generation = self.__scan_generation
             except Exception:
                 trace_enabled = False
-        decision = target_queue.request(path_pair_id, first=first)
+        decision = target_queue.request(path_pair_id, first=first, caller=caller)
         assert self.__wake_event is not None
         self.__wake_event.set()
         if trace_enabled:
             try:
                 scan_run_ref = trace_session_digest(self.__session_token)
-                caller = caller if isinstance(caller, str) and caller in {
-                    "path_pair_refresh", "debug_full_scan", "priority_fallback",
-                    "final_move", "queue_rescan", "delete_local", "manual_move_retry",
-                    "transfer_retirement", "failed_completion_move", "auto_purge", "startup_recovery",
-                } else "unspecified"
+                caller = caller if type(caller) is str and caller in SCAN_CALLERS else "unspecified"
                 self.__record_breadcrumb("force_scan", {
                     "decision": decision,
                     "request_correlation": _scan_pair_trace_token(path_pair_id),
