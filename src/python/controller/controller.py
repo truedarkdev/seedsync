@@ -1014,6 +1014,9 @@ class Controller:
             and status.start_peer_poll(
                 self._pending_completions, self.__is_explicitly_stopped, self.__pending_queues,
                 self.__active_downloading_file_names, self._startup_recovery.complete,
+                current_row=(self.__model_builder.get_lftp_status if self._pending_completions
+                             and len(self.__active_downloading_file_names) >= 2
+                             and not self._transfer_settings.pending() and not queue_busy(self.__command_queue) else None),
             )
         )
         self._has_current_complete_lftp_membership = status.has_current_complete_membership

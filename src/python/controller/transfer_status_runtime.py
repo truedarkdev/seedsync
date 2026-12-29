@@ -15,11 +15,11 @@ from model.transfer import TransferKind, TransferStatus
 from transfer.observation import only_reserved_launches
 
 from .lftp_operation_owner import LftpOperationOwner, poll_lftp_status
-from .lftp_status_intake import LftpStatusState, StatusReceipt
+from .lftp_status_intake import LftpStatusState, StatusReceipt, positive_running_mirror_identity
 from .poll_trace import PollTrace
 
 if TYPE_CHECKING:
-    from .pending_completion import PendingCompletions
+    from .pending_completion import PendingCompletions, PendingCompletionSnapshot
     from .queue_dispatch_registry import QueueDispatchRegistry
     from common import Context
     from lftp import Lftp
@@ -53,6 +53,41 @@ class CensusListeners:
     discard_child_receipts: Callable[[], None]
     observe_children: Callable[[list[TransferStatus], tuple], None]
     resolve_stops: Callable[[tuple, bool, int, bool], None]
+
+
+def _active_peers(
+        receipt: StatusReceipt, waiting: PendingCompletionSnapshot,
+        visible: Sequence[tuple[str, str | None, str | None]], stopped: Callable[[str, str | None], bool],
+        current_row: Callable[[str], TransferStatus | None],
+) -> bool:
+    """Recognize already consumed native jobs, never pending dispatches or new owners."""
+    if (len(visible) < 2 or not waiting.file_ids or receipt.exits or receipt.census is None
+            or any(not name or "/" in name for name, _, _ in waiting.entries)):
+        return False
+    membership = receipt.membership_states(receipt.statuses, receipt.epoch)
+    if membership is None or any(state is None for state in membership):
+        return False
+    running = set()
+    seen = set()
+    regular = False
+    for row, identity in zip(receipt.statuses, receipt.census[0], strict=True):
+        key = row.file_id
+        if (not row.path_pair_id or not row.name or "/" in row.name or key in waiting.file_ids
+                or key in seen or stopped(row.name, row.path_pair_id) or current_row(key) is not row
+                or identity != (key, row.path_pair_id, row.remote_path, row.local_path,
+                                row.type, row.state, row.job_correlation)):
+            return False
+        seen.add(key)
+        if row.type is TransferKind.SEGMENTED:
+            if row.state is TransferStatus.State.QUEUED:
+                continue
+            regular = True
+        elif positive_running_mirror_identity(row) is None:
+            return False
+        if row.state is not TransferStatus.State.RUNNING:
+            return False
+        running.add((row.name, row.path_pair_id, row.path_pair_name))
+    return regular and len(running) == len(visible) and running == set(visible)
 
 
 class TransferStatusRuntime:
@@ -103,7 +138,7 @@ class TransferStatusRuntime:
     def start_peer_poll(
             self, pending: PendingCompletions, stopped: Callable[[str, str | None], bool],
             queued: QueueDispatchRegistry, visible: Sequence[tuple[str, str | None, str | None]],
-            recovered: bool,
+            recovered: bool, *, current_row: Callable[[str], TransferStatus | None] | None = None,
     ) -> bool:
         """Start a due read before scan intake after a slow render or during regular retirement.
 
@@ -144,6 +179,13 @@ class TransferStatusRuntime:
         waiting = pending.snapshot()
         if None in waiting.by_pair:
             return False
+        # A scan can otherwise render these cached peers and immediately
+        # repeat the whole build when the disjoint completion gate reopens.
+        # The existing one-turn handoff always runs intake on the next turn.
+        if (recovered and not queued and current_row is not None
+                and _active_peers(receipt, waiting, visible, stopped, current_row)):
+            self.poll_snapshot()
+            return owner.status_future is not None
         if receipt is state.render_overrun:
             # A disjoint folder or an ordinary scan can also keep the
             # controller busy. Never infer ownership of nested paths here.
