@@ -1086,6 +1086,8 @@ class ModelUpdater:
                     binding = move_publication_binding(controller, file_id, pair_id)
                     completions.folders.retire(
                         file_id, name, pair_id, retired_jobs.get(file_id), local_process, binding,
+                        remote_scans=getattr(controller, "_Controller__progressive_remote_scan_state", None),
+                        builder=getattr(controller, "_Controller__model_builder", None),
                     )
                     completions.regular.retire(
                         file_id, name, pair_id, retired_jobs.get(file_id), binding,

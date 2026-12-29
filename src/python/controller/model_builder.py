@@ -2830,9 +2830,11 @@ class ModelBuilder:
         event = self.__invalidations.tokens.get(token)
         return event is not None and event[1] == frozenset({file_id})
 
+    def get_active_source_root(self, file_id: str) -> SystemFile | None:
+        return self.__active_sources.roots.get(file_id)
+
     def active_staging_custody(self, file_id: str) -> Optional[tuple]:
-        """Use the already-scanned inode membership of one exact staged root."""
-        return self.scanned_staging_custody(self.__active_sources.roots.get(file_id))
+        return self.scanned_staging_custody(self.get_active_source_root(file_id))
 
     @staticmethod
     def scanned_staging_custody(root: Optional[SystemFile]) -> Optional[tuple]:
@@ -2840,8 +2842,7 @@ class ModelBuilder:
         if root is None:
             return None
         work = [((), root)]
-        identities = set()
-        entries = []
+        identities, entries = set(), []
         while work:
             path, node = work.pop()
             witness = node.active_stat_witness

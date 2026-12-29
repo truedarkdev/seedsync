@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from threading import Event
 from unittest.mock import MagicMock, patch
 
@@ -14,11 +15,20 @@ from controller import Controller, ControllerPersist
 from controller.command_cleanup import DeleteCommand
 from controller.model_query import render_model_records
 from controller.scan import LocalScanner, MultiPathLocalScanner
+from controller.scan.contract import ScannerError
 from lftp import Lftp, LftpJobStatus
 from model import VersionOnlyModelListener
 from tests.unittests.test_controller import test_controller as startup
 from tests.unittests.test_controller.test_deferred_regular_handoff import _record, _running
 from tests.unittests.test_controller.test_independent_download_updates import _submit
+from tests.unittests.test_controller.test_scan.test_partial_coverage import _during_local_scan
+
+
+_PARTIAL = (
+    "nonzero", "late", "nonzero_local", "refreshing", "remote_failed", "source_changed", "active_reset",
+    "expired", "reconfigured", "wrong_session", "late_stale", "late_retimed", "late_active_reset",
+    "late_replaced", "after_reset",
+)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Stage identity")
@@ -27,6 +37,16 @@ from tests.unittests.test_controller.test_independent_download_updates import _s
     "stale", "failed", "busy", "modified", "hardlink", "symlink", "reset", "pre_retirement", "retimed",
 ])
 def test_default_mirror_retirement_never_displays_three_writers(tmp_path, event):
+    _exercise_mirror_handoff(tmp_path, event)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Stage identity")
+@pytest.mark.parametrize("event", _PARTIAL)
+def test_default_mirror_retirement_publishes_only_verified_stage_coverage(tmp_path, event):
+    _exercise_mirror_handoff(tmp_path, event)
+
+
+def _exercise_mirror_handoff(tmp_path, event):
     final, remote = tmp_path / "final", tmp_path / "remote"
     final.mkdir()
     remote.mkdir()
@@ -82,14 +102,28 @@ def test_default_mirror_retirement_never_displays_three_writers(tmp_path, event)
         for process in active, local, sources:
             process._ScannerProcess__run_inline_scan()
         poll([])
-        poll([mirror, peer])
+        queued = LftpJobStatus(3, LftpJobStatus.Type.PGET, LftpJobStatus.State.QUEUED, successor.name, "")
+        queued.path_pair_id = "one"
+        before = [mirror, peer, queued] if event in _PARTIAL else [mirror, peer]
+        poll(before)
         (stage / folder).mkdir()
+        prior = event in _PARTIAL
+        if prior:
+            for name in "abc":
+                (stage / folder / (name + ".lftp")).write_bytes(b"x" * 1000)
+            (stage / folder / "a.lftp.lftp-pget-status").write_text("size=1000\n0.pos=66\n")
         active._ScannerProcess__run_inline_scan()
         mirror_start = active._ScannerProcess__queue.queue[-1].scan_started_at
-        poll([mirror, peer])
+        poll(before)
         key = mirror.file_id
-        assert _record(owner, key)["local_size"] == 0
+        assert _record(owner, key)["local_size"] == (66 if prior else 0)
+        if prior:
+            assert _record(owner, successor.file_id)["view"]["status"] == "queued"
         assert owner._Controller__model_builder.get_local_source_root(key) is None
+        if prior:
+            (stage / folder / "a.lftp.lftp-pget-status").unlink()
+            for name in "abc":
+                (stage / folder / (name + ".lftp")).rename(stage / folder / name)
         for name in "abc":
             shutil.copy2(remote / folder / name, stage / folder / name)
         if event == "replacement":
@@ -129,12 +163,16 @@ def test_default_mirror_retirement_never_displays_three_writers(tmp_path, event)
 
         def finish(*args, **kwargs):
             result = build(*args, **kwargs)
-            if event in ("local", "both"):
+            if event in ("local", "both", "nonzero_local"):
                 local._ScannerProcess__run_inline_scan()
-            if event != "local":
+            if event not in ("local", "nonzero_local") and not event.startswith("late"):
+                if event == "reconfigured":
+                    owner._path_pair_refresh.request(lambda: True)
+                if event == "wrong_session":
+                    sources._ScannerProcess__session_token = "another"
                 active.run_loop()
                 latest = active._ScannerProcess__queue.queue[-1]
-                if event == "reset":
+                if event in ("reset", "active_reset"):
                     leaf.write_bytes(b"")
                     local._ScannerProcess__run_inline_scan()
                 if event == "retimed":
@@ -150,7 +188,70 @@ def test_default_mirror_retirement_never_displays_three_writers(tmp_path, event)
                     active._ScannerProcess__queue.mutex.acquire()
             return result
 
-        if event == "held":
+        if event == "source_changed":
+            os.utime(remote / folder / "a", (1600000000,) * 2)
+            sources._ScannerProcess__run_inline_scan()
+        elif event == "remote_failed":
+            with patch.object(scanner, "scan", side_effect=ScannerError("unavailable", recoverable=True)):
+                sources._ScannerProcess__run_inline_scan()
+
+        if event in ("refreshing", "expired", "after_reset") or event.startswith("late"):
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(sources, "run_loop", sources._ScannerProcess__run_inline_scan))
+                (remote / "a-remote").write_bytes(b"other")
+                stack.enter_context(_during_local_scan(sources, "a-remote"))
+                if event == "expired":
+                    snapshot = build
+
+                    def expire(*args, **kwargs):
+                        result = snapshot(*args, **kwargs)
+                        stack.enter_context(patch("controller.pending_folder.monotonic", return_value=float("inf")))
+                        return result
+
+                    build = expire
+                with patch.object(builder, "build_model", finish):
+                    poll([peer, successor])
+                state = owner.scans.evidence()
+                assert "one" not in state.remote_pairs and state.remote_progressive.refreshing("one")
+                if event == "after_reset":
+                    assert _record(owner, key)["view"]["status"] == "moving"
+                    leaf.write_bytes(b"")
+                    active.run_loop()
+                    builder.request_rebuild()
+                    poll([_running(2, 72), _running(3, 17)])
+                    assert not _record(owner, key)["complete_local_coverage"]
+                if event == "refreshing":
+                    assert _record(owner, key)["view"]["status"] == "moving"
+                    assert not active._ScannerProcess__queue.empty()
+                    builder.request_rebuild()
+                    poll([_running(2, 72), _running(3, 17)])
+                    assert _record(owner, key)["view"]["status"] == "moving"
+                    assert _record(owner, peer.file_id)["view"]["percent"] == 72
+                if event.startswith("late"):
+                    assert _record(owner, key)["view"]["status"] == "downloading"
+                    (stage / "z-peer").write_bytes(b"waiting")
+                    if event == "late_replaced":
+                        (stage / folder).rename(stage / "other")
+                        shutil.copytree(remote / folder, stage / folder)
+                    if event == "late_retimed":
+                        os.utime(leaf, (1600000000,) * 2)
+                    stack.enter_context(patch.object(local, "run_loop", local._ScannerProcess__run_inline_scan))
+                    stack.enter_context(_during_local_scan(local, "z-peer"))
+                    if event == "late_active_reset":
+                        leaf.write_bytes(b"")
+                    active.run_loop()
+                    builder.request_rebuild()
+                    poll([peer, successor])
+                    if event == "late_stale":
+                        with local.root_scan_admission_lock:
+                            local._ScannerProcess__admit_scan_generation_locked({"one"})
+                    builder.request_rebuild()
+                    poll([peer, successor])
+                    file = model.get_file(key)
+                    assert owner.scans.proof(file, allow_reconciled=True) is None
+                    if event == "late":
+                        assert owner.scans.local_directory_receipt(file) is not None
+        elif event == "held":
             started, release = Event(), Event()
             read = os.scandir
 
@@ -189,14 +290,32 @@ def test_default_mirror_retirement_never_displays_three_writers(tmp_path, event)
             rows = [entry.record() for entry in revision]
             render_model_records({"records": rows})
             views.append(tuple(row["view"]["visible_status"] for row in rows))
-        expected = "moving" if event in ("active", "both") else "default"
-        assert views == [(expected, "downloading", "default"), (expected, "downloading", "downloading")], views
-        if expected == "moving":
+        if event == "remote_failed":
+            assert owner.scans.evidence().remote_progressive.failure_pending("one", folder)
+        proved = event in ("active", "both", "refreshing", "nonzero", "nonzero_local")
+        expected = "moving" if proved else "downloading" if prior else "default"
+        handoff = [(expected, "downloading", "queued" if prior else "default"), (expected, "downloading", "downloading")]
+        if event == "late":
+            handoff.append(("moving", "downloading", "downloading"))
+        if event == "after_reset":
+            assert views[:2] == [("moving", "downloading", "queued"), ("moving", "downloading", "downloading")]
+            assert views[-1] == ("downloading", "downloading", "downloading")
+        elif event.startswith("late_"):
+            # Additional peer revisions may publish while the root is fenced.
+            assert views[:2] == handoff and all(view == handoff[-1] for view in views[2:]), views
+        elif event == "refreshing":
+            handoff += [("moving", "downloading", "downloading")] * 2
+            assert views == handoff, views
+        else:
+            assert views == handoff, views
+
+        if proved or event == "late":
             record = _record(owner, key)
             assert not record["view"]["actions"] and record["view"]["percent"] == 100
             assert record["transferred_size"] == 2987 and record["view"]["transferred"] == 3000
-            assert not active._ScannerProcess__queue.empty()
-            assert all(not root.is_staging for root in active._ScannerProcess__queue.queue[-1].files)
+            if proved and event not in ("nonzero_local", "refreshing"):
+                assert not active._ScannerProcess__queue.empty()
+                assert all(not root.is_staging for root in active._ScannerProcess__queue.queue[-1].files)
         assert not (final / folder).exists() and key in owner._pending_completions
     finally:
         owner.exit()

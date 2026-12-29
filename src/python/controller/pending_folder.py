@@ -32,6 +32,25 @@ class MirrorRetirement(NamedTuple):
     identity: tuple[int, str]
     baseline: ScanToken
     binding: MoveBinding
+    source: tuple[str, str] | None
+    custody: tuple | None
+    deadline: float
+
+    def matches_source(self, remote: SystemFile | None, scans, scanner) -> bool:
+        """A routine refresh can retain a known source for display only."""
+        if (remote is None or self.source is None or monotonic() >= self.deadline
+                or scans is None or scanner is None or self.source[0] != scanner.session_token
+                or self.source[0] != scans.session_token or remote.scan_incomplete):
+            return False
+        pair, name = remote.path_pair_id, remote.name
+        if scans.failure_pending(pair, name) or scans.has_root_move_invalidation(pair, name):
+            return False
+        accepted = scans.accepted_root_source(pair, name)
+        if accepted is None or accepted[0] is not remote or accepted[1] != self.source[1]:
+            return False
+        key = pair, name
+        visible, observed = scans.select_roots({key})
+        return visible.get(key) is remote and observed.get(key, remote) is remote
 
 
 class FolderHandoffs:
@@ -74,7 +93,7 @@ class FolderHandoffs:
                 and 0 < previous.local_size <= current.local_size)
 
     def retire(self, file_id: str, name: str, pair: str | None, job: object, scanner: object,
-               binding: MoveBinding | None = None) -> None:
+               binding: MoveBinding | None = None, *, remote_scans=None, builder=None) -> None:
         self._mirrors.pop(file_id, None)
         identity = completion_job_identity(job)
         if identity is None or identity[1] not in {kind.value for kind in FOLDER_KINDS}:
@@ -82,9 +101,17 @@ class FolderHandoffs:
         token = read_scan_token((getattr(scanner, "session_token", None), getattr(scanner, "generation", None)),
                                 bounded=True)
         if token is not None:
-            self._waiting[file_id] = (name, pair, token, monotonic() + 60)
+            deadline = monotonic() + 60
+            self._waiting[file_id] = (name, pair, token, deadline)
             if identity[1] == TransferKind.FOLDER_WORK.value and binding is not None:
-                self._mirrors[file_id] = MirrorRetirement(identity, token, binding)
+                source = None
+                if isinstance(getattr(remote_scans, "session_token", None), str):
+                    accepted = remote_scans.accepted_root_source(pair, name)
+                    if accepted is not None:
+                        source = remote_scans.session_token, accepted[1]
+                capture = getattr(builder, "active_staging_custody", None)
+                custody = capture(file_id) if callable(capture) else None
+                self._mirrors[file_id] = MirrorRetirement(identity, token, binding, source, custody, deadline)
 
     def reconcile(
             self, session: object, generation: object, scans: FolderScans | None,
@@ -211,13 +238,14 @@ def staged_partial_folders(candidate, pending_ids, allowed, resolve) -> set[str]
     return staged
 
 
-def verified_active_mirror(builder, file: ModelFile, remote: SystemFile | None, active: SystemFile | None) -> bool:
-    """Preview a bounded flat mirror from the original unread Active snapshot only."""
+def verified_active_mirror(
+        custody: tuple | None, file: ModelFile, remote: SystemFile | None, active: SystemFile | None,
+) -> bool:
+    """Compare a bounded flat mirror against the writer's original Stage membership."""
     if (active is None or remote is None or remote.path_pair_id != file.path_pair_id
             or active.size != remote.size or remote.size != file.remote_size or not remote.is_dir
             or active.name != file.name or active.path_pair_id != file.path_pair_id):
         return False
-    custody = builder.active_staging_custody(file.file_id)
     if (not custody or custody[0][0] != () or active.active_stat_witness != custody[0][1]
             or custody[0][1][-1] != "named_ctime"):
         return False
@@ -233,6 +261,8 @@ def verified_active_mirror(builder, file: ModelFile, remote: SystemFile | None, 
         observed[(child.name,)] = witness[:3]
     if any(observed.get(path) != witness[:3] for path, witness in custody[1:]):
         return False
+    if active.is_staging:
+        return verified_complete_transfer_tree(remote, active) is not None
     # Staging flags are set at adoption. Never mutate the queued input.
     staged = active.copy(children=[child.copy(is_staging=True) for child in children], is_staging=True)
     return verified_complete_transfer_tree(remote, staged) is not None

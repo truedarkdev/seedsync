@@ -7,6 +7,7 @@ from __future__ import annotations
 from contextlib import closing, suppress
 
 from functools import partial
+from itertools import islice
 from typing import Callable, Optional, Sequence, TYPE_CHECKING
 
 from common.performance_diagnostics import (
@@ -28,13 +29,14 @@ from .model_diff_publication import (
 )
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
-from .pending_folder import FolderEvidence, credit_moving_checkpoint, retains_activity, verified_active_mirror
+from .pending_folder import FolderEvidence, MirrorRetirement, credit_moving_checkpoint, retains_activity, verified_active_mirror
 from .regular_handoff import deferred_regular_row, project_regular_handoff, unchanged_stage
 from .pending_completion_proof import (
     CompletionRoute,
 )
 from .checkpoint_release import CheckpointSources
 from .scan.scanner_process import ScannerProcess, force_scan_with_caller
+from .scan.authority import datetime_strictly_after
 from .completion_history import CompletionHistory, completed_scopes
 
 from .update_timing import _ModelFinalizationBreadcrumbSpan
@@ -52,6 +54,8 @@ from .omitted_stage import display_rows
 from .render_observation import RenderObservation, trace_candidates
 
 if TYPE_CHECKING:
+    from system import SystemFile
+    from .scan.progressive import _ProgressiveScanAccumulator
     from .pending_completion import PendingCompletions
 
 
@@ -97,6 +101,46 @@ class CandidateDiff:
                 and (proof := self.moves.controller.scans.proof(file, allow_reconciled=True)) is not None
                 and proof[0] is local)
 
+    def _mirror_preview(
+            self, old: ModelFile, new: ModelFile, retired: MirrorRetirement, remote: SystemFile | None,
+            local: SystemFile | None, scans: _ProgressiveScanAccumulator, *, terminal: bool, covered: bool,
+    ) -> bool:
+        """Verify Stage for display independently of pair-wide placement permission."""
+        controller = self.moves.controller
+        key, pair = new.file_id, new.path_pair_id
+        provenance = controller._Controller__pending_completion_progress.record(key).provenance()
+        receipt = provenance.publication
+        if (pair is None or (pair, new.name) in self.candidate.scan_wave.result.remote_touched
+                or not provenance.committed or provenance.identity != retired.identity
+                or receipt is None or receipt.job_identity != retired.identity or receipt.retired_at is None):
+            return False
+        progress = controller.scans.evidence().remote_progressive
+        if (progress is None or not (covered or progress.refreshing(pair))
+                or not retired.matches_source(remote, progress, controller._Controller__remote_scan_process)):
+            return False
+        if terminal:
+            token = controller.scans.local_directory_receipt(new)
+            if (token is None or token[0] != retired.baseline[0] or token[1] <= retired.baseline[1]
+                    or local is None or local is not self.candidate.model_builder.get_local_source_root(key)):
+                return False
+            started = scans.current_root_scan_source_started_at(pair, new.name, *token)
+            builder = self.candidate.model_builder
+            leaves = tuple(islice(local.iter_children(), 64))
+            return (datetime_strictly_after(started, receipt.retired_at) is True
+                    and len(leaves) < 64 and all(not leaf.is_dir and leaf.is_staging for leaf in leaves)
+                    and verified_active_mirror(retired.custody, new, remote, builder.get_active_source_root(key))
+                    and verified_complete_transfer_tree(remote, local) is not None)
+        process = controller._Controller__active_scan_process
+        if (not isinstance(process, ScannerProcess) or local is not None or key not in self.pending.folders
+                or self.candidate.scan_wave.drain.active is not None or old.local_size != new.local_size
+                or old.local_modified_timestamp != new.local_modified_timestamp
+                or old.local_created_timestamp != new.local_created_timestamp):
+            return False
+        staged = process.published_active_directory(
+            pair, new.name, receipt.retired_at, controller._Controller__local_scan_process,
+        )
+        return verified_active_mirror(retired.custody, new, remote, staged)
+
     def _deferred_mirror(self, old: ModelFile, new: ModelFile) -> ModelFile | None:
         key, pair = new.file_id, new.path_pair_id
         retired = self.pending.folders.mirror(key)
@@ -133,23 +177,13 @@ class CandidateDiff:
                     and proof[2] > retired.baseline[1] and verified_complete_transfer_tree(remote, local) is not None)
         if not verified:
             scans = self.candidate.folders.local_scans()
-            if (scans is not None and not scans.has_root_move_invalidation(pair, new.name)
-                    and (pair in self.candidate.evidence.remote_pairs or controller.scans.remote_covered(new))):
-                if active_zero:
-                    process = controller._Controller__active_scan_process
-                    provenance = controller._Controller__pending_completion_progress.record(key).provenance()
-                    receipt = provenance.publication
-                    if (isinstance(process, ScannerProcess) and local is None
-                            and self.candidate.scan_wave.drain.active is None
-                            and (pair, new.name) not in self.candidate.scan_wave.result.remote_touched
-                            and provenance.committed and provenance.identity == retired.identity
-                            and receipt is not None and receipt.job_identity == retired.identity
-                            and receipt.retired_at is not None):
-                        staged = process.published_active_directory(
-                            pair, new.name, receipt.retired_at, controller._Controller__local_scan_process,
-                        )
-                        verified = verified_active_mirror(self.candidate.model_builder, new, remote, staged)
-                else:
+            if scans is not None and not scans.has_root_move_invalidation(pair, new.name):
+                covered = pair in self.candidate.evidence.remote_pairs or controller.scans.remote_covered(new)
+                if (waiting and local is None) or (terminal and not covered):
+                    verified = self._mirror_preview(
+                        old, new, retired, remote, local, scans, terminal=terminal, covered=covered,
+                    )
+                if not verified and not active_zero and covered:
                     process = controller._Controller__local_scan_process
                     if isinstance(process, ScannerProcess):
                         staged = process.published_local_directory(pair, new.name, retired.baseline)
