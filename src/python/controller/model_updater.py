@@ -2282,6 +2282,9 @@ class ModelUpdater:
             },
         )
 
+    def _continues_regular_counter(self, row: TransferStatus) -> bool:
+        return self._checkpoint_ownership.continues(_checkpoint_scope(self._controller), row)
+
     def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace) -> bool:
         controller = self._controller
         model_builder = controller._Controller__model_builder
@@ -2326,7 +2329,7 @@ class ModelUpdater:
                     and getattr(getattr(controller, "_path_pair_refresh", None), "requested", None) is False):
                 transfer.progress.publish_rebuilding_files(
                     model_builder, transfer.rows.consumed,
-                    lambda row: self._checkpoint_ownership.continues(_checkpoint_scope(controller), row),
+                    self._continues_regular_counter,
                 )
             candidate = CandidatePublication.render(
                 folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
