@@ -540,7 +540,11 @@ def test_running_rows_beside_queued_or_mirror_jobs(tmp_path, pair, case):
 
 
 @pytest.mark.parametrize("mode", ["disabled", "enabled", "broken", "reset"])
-@pytest.mark.parametrize("source", ["fresh_healthy", "cached_inflight", "cached_retry"])
+@pytest.mark.parametrize("source", [
+    pytest.param("fresh_healthy", id="True"),
+    pytest.param("cached_inflight", id="False"),
+    pytest.param("cached_retry", id="cached_retry"),
+])
 def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, mode, source):
     from common import PerformanceDiagnosticsCollector
     from controller.peer_observation import PeerObservations
