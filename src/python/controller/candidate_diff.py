@@ -10,6 +10,7 @@ from functools import partial
 from itertools import islice
 from typing import Callable, Optional, Sequence, TYPE_CHECKING
 
+from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import (
     COUNTER_UNRELATED_CANDIDATE_LIFECYCLE_DEFERRED,
     DURATION_MODEL_UPDATE_FINALIZATION_LIFECYCLE_DIFF,
@@ -141,6 +142,32 @@ class CandidateDiff:
         )
         return verified_active_mirror(retired.custody, new, remote, staged)
 
+    def _trace_mirror(
+            self, old: ModelFile, retired: MirrorRetirement, decision: str, covered: bool | None,
+    ) -> None:
+        """Record the selected display evidence before publication, never a move result."""
+        if not self.moves.tracing:
+            return
+        with suppress(Exception):
+            model = self.candidate.folders.model
+            size = old.local_size
+            previous = "unknown"
+            if size == 0:
+                previous = "zero"
+            elif size is not None and old.remote_size is not None:
+                previous = "partial" if 0 < size < old.remote_size else "other"
+            self.moves.trace.record(
+                old.file_id, "completion_mirror_preview", {
+                    "schema": "completion_mirror_preview.v1",
+                    "decision": decision,
+                    "previous_local": previous,
+                    "remote_covered": covered,
+                    "retired_job_correlation": opaque_trace_correlation("{}:{}".format(*retired.identity)),
+                    "model_version_before": model.version,
+                    "scope_version_before": model.scope_version(old.path_pair_id),
+                }, poll_correlation=self.candidate.transfer.observations.correlation,
+            )
+
     def _deferred_mirror(self, old: ModelFile, new: ModelFile) -> ModelFile | None:
         key, pair = new.file_id, new.path_pair_id
         retired = self.pending.folders.mirror(key)
@@ -175,6 +202,8 @@ class CandidateDiff:
         proof = controller.scans.proof(new, allow_reconciled=True)
         verified = (terminal and proof is not None and proof[0] is local and proof[1] == retired.baseline[0]
                     and proof[2] > retired.baseline[1] and verified_complete_transfer_tree(remote, local) is not None)
+        decision = "accepted_local" if verified else "retained_unverified"
+        covered = True if verified else None
         if not verified:
             scans = self.candidate.folders.local_scans()
             if scans is not None and not scans.has_root_move_invalidation(pair, new.name):
@@ -183,16 +212,22 @@ class CandidateDiff:
                     verified = self._mirror_preview(
                         old, new, retired, remote, local, scans, terminal=terminal, covered=covered,
                     )
+                    if verified:
+                        decision = "refresh_corroborated" if terminal else "unread_active"
                 if not verified and not active_zero and covered:
                     process = controller._Controller__local_scan_process
                     if isinstance(process, ScannerProcess):
                         staged = process.published_local_directory(pair, new.name, retired.baseline)
                         verified = (staged is not None and staged.size == new.remote_size
                                     and verified_complete_transfer_tree(remote, staged) is not None)
+                        if verified:
+                            decision = "unread_local"
         if initial and not verified:
+            self._trace_mirror(old, retired, "declined", covered)
             return None
         if not (verified or published.is_stoppable or published.downloading_speed is not None
                 or published.eta is not None):
+            self._trace_mirror(old, retired, "declined", covered)
             return None
         # The current census excludes any overlapping owner. Descendants
         # can still inherit Stop from the running parent in the old snapshot.
@@ -210,6 +245,7 @@ class CandidateDiff:
             row.local_present = True
             row.complete_local_coverage = row.final_move_pending = True
             row.display_size_total = row.display_transferred_size = new.remote_size
+        self._trace_mirror(old, retired, decision, covered)
         return row
 
     def _file_handoff(self, old: ModelFile, new: ModelFile) -> bool:

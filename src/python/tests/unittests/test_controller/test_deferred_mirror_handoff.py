@@ -152,7 +152,13 @@ def test_retired_partial_mirror_yields_its_slot_on_first_publication(tmp_path, e
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native Linux placement")
 @pytest.mark.parametrize("event", ["verified", "wrong_mtime", "replaced", "missing_owner"])
 def test_deferred_mirror_requires_newer_verified_local_root(tmp_path, monkeypatch, event):
+    _exercise_deferred_mirror(tmp_path, monkeypatch, event)
+
+
+def _exercise_deferred_mirror(tmp_path, monkeypatch, event, *, trace=None):
     with _controller(tmp_path, tmp_path / "final") as (owner, scan):
+        if trace is not None:
+            owner._Controller__context.breadcrumb_trace = trace
         owner._Controller__explicit_staging_path_configured = True
         stage, remote = tmp_path / "one/stage", tmp_path / "one/remote"
         final = tmp_path / "final/one"

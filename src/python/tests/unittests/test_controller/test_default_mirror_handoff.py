@@ -46,7 +46,7 @@ def test_default_mirror_retirement_publishes_only_verified_stage_coverage(tmp_pa
     _exercise_mirror_handoff(tmp_path, event)
 
 
-def _exercise_mirror_handoff(tmp_path, event):
+def _exercise_mirror_handoff(tmp_path, event, *, trace=None):
     final, remote = tmp_path / "final", tmp_path / "remote"
     final.mkdir()
     remote.mkdir()
@@ -57,6 +57,8 @@ def _exercise_mirror_handoff(tmp_path, event):
         local_path=None, remote_path=None, path_pair_manager=manager, use_local_path_as_extract_path=True,
     )
     context.config.file_path = str(tmp_path / "settings.cfg")
+    if trace is not None:
+        context.breadcrumb_trace = trace
     context.config.lftp.use_temp_file = True
     context.config.lftp.num_max_parallel_downloads = 2
     assert context.config.lftp.staging_path is None
@@ -251,6 +253,10 @@ def _exercise_mirror_handoff(tmp_path, event):
                     assert owner.scans.proof(file, allow_reconciled=True) is None
                     if event == "late":
                         assert owner.scans.local_directory_receipt(file) is not None
+                    if event == "late_stale":
+                        for _ in range(3):
+                            builder.request_rebuild()
+                            poll([peer, successor])
         elif event == "held":
             started, release = Event(), Event()
             read = os.scandir
