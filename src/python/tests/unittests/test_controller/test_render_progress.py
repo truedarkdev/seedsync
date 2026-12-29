@@ -7,7 +7,7 @@ import json
 import shutil
 from threading import Event
 from time import monotonic
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from wsgiref.util import setup_testing_defaults
 
 import bottle
@@ -582,6 +582,10 @@ def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, m
         PerformanceDiagnosticsHandler(context, controller).add_routes(app)
         client = TestApp(app, extra_environ={"HTTP_AUTHORIZATION": "Bearer " + token})
         owner = controller._Controller__lftp_owner
+        if mode == "broken":
+            records.request = Mock(side_effect=RuntimeError("unavailable request sink"))
+            records.append_admission = Mock(side_effect=RuntimeError("unavailable admission sink"))
+        owner.request_observer = records.request
         fresh = source == "fresh_healthy"
         if fresh:
             owner.status.refresh_at()
@@ -602,6 +606,7 @@ def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, m
         assert command.call_count == 1 + fresh
         if mode == "broken":
             assert intervals == ["failed"]
+            assert records.request.called and records.append_admission.called
         else:
             assert len(intervals) == 2 and intervals[-1] == "finished"
         if mode == "reset":
@@ -612,6 +617,7 @@ def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, m
             return
         events = data["peer_placement"]
         assert events["preview_limit"] == 64
+        assert events["admission_limit"] == events["request_limit"] == 128
         assert len(events["native_polls"]) == int(fresh and mode != "reset")
         if mode == "enabled":
             preview, = events["render_previews"]
@@ -621,9 +627,32 @@ def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, m
             assert intervals[0] == preview["submitted_ns"]
             assert preview["changed"] == 2 and preview["fresh_build"] is fresh
             assert preview["render_source"] == source
+            admissions = events["render_admissions"]
+            assert admissions[0]["phase"] == "capture" and admissions[-1]["phase"] == "release"
+            assert all(a["source"] == source and a["render_ns"] == admissions[0]["render_ns"] for a in admissions)
+            assert all(a["owner_accepted_ns"] == str(accepted) for a in admissions)
+            observed, = [a for a in admissions if a["phase"] == "observe"]
+            assert observed["reason"] == "continuing" and observed["eligible"] == 2
+            assert observed["submitted_ns"] == preview["submitted_ns"]
+            issued = [r for r in events["native_requests"] if r["submitted_ns"] == preview["submitted_ns"]]
+            assert [r["phase"] for r in issued] == (["submitted"] if source == "cached_inflight"
+                                                     else ["submitted", "taken"])
+            assert all(r["epoch"] == preview["epoch"] for r in issued)
+            assert ".bin" not in json.dumps([admissions, issued])
             assert ".bin" not in json.dumps(preview) and str(tmp_path) not in json.dumps(preview)
+            if source == "cached_inflight":
+                generation = diagnostics.duration_generation()
+                for i in range(129):
+                    records.request(dict(generation=generation, submitted_ns=str(i), ignored="private"), 0, "submitted")
+                    records.append_admission(generation, {"skipped": {"queued": 0}, "evidence": {"present": False}})
+                bounded = client.get("/server/admin/performance-diagnostics/v1").json["peer_placement"]
+                assert len(bounded["native_requests"]) == len(bounded["render_admissions"]) == 128
+                assert bounded["native_requests"][0]["submitted_ns"] == "1"
+                assert all("ignored" not in item and item["epoch"] == 0 for item in bounded["native_requests"])
+                assert bounded["render_admissions"][0]["evidence"]["present"] is False
         else:
             assert not events["render_previews"]
+            assert not events["render_admissions"] and not events["native_requests"]
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -927,3 +956,69 @@ def test_not_due_full_never_supersedes_a_retry_or_ownership_change(tmp_path, cas
         assert all(controller._Controller__model.published_file(key).transferred_size == 20 for key in keys)
         if case == "placement":
             assert owner.placement_turn_due
+
+
+@pytest.mark.parametrize("case", ["missing", "placement", "counter", "stale", "projection", "cancel"])
+def test_optional_render_refusals_bind_to_the_exact_read(tmp_path, case):
+    from common import PerformanceDiagnosticsCollector
+    from controller.peer_observation import PeerObservations
+
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "one")
+        context = controller._Controller__context
+        context.performance_diagnostics = diagnostics = PerformanceDiagnosticsCollector(lambda: True)
+        generation = diagnostics.duration_generation()
+        owner = controller._Controller__lftp_owner
+        controller.peer_observations = records = PeerObservations()
+        owner.request_observer = records.request
+        state = owner.status
+        if case == "placement":
+            state.refresh_at()
+            assert controller._get_lftp_status_snapshot() is None
+            assert owner.status_future.result(timeout=2).complete
+            owner.placement_turn_due = True
+        elif case == "missing":
+            controller._Controller__invalidate_transfer_status_locked()
+        frame = command.return_value
+        command.return_value = _frame_with_count(frame, 40)
+        if case == "counter":
+            command.return_value = _frame_with_count(frame, 0)
+        elif case == "stale":
+            command.return_value = command.return_value.replace("[4]", "[8]")
+        elif case == "projection":
+            controller._Controller__model_builder.get_local_source_root(keys[-1]).status_sidecar_ready = False
+        with _blocked(controller):
+            pending = owner.status_future
+            if pending is not None:
+                pending.result(timeout=2)
+            if case == "cancel":
+                controller._Controller__invalidate_transfer_status_locked()
+            if case not in ("missing", "placement", "cancel"):
+                end = monotonic() + 1
+                while monotonic() < end:
+                    if any(r["phase"] == "observe" for r in records.snapshot(generation)["render_admissions"]):
+                        break
+                    Event().wait(.005)
+        from tests.unittests.test_controller.test_progress_lock_coverage import _reader
+        data = _reader(controller, diagnostics)()["peer_placement"]
+        rows = data["render_admissions"]
+        requests = data["native_requests"]
+        if case == "cancel":
+            assert requests[-1]["phase"] == "cancel_requested"
+            assert requests[0]["submitted_ns"] == requests[-1]["submitted_ns"]
+        elif case in ("missing", "placement"):
+            assert rows[0]["reason"] == ("no_origin" if case == "missing" else "placement_turn")
+        else:
+            row, = [r for r in rows if r["phase"] == "observe"]
+            assert row["submitted_ns"] == requests[0]["submitted_ns"]
+            assert row["reason"] == ("census_changed" if case == "stale" else "projection")
+            if case == "projection":
+                assert row["evidence"]["sidecar"] is False
+                assert row["evidence"]["recent_matches_prior"] is True
+                row["evidence"]["sidecar"] = True
+                again = records.snapshot(generation)["render_admissions"]
+                assert next(r for r in again if r["phase"] == "observe")["evidence"]["sidecar"] is False
+            assert owner.status_future is pending and not data["render_previews"]
+        assert ".bin" not in json.dumps([rows, requests])
+        diagnostics.reset()
+        assert not records.snapshot(diagnostics.duration_generation())["render_admissions"]

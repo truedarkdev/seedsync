@@ -20,6 +20,7 @@ from .model_builder import ModelBuilder
 from .omitted_stage import has_unpublished_stage
 from .peer_observation import observe_render_preview
 from .process_wake import queue_busy
+from .render_admission import RenderAdmission
 from .render_diagnostics import render_observations
 from .transfer_status_runtime import TransferStatusRuntime
 
@@ -41,25 +42,37 @@ class RenderProgress:
 
     @classmethod
     def capture(cls, controller, builder, transfer, continues):
+        trace = RenderAdmission(controller, transfer)
         source = transfer.rows.intake.source
         if type(builder) is not ModelBuilder or source not in ("cached_inflight", "fresh_healthy", "cached_retry"):
+            trace.record("capture", "unsupported")
             return None
         owner = getattr(controller, "_Controller__lftp_owner", None)
         epoch = transfer.rows.epoch
         if not isinstance(owner, LftpOperationOwner):
+            trace.record("capture", "owner_type")
             return None
         fresh = source == "fresh_healthy"
         if fresh and owner.placement_turn_due:
+            trace.record("capture", "placement_turn")
             owner.placement_turn_due = False
             return None
         if not isinstance(getattr(controller._get_lftp_status_snapshot, "__self__", None), TransferStatusRuntime):
+            trace.record("capture", "adapter")
             return None
         receipt = owner.status.origin(epoch)
-        if (receipt is None or not receipt.complete or receipt.unobserved or receipt.exits
-                or not receipt.statuses or receipt.census is None):
+        if receipt is None:
+            trace.record("capture", "no_origin")
+            return None
+        if not receipt.complete or receipt.unobserved:
+            trace.record("capture", "incomplete_origin")
+            return None
+        if receipt.exits or not receipt.statuses or receipt.census is None:
+            trace.record("capture", "owner_exit" if receipt.exits else "no_membership")
             return None
         states = receipt.membership_states(receipt.statuses, epoch)
         if states is None or any(state is None for state in states):
+            trace.record("capture", "membership")
             return None
         if source == "cached_retry":
             # A scanner wake can start a full render just before the active
@@ -69,12 +82,17 @@ class RenderProgress:
                     or state.retry_active or state.idle_authoritative or owner.placement_turn_due
                     or state.next_poll_at is None or state.next_poll_at > datetime.now() + _ACTIVE_POLL_INTERVAL
                     or controller._Controller__lftp.last_status_poll_healthy is not True):
+                trace.record("capture", "cache_not_current")
                 return None
         if source != "cached_inflight":
-            if (owner.status.latest is not receipt or owner.status.next_poll_at is None
-                    or owner.status_future is not None or owner.status.queue_refresh is not None):
+            if owner.status.latest is not receipt or owner.status.next_poll_at is None:
+                trace.record("capture", "not_latest" if owner.status.latest is not receipt else "no_deadline")
+                return None
+            if owner.status_future is not None or owner.status.queue_refresh is not None:
+                trace.record("capture", "outstanding" if owner.status_future is not None else "queue_refresh")
                 return None
         elif owner.pending_read(epoch) is None:
+            trace.record("capture", "no_pending")
             return None
         roots, queued, seen, retain = {}, set(), set(), {}
         previous = status_rows_by_file_id(transfer.progress.prior)
@@ -86,25 +104,33 @@ class RenderProgress:
                     or identity != (key, prior.path_pair_id, prior.remote_path, prior.local_path,
                                    prior.type, prior.state, prior.job_correlation)
                     or key in controller._pending_completions):
+                trace.record("capture", "census_identity")
                 return None
             seen.add(key)
             if prior.state is TransferStatus.State.QUEUED and prior.type is TransferKind.SEGMENTED:
                 queued.add(key)
+                trace.skip("queued")
                 continue
             if positive_running_mirror_identity(prior) is not None:
+                trace.skip("mirror")
                 continue
             if (prior.state is not TransferStatus.State.RUNNING or prior.type is not TransferKind.SEGMENTED
                     or builder.get_lftp_status(key) is not prior):
+                trace.record("capture", "unsupported_owner")
                 return None
             active = prior
             shown = controller._Controller__model.published_file(key)
-            if (shown is None or not shown.is_stoppable or shown.is_dir
-                    or shown.state != ModelFile.State.DOWNLOADING or not continues(prior, False)):
+            if shown is None or not shown.is_stoppable or shown.is_dir or shown.state != ModelFile.State.DOWNLOADING:
+                trace.skip("not_visible" if shown is None else "not_stoppable" if not shown.is_stoppable else "not_active")
+                continue
+            if not continues(prior, False):
+                trace.skip("checkpoint")
                 continue
             # A prior preview can be ahead of its structural receipt. In
             # that case prove continuity against the actual committed base.
             raw = prior.total_transfer_state
             if type(raw.size_local) is not int or type(shown.transferred_size) is not int:
+                trace.skip("unmeasured")
                 continue
             if raw.size_local < shown.transferred_size:
                 # Another full may start before the next native read
@@ -113,25 +139,35 @@ class RenderProgress:
                 if (fresh or jobs.get(key) != (prior.id, prior.type.value) or overlay is None
                         or overlay.transferred_size != shown.transferred_size
                         or not builder.preview_regular(prior, prior, base)):
+                    trace.skip("ahead_overlay")
                     continue
                 retain[key] = overlay, jobs[key]
                 shown = base
             elif raw.size_local > shown.transferred_size:
                 if (jobs.get(key) != (prior.id, prior.type.value) or len(previous.get(key, ())) != 1
                         or not builder.preview_regular(prior, previous[key][0], model.get_file(key))):
+                    trace.skip("behind_overlay")
                     continue
                 prior, shown = previous[key][0], model.get_file(key)
             roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), active)
         consumed = {row.file_id for row in transfer.rows.consumed}
         if not roots or not (seen - queued <= consumed <= seen) or len(consumed) != len(transfer.rows.consumed):
+            trace.record("capture", "no_eligible" if not roots else "consumed_mismatch", eligible=len(roots))
             return None
         lane = cls(controller, builder, transfer, owner, receipt, roots, queued, continues)
+        lane.trace = trace
         if not lane.owner_current():
+            trace.record("capture", "owner_fence", eligible=len(roots))
             return None
         # A queued command can block *new* observations, but cannot turn
         # the previous measured projection into an older cached base.
         transfer.progress.render_peers.update(retain)
-        return lane if lane.current() else None
+        if not lane.current():
+            trace.record("capture", "ingress_fence", eligible=len(roots))
+            return None
+        reason = "pending_read" if source == "cached_inflight" else "handoff" if lane.deadline is None else "scheduled"
+        trace.record("capture", reason, eligible=len(roots))
+        return lane
 
     def __init__(self, controller, builder, transfer, owner, receipt, roots, queued, continues):
         self.controller = controller
@@ -156,25 +192,48 @@ class RenderProgress:
         self.dispatches = dict(controller._Controller__pending_queues)
 
     def current(self):
-        return self.owner_current() and not queue_busy(self.controller._Controller__command_queue)
+        if not self.owner_current():
+            return False
+        if queue_busy(self.controller._Controller__command_queue):
+            self.trace.record("fence", "command_ingress")
+            return False
+        return True
 
     def owner_current(self):
         controller, state = self.controller, self.owner.status
         epoch = self.receipt.epoch
-        return (not self.owner.closing and not self.owner.operation_count()
-                and controller._Controller__lftp_owner is self.owner
-                and controller._Controller__active_scan_process.session_token == self.active_session
-                and controller._Controller__model is self.model
-                and controller._Controller__model_builder is self.builder
-                and controller._Controller__progress_publication_epoch == epoch
-                and not controller._path_pair_refresh.requested
-                and controller._path_pair_refresh.generation == self.refresh
-                and not controller._transfer_settings.pending()
-                and self.queues_current()
-                and not controller._Controller__malformed_status_only_file_ids
-                and state.origin(epoch) is self.receipt and not state.retry_active
-                and state.expires_at is not None and datetime.now() < state.expires_at
-                and state.healthy_lease == (state.expires_at, epoch))
+        if self.owner.closing:
+            reason = "closing"
+        elif self.owner.operation_count():
+            reason = "operation"
+        elif controller._Controller__lftp_owner is not self.owner:
+            reason = "transport"
+        elif controller._Controller__active_scan_process.session_token != self.active_session:
+            reason = "active_session"
+        elif controller._Controller__model is not self.model or controller._Controller__model_builder is not self.builder:
+            reason = "model"
+        elif controller._Controller__progress_publication_epoch != epoch:
+            reason = "epoch"
+        elif controller._path_pair_refresh.requested or controller._path_pair_refresh.generation != self.refresh:
+            reason = "refresh"
+        elif controller._transfer_settings.pending():
+            reason = "settings"
+        elif not self.queues_current():
+            reason = "queue_owner"
+        elif controller._Controller__malformed_status_only_file_ids:
+            reason = "malformed"
+        elif state.origin(epoch) is not self.receipt:
+            reason = "origin"
+        elif state.retry_active:
+            reason = "retry"
+        elif state.expires_at is None or datetime.now() >= state.expires_at:
+            reason = "expired"
+        elif state.healthy_lease != (state.expires_at, epoch):
+            reason = "lease"
+        else:
+            return True
+        self.trace.record("fence", reason)
+        return False
 
     def queues_current(self):
         queued = self.controller._Controller__pending_queues
@@ -184,11 +243,23 @@ class RenderProgress:
 
     def observe(self, poll):
         if not self.current() or self.owner.pending_read(self.receipt.epoch) is not poll:
+            self.trace.record("observe", "superseded")
             return False
         result = poll.read()
-        if (isinstance(result, Exception) or not result.complete or not result.healthy or result.exits
-                or not result.positive or result.staged_display or result.rows != self.receipt.census[0]
-                or len(result.statuses) != len(result.rows)):
+        if isinstance(result, Exception):
+            self.trace.record("observe", "failed_read")
+            return False
+        if not result.complete or not result.healthy:
+            self.trace.record("observe", "incomplete" if not result.complete else "unhealthy")
+            return False
+        if result.exits or not result.positive:
+            self.trace.record("observe", "owner_exit" if result.exits else "not_positive")
+            return False
+        if result.staged_display:
+            self.trace.record("observe", "stage_observation")
+            return False
+        if result.rows != self.receipt.census[0] or len(result.statuses) != len(result.rows):
+            self.trace.record("observe", "census_changed")
             return False
         timing = self.owner.status.native_observation
         native_poll.stamp(timing, "preview_started_ns")
@@ -198,28 +269,44 @@ class RenderProgress:
             if (key in accepted or key in self.controller._pending_completions
                     or identity != (key, row.path_pair_id, row.remote_path, row.local_path,
                                    row.type, row.state, row.job_correlation)):
+                self.trace.record("observe", "row_identity")
                 return False
             root = self.roots.get(key)
             if root is None:
                 continue
-            if (not self.continues(row, False) or self.builder.get_lftp_status(key) is not root.active
-                    or self.controller.transfer_lifecycle.epoch(key) != root.epoch
-                    or not self.builder.preview_regular(row, root.row, root.shown)):
+            if not self.continues(row, False):
+                self.trace.record("observe", "checkpoint")
+                return False
+            if (self.builder.get_lftp_status(key) is not root.active
+                    or self.controller.transfer_lifecycle.epoch(key) != root.epoch):
+                self.trace.record("observe", "lifecycle")
+                return False
+            if not self.builder.preview_regular(row, root.row, root.shown):
+                self.trace.projection(self.builder, row, root.row, root.shown)
                 return False
             raw = row.total_transfer_state
             shown, job = self.model.published_file_with_job_identity(key)
             if (shown is None or not shown.is_stoppable or shown.explicitly_stopped
                     or shown.state != ModelFile.State.DOWNLOADING or shown.remote_size != raw.size_remote
                     or type(shown.transferred_size) is not int
-                    or type(shown.download_progress) is not int or raw.percent_local < shown.download_progress
-                    or job not in (None, (row.id, row.type.value)) or raw.size_local < shown.transferred_size
-                    or raw.size_local < root.active.total_transfer_state.size_local):
+                    or type(shown.download_progress) is not int):
+                self.trace.record("observe", "published_state")
+                return False
+            if raw.percent_local < shown.download_progress:
+                self.trace.record("observe", "percent_regression")
+                return False
+            if job not in (None, (row.id, row.type.value)):
+                self.trace.record("observe", "job_changed")
+                return False
+            if raw.size_local < shown.transferred_size or raw.size_local < root.active.total_transfer_state.size_local:
+                self.trace.record("observe", "bytes_regression")
                 return False
             eligible.append(row)
             accepted[key] = ActiveProgressOverlay(raw.percent_local, raw.size_local, raw.speed, raw.eta)
         admission = admit_direct_root_counters(eligible, accepted,
                                                 self.model.active_progress_overlay_job_identities_snapshot())
         if admission.outcome != "accepted" or not self.current():
+            self.trace.record("observe", "counter_shape" if admission.outcome != "accepted" else "publication_fence")
             return False
         jobs = admission.job_identities
         progress = self.transfer.progress
@@ -234,6 +321,7 @@ class RenderProgress:
                 self.controller.transfer_lifecycle.epoch, retire_omitted=False, isolate_listeners=True, require_all=True,
             )
         if outcome != "accepted":
+            self.trace.record("observe", "model_rejected")
             return False
         for key in accepted:
             overlay = self.model.active_progress_overlay(key)
@@ -246,6 +334,7 @@ class RenderProgress:
         intact = len(accepted) + len(self.queued) == len(result.statuses)
         observe_render_preview(self.controller, timing, self.receipt, poll.correlation,
                                self.transfer.rows.intake.source, len(changed), intact)
+        self.trace.record("observe", "continuing" if intact else "needs_intake", eligible=len(accepted))
         return intact
 
     def preserve_disjoint(self, transfer):
@@ -305,6 +394,7 @@ class RenderProgress:
             observed = controller.process_wake_generation()
             controller.decisions.serve_pre_send()
             if not superseded and self.commands_waiting(controller._Controller__command_queue):
+                self.trace.record("serve", "command")
                 superseded = True
                 poll = None
                 deadline = None
@@ -315,12 +405,16 @@ class RenderProgress:
                         and owner.status.next_poll_at == self.deadline):
                     controller._get_lftp_status_snapshot()
                     poll = owner.pending_read(self.receipt.epoch)
+                    self.trace.record("serve", "issued" if poll is not None else "not_submitted")
+                else:
+                    self.trace.record("serve", "deadline_fence")
             if poll is not None and poll.future.done():
                 if deadline is None:
                     if self.observe(poll):
                         deadline = monotonic() + _ACTIVE_POLL_INTERVAL.total_seconds()
                         if self.deadline is not None:
                             if not self.finish_measurement(poll):
+                                self.trace.record("serve", "handoff_refused")
                                 deadline = None
                             poll = None
                     else:
@@ -346,6 +440,7 @@ class RenderProgress:
         if self.deadline is not None and owner.pending_read(self.receipt.epoch) is not None:
             # The next fresh full must get its entire placement opportunity.
             owner.placement_turn_due = True
+        self.trace.record("release", "superseded" if superseded else "render_finished")
         return superseded
 
     def build(self, timing, kwargs):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import CancelledError, Executor, Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from logging import Logger
 from threading import Lock
@@ -77,6 +77,7 @@ class LftpStatusPoll:
     future: Future[object]
     epoch: int | None = None
     correlation: str | None = None
+    timing: dict | None = field(default=None, compare=False, repr=False)
 
     def read(self) -> LftpStatusResult | Exception:
         """Read outside the model lock. A retired failure has no authority either."""
@@ -151,8 +152,9 @@ class LftpQueueEvents:
 class LftpOperationOwner:
     """The controller thread changes ownership; executor callbacks wake it."""
 
-    def __init__(self, wake: Callable[[], None], *, start_fence=None):
+    def __init__(self, wake: Callable[[], None], *, start_fence=None, request_observer=None):
         self._wake = wake
+        self.request_observer = request_observer
         self._executor: Executor | None = None
         self._closing = False
         self._start_fence = Lock() if start_fence is None else start_fence
@@ -312,7 +314,9 @@ class LftpOperationOwner:
         except RuntimeError:
             return False
         if command.action == "status":
-            self._status = LftpStatusPoll(future) if status_binding is None else LftpStatusPoll(future, *status_binding)
+            self._status = LftpStatusPoll(future, *(status_binding or ()), timing=timing)
+            if timing is not None and self.request_observer is not None:
+                _emit(self.request_observer, timing, self._status.epoch, "submitted")
         else:
             self._operations.append(LftpOperation(
                 command.action, future, file_id=command.file_id, operation_sequence=command.sequence,
@@ -329,6 +333,8 @@ class LftpOperationOwner:
             self.status.refresh_at()
         if cancel and poll is not None:
             poll.future.cancel()
+        if self.request_observer is not None and poll is not None and poll.timing is not None:
+            _emit(self.request_observer, poll.timing, poll.epoch, "cancel_requested" if cancel else "discarded")
 
     def pending_read(self, epoch: int) -> LftpStatusPoll | None:
         """Observe the binding without claiming a result or marking it harvested."""
@@ -349,6 +355,9 @@ class LftpOperationOwner:
         if completed is not self._status:
             return "retired"
         self._status = None
+        if self.request_observer is not None and completed.timing is not None:
+            _emit(self.request_observer, completed.timing, completed.epoch,
+                  "taken" if completed.epoch in (None, epoch) else "epoch_rejected")
         return "accepted" if completed.epoch in (None, epoch) else "epoch_rejected"
 
     @property

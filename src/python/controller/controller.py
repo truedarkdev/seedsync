@@ -429,11 +429,12 @@ class Controller:
         self.__folder_writes = FolderWrites[_FolderWriteCommand, Controller.Command](persist, self.wake_process, self.logger)
         self.__command_processes = CommandProcesses(self.wake_process, self._MAX_CONCURRENT_COMMAND_PROCESSES)
         status_start = ObservedLock("status_start", self.logger)
-        self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process(), start_fence=status_start)
+        self.peer_observations = PeerObservations()
+        self.__lftp_owner = LftpOperationOwner(lambda: self.wake_process(), start_fence=status_start,
+                                               request_observer=self.peer_observations.request)
         self._lftp_status = self.__lftp_owner.status
         # Diagnostic-only lineage for the current PTY status poll.
         self._poll_trace = PollTrace()
-        self.peer_observations = PeerObservations()
         self.__bind_transfer_status()
         self.__pending_queues = QueueDispatchRegistry()
         self.__native_children = NativeChildRecovery[_NativeChildAuthority](self.wake_process)

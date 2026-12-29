@@ -12,6 +12,7 @@ from common.breadcrumb_trace import MODEL_TRACE_PROCESS_SCOPE, opaque_trace_corr
 from common import native_poll
 from common.performance_diagnostics import DEFERRED_MOVE_SOURCES
 from .lock_observation import accepted_poll
+from .render_admission import _stamp
 from .lftp_status_intake import LFTP_STATUS_SOURCES, LftpStatusIntake
 
 if TYPE_CHECKING:
@@ -42,6 +43,10 @@ class PeerObservations:
         self._polls: deque[tuple[int, dict]] = deque(maxlen=64)
         self._previews: deque[tuple[int, dict]] = deque(maxlen=64)
         self._preview_sequence = count(1)
+        self._admissions: deque[tuple[int, dict]] = deque(maxlen=128)
+        self._admission_sequence = count(1)
+        self._requests: deque[tuple[int, dict]] = deque(maxlen=128)
+        self._request_sequence = count(1)
         self._display: deque[tuple[int, dict]] = deque(maxlen=128)
         self._rebuilds: deque[tuple[int, dict]] = deque(maxlen=64)
         self._rebuild_sequence = count(1)
@@ -64,6 +69,22 @@ class PeerObservations:
     def append_preview(self, generation: int, event: dict) -> None:
         self._previews.append((generation, dict(sequence=next(self._preview_sequence), **event)))
 
+    def append_admission(self, generation: int, event: dict) -> None:
+        self._admissions.append((generation, dict(sequence=next(self._admission_sequence), **event)))
+
+    def request(self, timing, epoch, phase):
+        """Only real serial submissions are recorded, including superseded reads."""
+        generation = timing.get("generation")
+        submitted = _stamp(timing.get("submitted_ns"))
+        if type(generation) is not int or submitted is None or type(epoch) is not int:
+            return
+        self._requests.append((generation, {
+            "sequence": next(self._request_sequence), "observed_ns": str(time.monotonic_ns()),
+            "epoch": epoch, "phase": phase, "submitted_ns": submitted,
+            "start_ns": _stamp(timing.get("start_ns")), "end_ns": _stamp(timing.get("end_ns")),
+            "callback_ns": _stamp(timing.get("callback_ns")),
+        }))
+
     def snapshot(self, generation: int) -> dict:
         return {
             "schema": "seedsync.peer-placement.v1",
@@ -76,6 +97,13 @@ class PeerObservations:
             "native_polls": [dict(row) for current, row in self._polls.copy() if current == generation],
             "preview_limit": self._previews.maxlen,
             "render_previews": [dict(row) for current, row in self._previews.copy() if current == generation],
+            "admission_limit": self._admissions.maxlen,
+            "render_admissions": [
+                dict(row, skipped=dict(row["skipped"]), evidence=row["evidence"] and dict(row["evidence"]))
+                for current, row in self._admissions.copy() if current == generation
+            ],
+            "request_limit": self._requests.maxlen,
+            "native_requests": [dict(row) for current, row in self._requests.copy() if current == generation],
             "rebuild_limit": self._rebuilds.maxlen,
             "deferred_rebuilds": [dict(row) for current, row in self._rebuilds.copy() if current == generation],
         }
