@@ -64,6 +64,20 @@ class FolderHandoffs:
     def mirror(self, file_id: str) -> MirrorRetirement | None:
         return self._mirrors.get(file_id)
 
+    def awaiting_preview(self, evictions, progress) -> bool:
+        """Only the retiring turn can offer the last measured mirror and its children."""
+        if evictions is None or not self._mirrors:
+            return False
+        for key in evictions.file_ids:
+            retired = self._mirrors.get(key)
+            if (retired is None or key not in self._waiting or not retired.custody
+                    or evictions.retired_identities.get(key) != retired.identity):
+                continue
+            owner = progress.record(key).provenance()
+            if owner.committed and owner.identity == retired.identity:
+                return True
+        return False
+
     def __contains__(self, file_id: str) -> bool:
         return file_id in self._waiting
 

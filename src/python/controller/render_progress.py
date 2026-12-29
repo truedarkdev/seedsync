@@ -232,7 +232,12 @@ class RenderProgress:
         # verified handoff before a peer preview can invalidate that receipt.
         # The controller still owns the original deadline after publication.
         source = transfer.rows.intake.source
-        handing_off = source == "fresh_healthy" and has_unpublished_stage(receipt, self.model)
+        handing_off = source == "fresh_healthy" and (
+            has_unpublished_stage(receipt, self.model)
+            or controller._pending_completions.folders.awaiting_preview(
+                transfer.evictions, controller._Controller__pending_completion_progress,
+            )
+        )
         self.deadline = None if source == "cached_inflight" or handing_off else owner.status.next_poll_at
         self.tokens = builder.pending_invalidation_token_ids()
         self.queued = queued
