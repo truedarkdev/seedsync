@@ -760,7 +760,9 @@ class Controller:
             publication.begin_lifecycle(
                 operation_sequence, persist=self.__persist, epochs=self.transfer_lifecycle.epochs,
                 visibility=self._final_moves, trace=self.queue_events.trace(), flow=self.events.flow,
-                advance=lambda file: self.transfer_lifecycle.advance(file.file_id, queued_file=file),
+                advance=lambda file: self.transfer_lifecycle.advance(
+                    file.file_id, queued_file=file, queue_sequence=operation_sequence,
+                ),
                 publish_visibility=self.final_publication.sync_markers,
             )
             if isinstance(self.__updater, ModelUpdater):
@@ -1176,6 +1178,14 @@ class Controller:
             if callable(evict_progress):
                 evict_progress(file_ids)
 
+        def evict_queued(file_id: str, sequence: int) -> None:
+            builder = getattr(self, "_Controller__model_builder", None)
+            if isinstance(builder, ModelBuilder):
+                shown = self._pending_progress().published_intent(file_id, sequence)
+                builder.evict_transfer_progress_for_lifecycle({file_id}, queued=shown)
+            else:
+                evict({file_id})
+
         def transition(file_id: str, stopping: bool) -> None:
             builder = getattr(self, "_Controller__model_builder", None)
             if isinstance(builder, ModelBuilder):
@@ -1191,7 +1201,7 @@ class Controller:
                     file, self.__model, self._placement_paths, self.scans.ready, epoch,
                     getattr(getattr(self, "_Controller__model_builder", None), "owns_folder_progress", None),
                 ),
-                self.__invalidate_transfer_status_locked, transition,
+                self.__invalidate_transfer_status_locked, transition, evict_queued,
             ),
             discard_root_evidence=(discard_copy, revoke_child_merge,
                                    lambda file_id: self._pending_completions.regular.discard(file_id), discard_final),

@@ -2552,14 +2552,8 @@ class ModelBuilder:
         frozen = self.__transfer_retention.freeze_folder(file_id, remote, None, stopping=False)
         return remote if frozen is not None else None
 
-    def evict_transfer_progress_for_lifecycle(self, file_ids: Set[str]) -> None:
-        """Revoke exact transient progress at Queue/Stop lifecycle replacement.
-
-        This is narrower than status retirement: a replacement operation can
-        retain the same canonical source and a still-running old status for a
-        short interval, so leaving its recent snapshot would let harvest
-        recreate a revoked persisted display floor.
-        """
+    def evict_transfer_progress_for_lifecycle(self, file_ids: Set[str], *, queued: ModelFile | None = None) -> None:
+        """Revoke even same-source snapshots so they cannot recreate a retired progress floor."""
         if not file_ids:
             return
         previous_refresh = self.__mirror_refresh
@@ -2575,8 +2569,14 @@ class ModelBuilder:
         removed = self.__discard_progress(file_ids)
         for file_id in file_ids:
             self.clear_startup_folder_progress(file_id)
-        # An in-flight render can precede its first stored snapshot. Do not
-        # cancel another root's update when this scope had no progress.
+        cached = self.__cached_model
+        if (not removed and queued is not None and queued.fresh_queue and not queued.is_dir
+                and file_ids == {queued.file_id} and cached is not None
+                and not self.__invalidations.tokens and cached.has_root_file(queued.file_id)
+                and cached.get_file(queued.file_id) == queued):
+            # Fence prepared renders even though the accepted intent is already visible.
+            self.__invalidations.next_token += 1
+            return
         if removed or any(key in self.__lftp_statuses or key in self.__invalidations.active_touched for key in file_ids):
             self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LFTP_STATUSES, affected_file_ids=file_ids)
 

@@ -52,6 +52,7 @@ class TransferProgressFence:
     queue_peers: Callable[[ModelFile, Callable[[str], int]], set[str]]
     retire_status: Callable[[set[str]], None]
     transition: Callable[[str, bool], None] | None = None
+    evict_queued: Callable[[str, int], None] | None = None
 
 
 class TransferLifecycle:
@@ -72,6 +73,7 @@ class TransferLifecycle:
 
     def advance(
             self, file_id: str, *, explicit_stop: bool = False, queued_file: ModelFile | None = None,
+            queue_sequence: int | None = None,
     ) -> None:
         for discard in self._discard_root_evidence:
             discard(file_id)
@@ -80,6 +82,9 @@ class TransferLifecycle:
         resuming = queued_file is not None and queued_file.is_dir and queued_file.explicitly_stopped
         if progress.transition is not None and (explicit_stop or resuming):
             progress.transition(file_id, explicit_stop)
+        elif (not explicit_stop and queued_file is not None and not queued_file.is_dir
+              and queue_sequence is not None and progress.evict_queued is not None):
+            progress.evict_queued(file_id, queue_sequence)
         else:
             progress.evict({file_id})
         display = progress.stop_display()

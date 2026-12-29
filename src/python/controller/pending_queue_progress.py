@@ -56,6 +56,29 @@ class PendingQueueProgress:
             queued_final_bytes=progress.final_bytes if progress is not None else 0,
         )
 
+    def published_intent(self, key: str, sequence: int) -> ModelFile | None:
+        """Match a competing turn's pristine Queue projection to this exact confirmation."""
+        dispatch = self.pending.get(key)
+        if (type(sequence) is not int or sequence <= 0 or dispatch is None or dispatch.job is not None
+                or not dispatch.submission_started or not dispatch.path_pair_id
+                or dispatch.is_dir or dispatch.child_source is not None or dispatch.queue_guard is not None
+                or dispatch.fresh_queue_size is None or dispatch.operation_sequence != sequence
+                or not self.pending.owns(key, dispatch) or "/" in dispatch.name
+                or ModelFile.build_file_id(dispatch.name, dispatch.path_pair_id) != key):
+            return None
+        status = self.builder.get_lftp_status(key)
+        if (type(status) is not TransferStatus or status.state != TransferStatus.State.QUEUED
+                or status.type is not TransferKind.SEGMENTED or status.id != -sequence
+                or status.file_id != key or status.fresh_queue_size != dispatch.fresh_queue_size):
+            return None
+        shown, job = self.model.published_file_with_job_identity(key)
+        if (shown is None or shown.file_id != key or job is not None or not shown.fresh_queue or shown.is_dir
+                or shown.state != ModelFile.State.QUEUED or shown.remote_size != dispatch.fresh_queue_size
+                or shown.local_present or shown.explicitly_stopped or shown.current_child_active
+                or shown.transferred_size or shown.download_progress or shown.display_transferred_size):
+            return None
+        return shown
+
     def overlay(
         self,
         statuses: list[TransferStatus],
