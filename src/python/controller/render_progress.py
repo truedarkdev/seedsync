@@ -41,7 +41,7 @@ class RenderProgress:
     @classmethod
     def capture(cls, controller, builder, transfer, continues):
         source = transfer.rows.intake.source
-        if type(builder) is not ModelBuilder or source not in ("cached_inflight", "fresh_healthy"):
+        if type(builder) is not ModelBuilder or source not in ("cached_inflight", "fresh_healthy", "cached_retry"):
             return None
         owner = getattr(controller, "_Controller__lftp_owner", None)
         epoch = transfer.rows.epoch
@@ -60,7 +60,16 @@ class RenderProgress:
         states = receipt.membership_states(receipt.statuses, epoch)
         if states is None or any(state is None for state in states):
             return None
-        if fresh:
+        if source == "cached_retry":
+            # A scanner wake can start a full render just before the active
+            # deadline. A real retry or an idle cache has no such authority.
+            state = owner.status
+            if (transfer.rows.intake.observation.kind != "not_due" or transfer.rows.intake.rows is not receipt.statuses
+                    or state.retry_active or state.idle_authoritative or owner.placement_turn_due
+                    or state.next_poll_at is None or state.next_poll_at > datetime.now() + _ACTIVE_POLL_INTERVAL
+                    or controller._Controller__lftp.last_status_poll_healthy is not True):
+                return None
+        if source != "cached_inflight":
             if (owner.status.latest is not receipt or owner.status.next_poll_at is None
                     or owner.status_future is not None or owner.status.queue_refresh is not None):
                 return None
@@ -135,7 +144,7 @@ class RenderProgress:
         self.refresh = controller._path_pair_refresh.generation
         self.active_session = controller._Controller__active_scan_process.session_token
         self.expiry = owner.status.expires_at
-        self.fresh = transfer.rows.intake.fresh_healthy
+        self.deadline = owner.status.next_poll_at if transfer.rows.intake.source != "cached_inflight" else None
         self.tokens = builder.pending_invalidation_token_ids()
         self.queued = queued
         self.dispatches = dict(controller._Controller__pending_queues)
@@ -230,7 +239,7 @@ class RenderProgress:
         # row may carry a reset. Leave that whole result for normal intake.
         intact = len(accepted) + len(self.queued) == len(result.statuses)
         observe_render_preview(self.controller, timing, self.receipt, poll.correlation,
-                               self.fresh, len(changed), intact)
+                               self.transfer.rows.intake.source, len(changed), intact)
         return intact
 
     def preserve_disjoint(self, transfer):
@@ -283,8 +292,8 @@ class RenderProgress:
         controller, owner = self.controller, self.owner
         poll = owner.pending_read(self.receipt.epoch)
         deadline = None
-        if self.fresh:
-            deadline = monotonic() + max(0., (owner.status.next_poll_at - datetime.now()).total_seconds())
+        if self.deadline is not None:
+            deadline = monotonic() + max(0., (self.deadline - datetime.now()).total_seconds())
         superseded = False
         while not future.done():
             observed = controller.process_wake_generation()
@@ -296,14 +305,15 @@ class RenderProgress:
                 controller._Controller__process_commands()
             if deadline is not None and poll is None and monotonic() >= deadline:
                 deadline = None
-                if self.current() and owner.status.latest is self.receipt and owner.status_future is None:
+                if (self.current() and owner.status.latest is self.receipt and owner.status_future is None
+                        and owner.status.next_poll_at == self.deadline):
                     controller._get_lftp_status_snapshot()
                     poll = owner.pending_read(self.receipt.epoch)
             if poll is not None and poll.future.done():
                 if deadline is None:
                     if self.observe(poll):
                         deadline = monotonic() + _ACTIVE_POLL_INTERVAL.total_seconds()
-                        if self.fresh:
+                        if self.deadline is not None:
                             if not self.finish_measurement(poll):
                                 deadline = None
                             poll = None
@@ -327,7 +337,7 @@ class RenderProgress:
                 break
             timeout = max(0., deadline - monotonic()) if deadline is not None else 1.
             controller.wait_for_process_wake(observed, timeout)
-        if self.fresh and owner.pending_read(self.receipt.epoch) is not None:
+        if self.deadline is not None and owner.pending_read(self.receipt.epoch) is not None:
             # The next fresh full must get its entire placement opportunity.
             owner.placement_turn_due = True
         return superseded

@@ -97,7 +97,7 @@ def _stream(controller, pair):
 
 
 @contextmanager
-def _blocked(controller):
+def _blocked(controller, *, deadline=None):
     entered, release = Event(), Event()
     original = ModelBuilder.build_model
 
@@ -106,7 +106,7 @@ def _blocked(controller):
         assert release.wait(6)
         return original(builder, **kwargs)
 
-    controller._lftp_status.refresh_at()
+    controller._lftp_status.refresh_at(deadline)
     controller._Controller__model_builder.request_rebuild()
     with ThreadPoolExecutor(max_workers=1) as pool, patch.object(ModelBuilder, "build_model", hold):
         turn = pool.submit(controller.runtime_turn.run)
@@ -540,8 +540,8 @@ def test_running_rows_beside_queued_or_mirror_jobs(tmp_path, pair, case):
 
 
 @pytest.mark.parametrize("mode", ["disabled", "enabled", "broken", "reset"])
-@pytest.mark.parametrize("fresh", [True, False])
-def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, mode, fresh):
+@pytest.mark.parametrize("source", ["fresh_healthy", "cached_inflight", "cached_retry"])
+def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, mode, source):
     from common import PerformanceDiagnosticsCollector
     from controller.peer_observation import PeerObservations
     from web.auth_store import ApiKeyStore
@@ -578,6 +578,7 @@ def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, m
         PerformanceDiagnosticsHandler(context, controller).add_routes(app)
         client = TestApp(app, extra_environ={"HTTP_AUTHORIZATION": "Bearer " + token})
         owner = controller._Controller__lftp_owner
+        fresh = source == "fresh_healthy"
         if fresh:
             owner.status.refresh_at()
             assert controller._get_lftp_status_snapshot() is None
@@ -588,7 +589,8 @@ def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, m
         with patch.object(records, "append_preview", wraps=records.append_preview) as emit:
             if mode == "broken":
                 emit.side_effect = RuntimeError("observation unavailable")
-            with _blocked(controller):
+            deadline = datetime.now() + timedelta(milliseconds=100) if source == "cached_retry" else None
+            with _blocked(controller, deadline=deadline):
                 assert listener.ready.wait(1)
                 accepted = owner.status.adopted.accepted_ns
             assert bool(emit.call_count) is (mode != "disabled")
@@ -614,6 +616,7 @@ def test_preview_diagnostics_are_optional_and_separate_from_adoption(tmp_path, m
             assert times == sorted(times) and times[0] == accepted
             assert intervals[0] == preview["submitted_ns"]
             assert preview["changed"] == 2 and preview["fresh_build"] is fresh
+            assert preview["render_source"] == source
             assert ".bin" not in json.dumps(preview) and str(tmp_path) not in json.dumps(preview)
         else:
             assert not events["render_previews"]
@@ -848,3 +851,75 @@ def test_metadata_repair_does_not_change_the_private_render_iterator(tmp_path):
             result.result(timeout=2)
         assert builder.get_local_source_root(key) is None and builder.get_active_source_root(key) is None
         assert private.get_local_source_root(key) is stale and private.get_active_source_root(key) is stale
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_not_due_full_reaches_the_active_deadline(tmp_path, pair):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair)
+        frame = command.return_value
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        model = controller._Controller__model
+        listener = _Subscriber(model, keys[-1])
+        model.add_listener(listener)
+        original, lease = state.adopted, state.healthy_lease
+        assert original is state.latest and original.complete
+        requested = []
+        seen = []
+        consume = state.consume
+
+        def intake(*args, **kwargs):
+            result = consume(*args, **kwargs)
+            seen.append((result.source, result.observation.kind))
+            return result
+
+        def read(*args, **kwargs):
+            requested.append(datetime.now())
+            return _frame_with_count(frame, min(30 + len(requested) * 10, 70))
+
+        command.side_effect = read
+        deadline = datetime.now() + timedelta(milliseconds=100)
+        with patch.object(state, "consume", intake), _blocked(controller, deadline=deadline) as turn:
+            assert seen == [("cached_retry", "not_due")]
+            for count in (40, 50):
+                assert listener.ready.wait(.65), (requested, listener.records)
+                assert not turn.done() and listener.records[-1][1] == count
+                assert all(model.published_file(key).transferred_size == count for key in keys)
+                listener.ready.clear()
+            assert requested[0] >= deadline and len(requested) == 2
+        assert state.adopted is original is state.latest
+        assert state.healthy_lease == lease and owner.status_future is None
+        assert all(model.published_file(key).transferred_size == 50 for key in keys)
+        assert all(value >= 40 for _, value in listener.records)
+
+
+@pytest.mark.parametrize("case", ["retry", "retired", "expiry", "placement", "rescheduled", "expired_session"])
+def test_not_due_full_never_supersedes_a_retry_or_ownership_change(tmp_path, case):
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "one")
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        original = state.adopted
+        if case == "retry":
+            state.retry_active = True
+        elif case == "retired":
+            state.latest = None
+        elif case == "expiry":
+            state.expires_at = datetime.min
+            state.healthy_lease = (state.expires_at, original.epoch)
+        elif case == "placement":
+            owner.placement_turn_due = True
+        deadline = datetime.now() + timedelta(milliseconds=100)
+        with _blocked(controller, deadline=deadline):
+            if case == "rescheduled":
+                state.refresh_at(datetime.now() + timedelta(seconds=5))
+            elif case == "expired_session":
+                controller._Controller__active_scan_process._ScannerProcess__session_token = "replacement"
+            Event().wait(.16)
+            assert owner.status_future is None
+            command.assert_not_called()
+        assert state.adopted is original
+        assert all(controller._Controller__model.published_file(key).transferred_size == 20 for key in keys)
+        if case == "placement":
+            assert owner.placement_turn_due
