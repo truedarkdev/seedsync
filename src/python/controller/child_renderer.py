@@ -115,7 +115,7 @@ class ChildTransfers:
                 and stage.owns(local) and local.is_staging and not local.has_staging_collision
                 and not local.scan_incomplete and not remote.scan_incomplete and exact_scan_name(local)
                 and exact_scan_name(remote) and remote.name == local.name and not local.is_dir and not remote.is_dir
-                and size is not None and 0 < size < remote.size and 0 < checkpoint <= remote.size
+                and size is not None and 0 < size < remote.size and 0 <= checkpoint <= remote.size
                 and snapshot.measurement is not None and snapshot.measurement.size_local == size
                 and snapshot.measurement.size_remote == remote.size):
             if local.status_sidecar_ready:
@@ -178,7 +178,8 @@ class ChildTransfers:
                     if not reset_checkpoint or self._rebinds_checkpoint(
                             mirror_stage, selected, live_observation.raw, prior, remote.size,
                     ):
-                        checkpoint = MirrorCheckpoint.bind(mirror_stage.active_stat_witness, mirror_stage.size, local)
+                        checkpoint = MirrorCheckpoint.bind(mirror_stage.active_stat_witness, mirror_stage.size, local,
+                                                           active=mirror_stage)
                 elif (transfer.size_local and self.mirror_handoff_bytes(
                         file_id, live_observation.status, remote, mirror_stage, local,
                 ) is not None):

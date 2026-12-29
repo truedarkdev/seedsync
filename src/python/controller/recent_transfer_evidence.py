@@ -11,7 +11,10 @@ from typing import NamedTuple
 
 from model.transfer import TransferKind, TransferStatus
 from model import ModelError
+from system import SystemFile
 
+from .final_leaf_inventory import children_by_identity
+from .local_scan_sources import SourceBuckets
 from .retained_transfer_progress import (
     LiveTransferObservation, MirrorCheckpoint, SourceVersion, _RecentLiveTransferSnapshot, _TransferState, normalize_download_progress,
     select_recent_snapshot_key, snapshot_matches_job,
@@ -175,6 +178,40 @@ class RecentTransferEvidence(MutableMapping[str, _Snapshot]):
 
     def root_ids(self) -> Set[str]:
         return self._keys_by_root.keys()
+
+    def dispute_fresh_zero(self, root_id: str, root: SystemFile, *, active: bool) -> bool:
+        """A new parsed zero can reset credit even when the payload stat is unchanged."""
+        changed = False
+        directories: dict[int, dict[str, SystemFile | None]] = {}
+        for key in self._keys_by_root.get(root_id, ()):
+            snapshot = self[key]
+            stage = snapshot.stage_checkpoint
+            if stage is None or stage.disputed or stage.initial_active is None or not snapshot.size_local:
+                continue
+            original = stage.initial_active if active else stage.initial_leaf
+            if original is None or (not active and original is stage.initial_active):
+                continue
+            path, _ = snapshot_file_path(key)
+            if not path:
+                continue
+            leaf = root
+            for name in path.replace("\\", "/").split("/")[1:]:
+                if id(leaf) not in directories:
+                    directories[id(leaf)] = children_by_identity(leaf)
+                leaf = directories[id(leaf)].get(name)
+                if leaf is None:
+                    break
+            if leaf is not None and leaf is not original and leaf.status_sidecar_ready and leaf.size == 0:
+                self[key] = replace(snapshot, stage_checkpoint=stage._replace(disputed=True))
+                changed = True
+        return changed
+
+    def refreshed_local_zeros(self, previous: SourceBuckets, incoming: SourceBuckets) -> set[str]:
+        return {
+            key for pair, roots in incoming.items() for key in roots.keys() & self._keys_by_root.keys()
+            if previous.get(pair, {}).get(key) is not roots[key]
+            and self.dispute_fresh_zero(key, roots[key], active=False)
+        }
 
     def has_candidate(self, file_id: str, root_aliases: tuple[str, ...]) -> bool:
         """Check all key sources in find_snapshot without deciding scope or uniqueness."""

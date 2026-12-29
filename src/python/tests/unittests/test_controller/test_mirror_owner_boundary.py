@@ -169,3 +169,122 @@ def test_mirror_active_checkpoint_while_local_still_reports_zero(tmp_path, event
     assert not row["final_move_succeeded"] and not row["complete_local_coverage"]
     assert row["downloading_speed"] is None and row["eta"] is None
     assert row["view"]["transferred"] == (980 if event in ("rename", "zero_sidecar") else None)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Active inode observations")
+@pytest.mark.parametrize("event", [
+    "unchanged", "local", "new_job", "new_source", "replaced", "reset", "lost", "stopped", "revoked",
+    "unmeasured", "zero", "no_sidecar", "fresh_zero", "new_local", "new_proof", "unrelated", "verifying",
+])
+def test_mirror_measurements_advance_after_the_only_active_scan(tmp_path, event):
+    final, stage = tmp_path / "final", tmp_path / "stage"
+    final.mkdir()
+    folder = stage / "folder"
+    folder.mkdir(parents=True)
+    payload = folder / "leaf.lftp"
+    payload.write_bytes(b"a" * 1000)
+    sidecar = folder / "leaf.lftp.lftp-pget-status"
+    if event != "no_sidecar":
+        sidecar.write_text("size=1000\n0.pos=0\n")
+    active = MultiPathActiveScanner({"one": str(stage)}, use_temp_file=True)
+    active.set_active_files([("folder", "one", "one")])
+    builder = ModelBuilder()
+    key = ModelFile.build_file_id("folder", "one")
+    leaf = ModelFile.build_file_id("folder/leaf", "one")
+
+    def source(stamp):
+        remote = SystemFile("folder", 1200, True)
+        remote.path_pair_id = "one"
+        remote.add_child(SystemFile("leaf", 1000, mtime_ns=stamp))
+        remote.add_child(SystemFile("sibling", 200, mtime_ns=stamp))
+        builder.set_remote_files([remote])
+
+    def render(count=None, *, job=7, verifying=False):
+        status = LftpJobStatus(job, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")
+        status.path_pair_id = "one"
+        status.total_transfer_state = LftpJobStatus.TransferState(1176, 1200, 98, 5, 1)
+        status.add_active_file_transfer_state("sibling", LftpJobStatus.TransferState(196, 200, 98, 5, 1))
+        if count is not None:
+            status.add_active_file_transfer_state("leaf", LftpJobStatus.TransferState(count, 1000, count // 10, 5, 1))
+        elif verifying:
+            status.add_active_file_transfer_state("leaf", LftpJobStatus.TransferState(None, None, None, None, None))
+        builder.set_lftp_statuses([status])
+        model = builder.build_model()
+        assert model.get_file(key).transferred_size == 1176
+        rows = render_model_records(capture_model_page(model, "one", 10, None, None, key))["records"]
+        return next(row for row in rows if row["file_id"] == leaf)
+
+    source(1_700_000_000_000_000_000)
+    if event in ("local", "new_local", "new_proof"):
+        local = MultiPathLocalScanner([LocalScanner(str(final), True, staging_path=str(stage), path_pair_id="one")])
+        builder.set_local_files(local.scan())
+    original = active.scan()
+    builder.set_active_files(original)
+    if event != "unmeasured":
+        assert render(820)["view"]["percent"] == 82
+        assert render(970)["view"]["percent"] == 97
+    if event == "new_source":
+        source(1_700_000_005_000_000_000)
+    if event == "replaced":
+        replacement = folder / "new"
+        replacement.write_bytes(b"b" * 1000)
+        replacement.replace(payload)
+        builder.set_active_files(active.scan())
+    if event == "reset":
+        payload.write_bytes(b"")
+        builder.set_active_files(active.scan())
+    if event in ("fresh_zero", "new_local", "new_proof", "unrelated"):
+        assert render()["view"]["transferred"] == 970
+        cached = builder.build_model()
+        builder.set_active_files(original, check_layout=True)
+        assert builder.build_model() is cached
+        if event == "unrelated":
+            # A different root can refresh without touching the bound scan.
+            peer = SystemFile("other", 0)
+            peer.path_pair_id = "one"
+            builder.set_active_files([*original, peer])
+            cached = builder.build_model()
+            for _ in range(3):
+                peer = SystemFile("other", 0)
+                peer.path_pair_id = "one"
+                builder.set_active_files([*original, peer], check_layout=True)
+                assert builder.build_model() is cached
+            assert render()["view"]["transferred"] == 970
+            return
+        # A sidecar reset need not change payload stat, inode or final size.
+        sidecar.write_text("size=1000\n0.pos=970\n")
+        sidecar.write_text("size=1000\n0.pos=0\n")
+        for generation in range(1, 5):
+            if event == "fresh_zero":
+                builder.set_active_files(active.scan(), check_layout=True)
+            elif event == "new_local":
+                builder.set_local_files(local.scan())
+            else:
+                root, = local.scan()
+                builder.adopt_local_root_scan_sources({key: (root, "session", generation)})
+            current = builder.build_model()
+            assert (current is cached) == (generation > 1)
+            assert render()["view"]["transferred"] == 0
+            cached = current
+        return
+    if event == "lost":
+        builder.set_active_files([])
+    if event == "stopped":
+        builder.set_stopped_files({leaf})
+    if event == "revoked":
+        builder.evict_transfer_progress_for_lifecycle({leaf})
+    if event == "zero":
+        assert render(0)["view"]["transferred"] == 0
+    if event == "verifying":
+        assert render(verifying=True)["view"]["transferred"] == 970
+    row = render(job=8 if event == "new_job" else 7)
+    if event in ("unchanged", "local", "verifying"):
+        assert row["state"] == "queued" and row["local_size"] == 0
+        assert row["view"]["transferred"] == 970 and row["view"]["percent"] == 97
+        assert row["downloading_speed"] is None and row["eta"] is None
+        assert not row["complete_local_coverage"] and not row["final_move_succeeded"]
+        assert render()["view"]["transferred"] == 970
+    elif event in ("no_sidecar", "lost", "stopped"):
+        assert row["view"]["transferred"] is None
+    else:
+        assert row["view"]["transferred"] == 0

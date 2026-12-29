@@ -9,6 +9,8 @@ from model.transfer import TransferStatus
 from model import ModelFile
 from system import SystemFile
 
+from .recent_transfer_evidence import RecentTransferEvidence
+
 
 def _same_sidecar(previous: SystemFile, current: SystemFile) -> bool:
     # Within one declared total, more covered bytes are a counter update.
@@ -184,7 +186,8 @@ class ActiveScanSources:
         self.same_layout = False
 
     def adopt(self, files: Iterable[SystemFile], statuses: Mapping[str, TransferStatus],
-              status_changes: Set[str], *, check_layout: bool = False) -> ActiveScanChange | None:
+              status_changes: Set[str], *, check_layout: bool = False,
+              recent: RecentTransferEvidence | None = None) -> ActiveScanChange | None:
         roots: dict[str, SystemFile] = {}
         file_ids: set[str] = set()
         same_layout = check_layout
@@ -203,9 +206,16 @@ class ActiveScanSources:
         previous = self.roots
         touched = {key for key in previous.keys() | roots.keys()
                    if not _same_active_observation(previous.get(key), roots.get(key))}
+        reset = {key for key, root in roots.items() if previous.get(key) is not root
+                 and recent is not None and recent.dispute_fresh_zero(key, root, active=True)}
+        if reset:
+            self.same_layout = False
+            touched.update(reset)
         if not touched:
             return None
         self.roots, self.file_ids = roots, file_ids
+        if reset:
+            return ActiveScanChange(touched, False, set(), "sidecar")
         if not touched.issubset(status_changes):
             return ActiveScanChange(touched, False, set(), "root_set")
         strict = touched == status_changes

@@ -735,9 +735,7 @@ class ModelBuilder:
             completed_pair_token: Callable[[Optional[str]], tuple[str, int] | None] | None = None,
     ) -> None:
         """Adopt exact Local sources and invalidate consumers of changed scan proof."""
-        trace_enabled = _breadcrumb_effectively_enabled(
-            self.__render_trace.emitter, "scan.root_shape", "info",
-        )
+        trace_enabled = _breadcrumb_effectively_enabled(self.__render_trace.emitter, "scan.root_shape", "info")
         cached_authority = self.__cached_model_local_scan_authority
         try:
             adoption = self.__local_sources.adopt(
@@ -750,6 +748,8 @@ class ModelBuilder:
             if self.__cached_model is not None and cached_authority is not None:
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES)
             raise
+        if resets := self.__transfer_retention.recent.refreshed_local_zeros(adoption.previous, adoption.incoming):
+            self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=resets)
         if self.__cached_model is not None and any(
                 prior.includes(adoption.previous.get(prior.leaf.path_pair_id, {}).get(key))
                 and not prior.includes(self.__local_file(key))
@@ -1216,6 +1216,7 @@ class ModelBuilder:
             previous = self.__active_sources.roots
             change = self.__active_sources.adopt(
                 active_files, self.__lftp_statuses, self.__invalidations.status_touched, check_layout=check_layout,
+                recent=self.__transfer_retention.recent,
             )
             if not self.__active_sources.same_layout:
                 self.__repaint_scan_token = None
@@ -1496,11 +1497,10 @@ class ModelBuilder:
                 self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES,
                     affected_file_ids=changed_checkpoints)
                 self.__record_local_source_adoption(
-                    previous_local_files,
-                    next_local_files,
-                    self.__local_files_by_pair,
-                    "local_files_set",
+                    previous_local_files, next_local_files, self.__local_files_by_pair, "local_files_set",
                 )
+            elif resets := self.__transfer_retention.recent.refreshed_local_zeros(previous_local_files, next_local_files):
+                self.__invalidate_cache(MODEL_BUILDER_INVALIDATION_LOCAL_FILES, affected_file_ids=resets)
         finally:
             finish_optional_duration(self.__performance_diagnostics, DURATION_MODEL_BUILDER_SET_LOCAL_FILES, started_at)
 

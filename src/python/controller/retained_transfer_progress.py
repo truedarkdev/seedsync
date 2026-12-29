@@ -37,15 +37,17 @@ class MirrorCheckpoint(NamedTuple):
     active_bytes: int
     selected_bytes: int | None
     disputed: bool = False
-    # Retain only the initial zero leaf for identity, never a parent tree.
-    # A new Local zero could be a reset even at the same path and timestamp.
+    # Keep only zero leaves, never a parent tree. A new zero from either
+    # scanner could be a reset even at the same path and timestamp.
     initial_leaf: SystemFile | None = None
+    initial_active: SystemFile | None = None
 
     @classmethod
     def bind(cls, witness: tuple[int, int, int, int, str], active_bytes: int,
-             selected: SystemFile | None) -> MirrorCheckpoint:
+             selected: SystemFile | None, *, active: SystemFile | None = None) -> MirrorCheckpoint:
         count = cls.selected_count(selected)
-        return cls(witness, active_bytes, count, initial_leaf=selected if count == 0 else None)
+        return cls(witness, active_bytes, count, initial_leaf=selected if count == 0 else None,
+                   initial_active=active if active_bytes == 0 else None)
 
     def accepts_selection(self, selected: SystemFile | None) -> bool:
         count = self.selected_count(selected)
@@ -61,6 +63,8 @@ class MirrorCheckpoint(NamedTuple):
         return None
 
     def owns(self, active: SystemFile) -> bool:
+        if active.size == 0 and self.initial_active is not active:
+            return False
         current = active.active_stat_witness
         return current == self.witness or (
             current is not None and self.witness[4] == "temporary_ctime" and current[4] == "named_ctime"

@@ -123,12 +123,19 @@ class ChildSourcePlan:
                 or len(active.active_stat_witness) != 5
                 or (selected.active_stat_witness is not None and selected.active_stat_witness != active.active_stat_witness)):
             return None
-        if active.status_sidecar_ready and (not 0 < active.size <= remote.size
+        if active.status_sidecar_ready and (not 0 <= active.size <= remote.size
                                             or active.status_sidecar_coverage != (active.size, remote.size)):
             return None
-        # An initial Local zero is not evidence of progress. Only Active's
-        # positive checkpoint, or its checked rename, can own a measurement.
-        if selected.size == 0 and (selected.active_stat_witness is not None or not active.size
+        if active.size == 0:
+            # A parsed initial zero may identify the scan that preceded a
+            # live measurement. It cannot provide any bytes on its own.
+            if (not active.status_sidecar_ready or active.active_stat_witness[4] != "temporary_ctime"
+                    or selected.size != 0 or not selected.status_sidecar_ready):
+                return None
+            return active
+        # A separate initial Local zero can lag a positive Active
+        # checkpoint or its checked rename.
+        if selected.size == 0 and (selected.active_stat_witness is not None
                                    or (active.status_sidecar_ready and active.active_stat_witness[4] != "temporary_ctime")):
             return None
         return active
