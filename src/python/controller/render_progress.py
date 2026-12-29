@@ -17,6 +17,7 @@ from .active_progress_publication import admit_direct_root_counters, status_rows
 from .lftp_operation_owner import LftpOperationOwner
 from .lftp_status_intake import _ACTIVE_POLL_INTERVAL, positive_running_mirror_identity
 from .model_builder import ModelBuilder
+from .omitted_stage import has_unpublished_stage
 from .peer_observation import observe_render_preview
 from .process_wake import queue_busy
 from .render_diagnostics import render_observations
@@ -144,7 +145,12 @@ class RenderProgress:
         self.refresh = controller._path_pair_refresh.generation
         self.active_session = controller._Controller__active_scan_process.session_token
         self.expiry = owner.status.expires_at
-        self.deadline = owner.status.next_poll_at if transfer.rows.intake.source != "cached_inflight" else None
+        # Starting a read clears latest. Give a newly closed writer its
+        # verified handoff before a peer preview can invalidate that receipt.
+        # The controller still owns the original deadline after publication.
+        source = transfer.rows.intake.source
+        handing_off = source == "fresh_healthy" and has_unpublished_stage(receipt, self.model)
+        self.deadline = None if source == "cached_inflight" or handing_off else owner.status.next_poll_at
         self.tokens = builder.pending_invalidation_token_ids()
         self.queued = queued
         self.dispatches = dict(controller._Controller__pending_queues)

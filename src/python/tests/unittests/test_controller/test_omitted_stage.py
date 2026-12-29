@@ -5,6 +5,7 @@ from datetime import datetime
 import os
 import shutil
 import sys
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import pexpect
@@ -14,15 +15,92 @@ from common import Constants, native_poll
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from controller.peer_observation import PeerObservations
-from controller import Controller
+from controller import Controller, ModelBuilder, omitted_stage
 from controller.model_query import render_model_records
 from controller.omitted_stage import _writer_refusal
+from controller.render_progress import RenderProgress
 from lftp import Lftp
 from model import ActiveProgressOverlay
 from model.transfer import TransferPoll
 from tests.unittests.test_controller.test_deferred_regular_handoff import _observe, _record, _running, _turn
 from tests.unittests.test_controller.test_independent_download_updates import _drive, _submit
 from tests.unittests.test_controller.test_scan.test_partial_coverage import _controller, _denied
+
+
+def _due_render(owner, backend, reply, key, successor, stage, *, second=False):
+    """Make the next read due while the private render is still outstanding."""
+    state = owner._lftp_status
+    runtime = owner._Controller__lftp_owner
+    census = backend._status_with_private_census
+    before = census.call_count
+    assert reply.staged_display
+    owner._Controller__model_builder.request_rebuild()
+    build = ModelBuilder.build_model
+    observe = omitted_stage.observe_stage_display
+    serve = RenderProgress.serve
+    wait = owner.wait_for_process_wake
+    release = Event()
+    decisions, renders = [], []
+
+    def delayed(item, **kwargs):
+        assert release.wait(3)
+        return build(item, **kwargs)
+
+    def wake_after_deadline(*args, **kwargs):
+        release.set()
+        return wait(*args, **kwargs)
+
+    def serve_render(lane, future):
+        renders.append(state.adopted is state.latest is lane.receipt)
+        with patch.object(owner, "wait_for_process_wake", wake_after_deadline):
+            return serve(lane, future)
+
+    def seen(controller, adopted, outcome, target):
+        if target == key:
+            decisions.append((outcome, state.latest is adopted, runtime.status_future is None))
+        observe(controller, adopted, outcome, target)
+
+    def followup(**kwargs):
+        assert decisions, "The next poll invalidated a verified handoff before publication"
+        rows = [_running(1, 96), _running(4 if second else 3, 10)]
+        if not second:
+            waiting = _running(4, 0)
+            waiting.state = waiting.State.QUEUED
+            rows.append(waiting)
+        for job in rows:
+            job.remote_path = str(stage.parent.parent / "remote" / job.name)
+            job.local_path = str(stage.parent / job.name)
+        return rows, True, True
+
+    census.side_effect = followup
+    with patch("controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.now()), \
+            patch.object(ModelBuilder, "build_model", delayed), patch.object(RenderProgress, "serve", serve_render), \
+            patch.object(omitted_stage, "observe_stage_display", seen):
+        owner.process()
+    assert renders == [True] and release.is_set() and state.adopted.statuses is reply.statuses
+    assert decisions == [("offered", True, True)], decisions
+    retired = _record(owner, key)
+    assert retired["view"]["status"] == "moving" and not retired["view"]["actions"]
+    assert retired["view"]["percent"] == 100 and not retired["final_move_succeeded"]
+    assert _record(owner, successor)["view"]["status"] == "downloading"
+    following = runtime.status_future
+    if following is None:
+        owner.process()
+        following = runtime.status_future
+    assert following is not None
+    advanced = following.result(timeout=3)
+    assert advanced.healthy and advanced.complete and census.call_count == before + 1
+    if not second:
+        next_stage = stage.with_name("3.bin.lftp")
+        shutil.copy2(stage.parent.parent / "remote/3.bin", next_stage)
+        next_stage.with_name("3.bin.lftp.lftp-pget-status").write_text("size=100\n0.pos=8\n")
+        owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
+    with patch("controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.max):
+        owner.process()
+    assert state.adopted.statuses is advanced.statuses and runtime.status_future is None
+    assert _record(owner, key)["view"]["status"] == ("moving" if second else "downloaded")
+    assert _record(owner, successor)["transferred_size"] == 10
+    census.side_effect = None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux descriptor metadata")
@@ -33,7 +111,7 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _con
     "entry_zero", "entry_readonly", "entry_changed_job", "entry_open",
     "entry_held", "entry_other", "entry_replaced",
     "entry_missing", "entry_disabled", "entry_broken", "complete_entry_open", "complete_entry_other",
-    "complete_closed", "complete_late_sidecar", "complete_held", "complete_replacement",
+    "complete_closed", "complete_late_sidecar", "complete_held", "complete_replacement", "complete_due",
     "complete_after_omission", "complete_later_reset", "complete_overlay", "complete_sibling",
     "complete_partial_rebuild", "complete_partial_replace", "complete_partial_new_job",
     "complete_then_partial", "complete_process_changed", "complete_stale", "complete_invalid_census",
@@ -64,6 +142,10 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
             queued_d = _running(4, 0)
             queued_d.state = c.State.QUEUED
             waiting = [queued_c, queued_d]
+        if case == "due":
+            waiting = [_running(3, 0), _running(4, 0)]
+            for queued_job in waiting:
+                queued_job.state = c.State.QUEUED
         for job in (a, b, c, *waiting[1:]):
             source = tmp_path / "one/remote" / job.name
             source.write_bytes(b"x" * 100)
@@ -84,6 +166,10 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         source = tmp_path / "one/remote" / b.name
         shutil.copy2(source, temp)
         checkpoint.write_text("size=100\n0.pos=20\n")
+        if case == "due":
+            prior = stage.with_name(a.name + ".lftp")
+            prior.write_bytes(b"x" * 100)
+            prior.with_name(prior.name + ".lftp-pget-status").write_text("size=100\n0.pos=75\n")
         _turn(owner, a, b, *waiting, active=True)
         old = _record(owner, key)
         assert old["downloading_speed"] == 123 and old["download_progress"] == 99 and "stop" in old["view"]["actions"]
@@ -153,8 +239,8 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         versions.clear()
         successor.clear()
         peers = [a] if case == "fewer_peers" else [a, c]
-        if entering:
-            peers.append(queued_d)
+        if entering or case == "due":
+            peers.append(waiting[-1])
         if case == "positive":
             peers.append(b)
         if case == "same_job":
@@ -203,6 +289,10 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 if active_scan:
                     owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
                 state.next_poll_at = None
+                if case == "due":
+                    second = rows[1].id == 4
+                    _due_render(owner, backend, reply, c.file_id if second else key, rows[1].file_id, stage, second=second)
+                    return reply
                 owner.process()
             assert runtime.status_future is None
             assert state.adopted is not None and state.adopted.statuses is reply.statuses
@@ -278,6 +368,18 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 clock = stack.enter_context(patch("controller.omitted_stage.time"))
                 clock.monotonic_ns.side_effect = [1, 10**18]
             reply = publish(peers, True, active_scan=False)
+            if case == "due":
+                assert versions[0][2].summary.project().visible_state == "moving"
+                assert versions[0][0] < successor[0][0]
+                successor.clear()
+                fourth = _running(4, 4)
+                fourth_versions = _observe(owner, fourth.file_id)
+                peer_temp.with_name("3.bin.lftp.lftp-pget-status").unlink()
+                peer_temp.rename(stage.with_name("3.bin"))
+                publish([_running(1, 96), fourth], True, active_scan=False)
+                assert successor[0][2].summary.project().visible_state == "moving"
+                assert successor[0][0] < fourth_versions[0][0]
+                return
             assert reply.complete and reply.healthy
             if case == "invalid_census":
                 assert reply.staged_display and not owner._completion_custody().census_current()

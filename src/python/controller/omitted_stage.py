@@ -444,15 +444,19 @@ def _display_blocker(controller, writer: _Writer, previous: ModelFile, *, retire
     return None if current else "publication_changed"
 
 
+def has_unpublished_stage(receipt, model) -> bool:
+    return any(
+        model.has_root_file(stage.writer.key) and not model.get_file(stage.writer.key).final_move_pending
+        for stage in receipt.staged_display
+    )
+
+
 def needs_stage_display(state, intake, epoch, model) -> bool:
     """An omitted owner is absent from the peer-only progress delta."""
     if not isinstance(state, LftpStatusState) or not intake.accepted_snapshot:
         return False
     current = state.origin(epoch)
-    return bool(current and current.unobserved and any(
-        model.has_root_file(stage.writer.key) and not model.get_file(stage.writer.key).final_move_pending
-        for stage in current.staged_display
-    ))
+    return bool(current and current.unobserved and has_unpublished_stage(current, model))
 
 
 def display_rows(update):
