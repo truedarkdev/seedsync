@@ -546,8 +546,8 @@ def test_long_segment_time_never_overrides_other_census_checks(before, after):
      'title_pget_segment'),
     (PGET_LEAD, PGET_ROWS + "`/remote/third file', got 10 of 20 (50%) [4] pget -c /x -o /stage/\n",
      'title_pget_progress'),
-    (PGET_LEAD + PGET_QUEUE + 'cd /remote\n', PGET_ROWS, 'title_queue_cd_after_last_command'),
-    (PGET_LEAD + PGET_QUEUE + 'cd /remote [4] pget -c /other -o /stage/\n', PGET_ROWS, 'title_queue_cd_after_last_path'),
+    (PGET_LEAD + PGET_QUEUE + 'cd /remote\n', PGET_ROWS, 'title_queue_cd'),
+    (PGET_LEAD + PGET_QUEUE + 'cd /remote [4] pget -c /other -o /stage/\n', PGET_ROWS, 'title_queue_cd'),
     (MIXED, FILE_ROW + FOLDER_ROW + FOLDER_CHILD + FOLDER_CHILD, 'title_mirror_child'),
     (MIXED, FILE_ROW + FOLDER_ROW + SEGMENT_CHILD + FIRST_SEGMENT * 2, 'title_mirror_segment'),
 ])
@@ -561,6 +561,10 @@ def test_parallel_context_observation_does_not_change_membership(lead, rows, exp
     assert measured.complete is plain.complete is (expected is None)
     assert measured.positive is plain.positive is (expected is None)
     assert len(measured.statuses) == len(plain.statuses) >= 2
+    if expected == 'title_queue_cd':
+        # These two refusals share a category but fail different checks.
+        suffix = 'command' if lead.endswith('cd /remote\n') else 'path'
+        expected = f'{expected}_after_last_{suffix}'
     assert event.get('reason') == expected
     assert '/remote' not in repr(event)
 
@@ -574,6 +578,7 @@ EARLY_QUEUE = ('Commands queued:\n1. pget -c "/remote/spaced file" -o /stage/\n'
 
 
 BOTH_QUEUED = EARLY_QUEUE.replace(CD, "").replace("1. pget", CD + "1. pget")
+TWO_PLAIN = CD_QUEUE + "2. pget -c /remote/next -o /stage/\n"
 
 
 @pytest.mark.parametrize("queue", [EARLY_QUEUE, CD_QUEUE, BOTH_QUEUED])
@@ -611,6 +616,7 @@ def test_queue_directory_must_be_one_exact_session_path(cwd):
     (PGET_LEAD, CD_QUEUE.replace("fourth", "fourth extra"), PGET_ROWS),
     (PGET_LEAD, CD_QUEUE.replace("fourth", "fourth -o /other"), PGET_ROWS),
     (PGET_LEAD, CD_QUEUE.replace("fourth", "fourth [8] get"), PGET_ROWS),
+    (PGET_LEAD, TWO_PLAIN, PGET_ROWS),
     (PGET_LEAD, BOTH_QUEUED + "3. pget -c /remote/next -o /stage/\n", PGET_ROWS),
     (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "/other/fourth"), PGET_ROWS),
     (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "/remote/second"), PGET_ROWS),
@@ -628,6 +634,14 @@ def test_queue_directory_must_be_one_exact_session_path(cwd):
     (f"Now executing: {PGET_A}\n", CD_QUEUE, PGET_A + "\nsftp://user:@host/remote\n"),
 ])
 def test_queue_directory_never_proves_mixed_or_ambiguous_jobs(lead, queue, rows):
+    if queue == TWO_PLAIN:
+        # The second absolute PGET is a valid sibling. Changing only its
+        # transfer kind must remove authority for the whole listing.
+        verified = mixed_poll(lead + queue + rows)
+        assert verified.healthy and verified.complete and verified.positive
+        assert [row.name for row in verified.statuses] == ["fourth", "next", "second", "third file"]
+        assert len(verified.rows) == 4 and all(row.local_path == "/stage/" for row in verified.statuses)
+        queue = queue.replace("2. pget", "2. get")
     poll = mixed_poll(lead + queue + rows)
     assert poll.healthy and not poll.complete and not poll.positive and not poll.rows
 
