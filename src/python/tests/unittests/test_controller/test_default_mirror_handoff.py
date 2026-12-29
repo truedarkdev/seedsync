@@ -6,6 +6,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from datetime import datetime
 from threading import Event
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +20,7 @@ from controller.scan import LocalScanner, MultiPathLocalScanner
 from controller.scan.contract import ScannerError
 from lftp import Lftp, LftpJobStatus
 from model import VersionOnlyModelListener
+from model.transfer import TransferPoll
 from tests.unittests.test_controller import test_controller as startup
 from tests.unittests.test_controller.test_deferred_regular_handoff import _record, _running
 from tests.unittests.test_controller.test_independent_download_updates import _submit
@@ -81,10 +83,15 @@ def _default_mirror_controller(tmp_path, trace=None, *, diagnostics=None):
             process.run_init()
 
     def poll(rows):
-        backend._status_with_private_census.return_value = (rows, True, True)
+        runtime = owner._Controller__lftp_owner
+        census = backend._status_with_private_census
+        assert runtime.status_future is None
+        requests = census.call_count
+        census.return_value = (rows, True, True)
         owner._lftp_status.refresh_at()
         assert owner._get_lftp_status_snapshot() is None
-        result = owner._Controller__lftp_owner.status_future.result(timeout=3)
+        future = runtime.status_future
+        result = _completed_poll(future, rows)
         if diagnostics is not None:
             # Future.result may wake before the done callback. Exercise a
             # ready-to-harvest window with both producer boundaries present.
@@ -93,8 +100,13 @@ def _default_mirror_controller(tmp_path, trace=None, *, diagnostics=None):
             while "callback_ns" not in timing and time.monotonic() < deadline:
                 time.sleep(.001)
             assert "callback_ns" in timing
-        owner.process()
-        assert owner._lftp_status.adopted.statuses is result.statuses and result.complete
+        # A long render must not submit another read of this scripted response.
+        # Keep the actual worker, receipt expiry and adoption checks in effect.
+        assert runtime.status_future is future
+        with patch("controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.max):
+            owner.process()
+        assert runtime.status_future is None and census.call_count == requests + 1
+        assert owner._lftp_status.adopted.statuses is result.statuses
 
     try:
         with patch.object(owner._shutdown, "start_runtime", start):
@@ -108,17 +120,83 @@ def _default_mirror_controller(tmp_path, trace=None, *, diagnostics=None):
         owner.exit()
 
 
+def _completed_poll(future, rows):
+    assert future is not None
+    result = future.result(timeout=3)
+    assert isinstance(result, TransferPoll) and result.healthy and result.complete
+    assert len(result.statuses) == len(rows)
+    assert all(actual is requested for actual, requested in zip(result.statuses, rows))
+    return result
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native scanner runtime")
+def test_overdue_render_submits_and_adopts_one_distinct_peer_poll(tmp_path):
+    with _default_mirror_controller(tmp_path) as fixture:
+        owner, remote, stage, final, active, local, sources, poll, _ = fixture
+        first, second = [_running(2, 60)], [_running(2, 72)]
+        mirror = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")
+        mirror.path_pair_id = "one"
+        mirror.total_transfer_state = LftpJobStatus.TransferState(8, 10, 80, 8, 1)
+        (remote / mirror.name).mkdir()
+        (remote / mirror.name / "leaf").write_bytes(b"x" * 10)
+        (remote / first[0].name).write_bytes(b"z" * 100)
+        for process in active, local, sources:
+            process._ScannerProcess__run_inline_scan()
+        poll([])
+        poll([mirror, first[0]])
+        (stage / mirror.name).mkdir()
+        leaf = stage / mirror.name / "leaf.lftp"
+        leaf.write_bytes(b"x" * 8)
+        active._ScannerProcess__run_inline_scan()
+        poll([mirror, first[0]])
+
+        backend = owner._Controller__lftp
+        runtime = owner._Controller__lftp_owner
+        state = owner._lftp_status
+        census = backend._status_with_private_census
+        requests = census.call_count
+        census.side_effect = [(first, True, True), (second, True, True)]
+        state.refresh_at()
+        assert owner._get_lftp_status_snapshot() is None
+        original = runtime.status_future
+        reply = _completed_poll(original, first)
+        builder = owner._Controller__model_builder
+        builder.request_rebuild()
+        build = builder.build_model
+
+        def cross_deadline(*args, **kwargs):
+            result = build(*args, **kwargs)
+            remaining = (state.next_poll_at - datetime.now()).total_seconds()
+            if remaining > 0:
+                time.sleep(remaining)
+            assert state.next_poll_at <= datetime.now() < state.expires_at
+            return result
+
+        with patch.object(builder, "build_model", side_effect=cross_deadline) as render:
+            owner.process()
+        render.assert_called_once()
+        assert state.adopted.statuses is reply.statuses
+        assert mirror.file_id in owner._pending_completions
+        successor = runtime.status_future
+        assert successor is not original
+        fresh = _completed_poll(successor, second)
+        with patch("controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.max):
+            owner.process()
+        assert state.adopted.statuses is fresh.statuses
+        assert runtime.status_future is None and census.call_count == requests + 2
+        assert leaf.read_bytes() == b"x" * 8 and not (final / mirror.name).exists()
+        backend.queue.assert_not_called()
+        backend.kill.assert_not_called()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native scanner runtime")
 def test_controller_joins_real_native_harvest_and_counter_attempt(tmp_path):
-    from datetime import datetime
     from common.performance_diagnostics import PerformanceDiagnosticsCollector
     from controller.observed_lock import HOLD_LIMIT_NS
 
     metrics = PerformanceDiagnosticsCollector(lambda: True)
     generation = metrics.duration_generation()
-    with _default_mirror_controller(tmp_path, diagnostics=metrics) as fixture, patch(
-        "controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.max,
-    ):
+    with _default_mirror_controller(tmp_path, diagnostics=metrics) as fixture:
         owner, remote, _, _, active, local, sources, poll, _ = fixture
         monitor = owner._Controller__lock_monitor
         assert monitor._thread.is_alive()
