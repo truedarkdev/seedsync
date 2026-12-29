@@ -122,7 +122,9 @@ from .startup_resume import (
 from . import command_trace, executor_trace
 from .archive_trace import ArchiveTrace
 from .command import Command as ControllerCommand
-from .command_completion import CommandCompletions, CompletionCustody, CompletionPublication, owns_completion_publication
+from .command_completion import (
+    CommandCompletions, CompletionCustody, CompletionPublication, owns_completion_publication, pending_mirror_child,
+)
 from .command_cleanup import CommandProcess, CommandProcessCleanup, CommandProcesses, DeleteCommand
 from .command_drain import AUXILIARY_ACTIONS, CommandDrain, CommandIngress, CommandSequence, CommandTurn, SelectedCommand, ingress_refusal
 from .command_targets import CommandTargetPublication
@@ -2267,7 +2269,7 @@ class Controller:
                                  self.__command_processes.admissions, self._auxiliary.starts,
                                  self.command_targets.resolve, lambda: self.__model.structure_generation,
                                  self._pair_work, self._collisions,
-                                 self.native_recovery.blocks_command, self._has_active_collision_comparison,
+                                 self.__placement_blocks_command, self._has_active_collision_comparison,
                                  getattr(self, "_Controller__folder_writes", None), resets=resets,
                                  link_reserved=links.blocks if links else None)
             retry = self.__retry_moves
@@ -2295,6 +2297,11 @@ class Controller:
                 ), supersede_copy=self._move_attempts.supersede, record_ingress=self.record_queue_ingress_phase,
                 dispatch=self.__dispatch_selected_command, join_proofs=self.__join_command_proofs,
             )
+
+    def __placement_blocks_command(self, command: ControllerCommand, file: ModelFile) -> bool:
+        return self.native_recovery.blocks_command(command, file) or pending_mirror_child(
+            file, self._pending_completions, self.__model_builder, self.__is_explicitly_stopped,
+        )
 
     def __join_command_proofs(self) -> None:
         if self._collisions.preparation is not None or self._collisions.settlement is not None:

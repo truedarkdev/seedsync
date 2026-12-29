@@ -4,7 +4,7 @@ import os
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from threading import Event
 from unittest.mock import MagicMock, patch
 
@@ -46,7 +46,8 @@ def test_default_mirror_retirement_publishes_only_verified_stage_coverage(tmp_pa
     _exercise_mirror_handoff(tmp_path, event)
 
 
-def _exercise_mirror_handoff(tmp_path, event, *, trace=None):
+@contextmanager
+def _default_mirror_controller(tmp_path, trace=None):
     final, remote = tmp_path / "final", tmp_path / "remote"
     final.mkdir()
     remote.mkdir()
@@ -89,6 +90,13 @@ def _exercise_mirror_handoff(tmp_path, event, *, trace=None):
         stage = final / "incomplete"
         assert owner.path_runtime.paths().staging_paths["one"] == str(stage)
         active, local, sources = owner.path_runtime.capture()._processes()
+        yield owner, remote, stage, final, active, local, sources, poll, scanner
+    finally:
+        owner.exit()
+
+
+def _exercise_mirror_handoff(tmp_path, event, *, trace=None):
+    with _default_mirror_controller(tmp_path, trace) as (owner, remote, stage, final, active, local, sources, poll, scanner):
         folder = "folder"
         (remote / folder).mkdir()
         for name in "abc":
@@ -323,5 +331,3 @@ def _exercise_mirror_handoff(tmp_path, event, *, trace=None):
                 assert not active._ScannerProcess__queue.empty()
                 assert all(not root.is_staging for root in active._ScannerProcess__queue.queue[-1].files)
         assert not (final / folder).exists() and key in owner._pending_completions
-    finally:
-        owner.exit()

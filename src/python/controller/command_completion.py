@@ -17,6 +17,7 @@ from model import ModelFile
 
 from . import stage_publication
 from .child_resume import child_census_inventory
+from .final_leaf_inventory import lookup_scan_child, matches_portable_final_identity
 from .pair_activity import PairActivity
 from .pair_work import pair_path
 from .placement_artifacts import staging_artifacts_present
@@ -77,6 +78,32 @@ def owns_completion_publication(
 ) -> bool:
     """Read the exact retired-job owner without inspecting other published rows."""
     return isinstance(file_id, str) and file_id in pending and progress.record(file_id).publication is not None
+
+
+def pending_mirror_child(
+        file: ModelFile, pending: PendingCompletions, builder: ModelBuilder,
+        stopped: Callable[[str, str | None], bool],
+) -> bool:
+    """Local adoption ends the scan wait before individual moves acquire native custody."""
+    if file.parent is None or not file.remote_present or not pending:
+        return False
+    pair = file.path_pair_id
+    root, *parts = file.full_path.split("/")
+    key = ModelFile.build_file_id(root, pair)
+    if pending.folders.mirror(key) is None or not pending.contains_scope(root, pair) or stopped(root, pair):
+        return False
+    # A committed sibling can be selected again while other leaves wait.
+    # Require the actual Final source, independent of displayed progress.
+    remote, local = builder.get_remote_source_root(key), builder.get_local_source_root(key)
+    for part in parts:
+        if (remote is None or local is None or local.has_staging_collision
+                or remote.scan_incomplete or local.scan_incomplete):
+            return True
+        remote, _ = lookup_scan_child(remote, part)
+        local, _ = lookup_scan_child(local, part)
+    return not (remote is not None and local is not None and not local.status_sidecar_ready
+                and not (remote.scan_incomplete or local.scan_incomplete)
+                and matches_portable_final_identity(remote, local))
 
 
 class CompletionBusy(Protocol):
