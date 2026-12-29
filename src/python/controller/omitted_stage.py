@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 import os
@@ -10,6 +11,7 @@ import stat
 import sys
 import time
 
+from common import Constants, native_poll
 from lftp import Lftp
 from model import ModelFile
 from model.transfer import TransferKind, TransferStatus
@@ -43,6 +45,7 @@ class _Stage:
     writer: _Writer
     leaf: SystemFile
     observed_ns: int
+    slots: frozenset[tuple[int, str, bool]]
 
 
 def _session(backend):
@@ -50,10 +53,17 @@ def _session(backend):
     return id(process), process.pid, slots
 
 
-def _no_writer(process, inode: tuple) -> bool:
+def _temporary_inode(path: str) -> tuple[int, int]:
+    leaf = os.lstat(path)
+    if not stat.S_ISREG(leaf.st_mode) or leaf.st_nlink != 1:
+        raise ValueError("ambiguous temporary file")
+    return leaf.st_dev, leaf.st_ino
+
+
+def _writer_refusal(process, inode: tuple, required: tuple[str, ...] = ()) -> str | None:
     """Inspect only this child. A partial descriptor pass cannot prove closure."""
     if not sys.platform.startswith("linux") or process.isalive() is not True:
-        return False
+        return "descriptors_unknown"
     pid = process.pid
     directory = f"/proc/{pid}/fd"
 
@@ -66,55 +76,81 @@ def _no_writer(process, inode: tuple) -> bool:
                 result.add(entry.name)
             return result
 
+    # A peer can open its temporary file before its first byte counter.
+    # Require that exact file on this child, stable across the same pass
+    # that excludes the retiring writer. Size alone proves nothing.
+    try:
+        expected = {path: _temporary_inode(path) for path in required}
+    except FileNotFoundError:
+        return "peer_missing"
+    writable = set()
     before = descriptors()
     if not before:
-        return False
+        return "descriptors_unknown"
     for fd in before:
         with open(f"/proc/{pid}/fdinfo/{fd}", "rb") as stream:
             flags, = (int(line.split()[1], 8) for line in stream.read(4096).splitlines()
                       if line.startswith(b"flags:"))
         if flags & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR):
             opened = os.stat(f"{directory}/{fd}")
-            if stat.S_ISREG(opened.st_mode) and (opened.st_dev, opened.st_ino) == inode[:2]:
-                return False
-    return before == descriptors() and process.pid == pid and process.isalive() is True
+            if stat.S_ISREG(opened.st_mode):
+                identity = opened.st_dev, opened.st_ino
+                if identity == inode[:2]:
+                    return "still_open"
+                writable.add(identity)
+    if before != descriptors() or process.pid != pid or process.isalive() is not True:
+        return "descriptors_unknown"
+    for path, value in expected.items():
+        if value not in writable or _temporary_inode(path) != value:
+            return "peer_not_writable"
+    return None
 
 
-def _occupied(writer: _Writer, rows) -> bool:
-    jobs, targets = set(), set()
+def _running_slots(writer: _Writer, rows) -> frozenset[tuple[int, str, bool]] | None:
+    jobs, targets = {}, set()
     for row in rows:
-        if (row.path_pair_id != writer.pair or not row.name or "/" in row.name
+        if (row.path_pair_id != writer.pair or not row.name or "/" in row.name or "\\" in row.name
                 or retry_paths_overlap(row.name, writer.name) or row.file_id in targets):
-            return False
+            return None
         targets.add(row.file_id)
         if row.state is TransferStatus.State.RUNNING:
             if (row.type is not TransferKind.SEGMENTED or type(row.id) is not int or row.id <= 0
-                    or row.id in jobs or row.id == writer.job
-                    or type(row.total_transfer_state.size_local) is not int or row.total_transfer_state.size_local <= 0):
-                return False
-            jobs.add(row.id)
-    return len(jobs) == writer.session[2]
+                    or row.id in jobs or row.id == writer.job):
+                return None
+            size = row.total_transfer_state.size_local
+            if size is not None and (type(size) is not int or size < 0):
+                return None
+            jobs[row.id] = (row.id, row.name, bool(size))
+    return frozenset(jobs.values()) if len(jobs) == writer.session[2] else None
 
 
-def _observe(backend, writer: _Writer, rows) -> _Stage | None:
-    if _session(backend) != writer.session or not _occupied(writer, rows):
-        return None
+def _observe(backend, writer: _Writer, rows) -> _Stage | str | None:
+    slots = _running_slots(writer, rows)
+    if slots is None:
+        return None if any(row.file_id == writer.key for row in rows) else "slots_unverified"
+    if _session(backend) != writer.session:
+        return "session_changed"
     epoch, generation, final, stage = writer.binding
     request = (writer.key, writer.name, writer.pair, (writer.job, "pget"), datetime.now(),
                epoch, final, stage, generation)
     observed_ns = time.monotonic_ns()
     proof = _probe_pending_regular(SystemScanner(stage, staging=True), request)
     if not proof or proof["source_identity"][:3] != writer.inode[:3]:
-        return None
+        return "stage_unverified"
     leaf = proof["root"]
-    if SourceVersion.of(leaf) != writer.source or not _no_writer(backend.writer_session()[0], writer.inode):
-        return None
+    required = tuple(os.path.join(stage, name + Constants.LFTP_TEMP_FILE_SUFFIX)
+                     for _, name, measured in slots if not measured)
+    if SourceVersion.of(leaf) != writer.source:
+        return "source_changed"
+    refusal = _writer_refusal(backend.writer_session()[0], writer.inode, required)
+    if refusal is not None:
+        return refusal
     end = os.lstat(os.path.join(stage, writer.name))
     identity = (end.st_dev, end.st_ino, end.st_mode, end.st_size, end.st_mtime_ns, end.st_ctime_ns)
     if (end.st_nlink != 1 or identity != proof["source_identity"] or _session(backend) != writer.session
             or writer.named is not None and writer.named != identity):
-        return None
-    return _Stage(replace(writer, named=identity), leaf, observed_ns)
+        return "stage_changed"
+    return _Stage(replace(writer, named=identity), leaf, observed_ns, slots)
 
 
 def _capture(controller, epoch):
@@ -173,15 +209,33 @@ def bind_stage_observation(controller, poll, epoch):
     except Exception:
         return poll
 
+    # The parser's timed context ends when poll() returns. Bind the
+    # optional receipt now, never look up a later poll on the worker.
+    event = None
+    with suppress(Exception):
+        event = controller._lftp_status.native_observation
+
     def run():
         result = poll()
         if not result.healthy or not result.statuses:
             return result
-        try:
-            checked = tuple(stage for writer in writers if (stage := _observe(backend, writer, result.statuses)))
-            return result._replace(staged_display=checked)
-        except Exception:
-            return result
+        checked = []
+        for writer in writers:
+            try:
+                observation = _observe(backend, writer, result.statuses)
+            except Exception:
+                observation = "probe_unavailable"
+            if isinstance(observation, _Stage):
+                checked.append(observation)
+            if event is not None and observation is not None:
+                with suppress(Exception):
+                    if isinstance(observation, _Stage):
+                        outcome = ("verified_measured" if all(slot[2] for slot in observation.slots)
+                                   else "verified_peer_writer")
+                    else:
+                        outcome = observation
+                    native_poll.note_stage(event, writer.key, outcome)
+        return result._replace(staged_display=tuple(checked)) if checked else result
 
     return run
 
@@ -255,7 +309,7 @@ def display_rows(update):
         key = writer.key
         if (stage.observed_ns > receipt.accepted_ns
                 or time.monotonic_ns() - stage.observed_ns > state.max_age_seconds * 1_000_000_000
-                or key in rows.raw_index or not _occupied(writer, rows.filtered) or not update.allows(key)):
+                or key in rows.raw_index or _running_slots(writer, rows.filtered) != stage.slots or not update.allows(key)):
             continue
         if not receipt.complete:
             omitted = [row for row in receipt.unobserved if row.file_id == key]

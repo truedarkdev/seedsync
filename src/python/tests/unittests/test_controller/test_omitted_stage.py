@@ -9,10 +9,13 @@ from unittest.mock import MagicMock, patch
 import pexpect
 import pytest
 
-from common import Constants
+from common import Constants, native_poll
+from common.breadcrumb_trace import opaque_trace_correlation
+from common.performance_diagnostics import PerformanceDiagnosticsCollector
+from controller.peer_observation import PeerObservations
 from controller import Controller
 from controller.model_query import render_model_records
-from controller.omitted_stage import _no_writer
+from controller.omitted_stage import _writer_refusal
 from lftp import Lftp
 from model import ActiveProgressOverlay
 from model.transfer import TransferPoll
@@ -26,6 +29,9 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _con
     "closed", "overlay", "sibling", "late_sidecar", "later_reset", "temp", "held", "positive", "replacement", "new_job",
     "stopped", "short", "process_changed", "conflict", "same_job", "wrong_time", "stale",
     "fewer_peers", "unknown_owner", "sidecar", "denied", "missing",
+    "entry_zero", "entry_readonly", "entry_changed_job", "entry_open",
+    "entry_held", "entry_other", "entry_replaced",
+    "entry_missing", "entry_disabled", "entry_broken", "complete_entry_open", "complete_entry_other",
     "complete_closed", "complete_late_sidecar", "complete_held", "complete_replacement",
     "complete_after_omission", "complete_later_reset", "complete_overlay", "complete_sibling",
     "complete_then_partial", "complete_process_changed", "complete_stale", "complete_invalid_census",
@@ -42,7 +48,17 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         a, b, c = (_running(i, count) for i, count in ((1, 95), (2, 99), (3, 4)))
         b.total_transfer_state = b.TransferState(99, 100, 99, 123, 0)
         c.total_transfer_state = c.TransferState(4, 100, 4, None, None)
-        for job in (a, b, c):
+        entering = case.startswith("entry_")
+        waiting = []
+        if entering:
+            c.total_transfer_state = c.TransferState(0 if case == "entry_zero" else None, None, None, None, None)
+            queued_c = _running(7, 0)
+            queued_c.name = c.name
+            queued_c.state = c.State.QUEUED
+            queued_d = _running(4, 0)
+            queued_d.state = c.State.QUEUED
+            waiting = [queued_c, queued_d]
+        for job in (a, b, c, *waiting[1:]):
             source = tmp_path / "one/remote" / job.name
             source.write_bytes(b"x" * 100)
             os.utime(source, (1700000000,) * 2)
@@ -55,29 +71,42 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         queued = _submit(owner, Controller.Command.Action.QUEUE, key)
         owner.process()
         assert queued == ["ok"]
-        _turn(owner, a, b)
+        _turn(owner, a, b, *waiting)
         stage = tmp_path / "one/stage" / b.name
         temp = stage.with_name(stage.name + Constants.LFTP_TEMP_FILE_SUFFIX)
         checkpoint = temp.with_name(temp.name + ".lftp-pget-status")
         source = tmp_path / "one/remote" / b.name
         shutil.copy2(source, temp)
         checkpoint.write_text("size=100\n0.pos=20\n")
-        _turn(owner, a, b, active=True)
+        _turn(owner, a, b, *waiting, active=True)
         old = _record(owner, key)
         assert old["downloading_speed"] == 123 and old["download_progress"] == 99 and "stop" in old["view"]["actions"]
         witness = owner._Controller__model_builder.active_staging_custody(key)[0][1]
         assert witness[4] == "temporary_ctime"
+        peer_temp = stage.with_name(c.name + Constants.LFTP_TEMP_FILE_SUFFIX)
+        other = tmp_path / "other"
+        if entering:
+            assert _record(owner, c.file_id)["view"]["status"] == "queued"
+            peer_temp.touch()
+            if case != "entry_other":
+                other = peer_temp
         child = pexpect.spawn(sys.executable, ["-u", "-c",
-            "import sys; f=open(sys.argv[1], 'ab'); other=open(sys.argv[2], 'ab'); "
-            "print('armed'); input(); f.close(); print('closed'); input()", str(temp), str(tmp_path / "other")],
+            "import sys; f=open(sys.argv[1], 'ab'); other=open(sys.argv[2], sys.argv[3]); "
+            "print('armed'); input(); f.close(); print('closed'); input()", str(temp), str(other),
+            "rb" if case == "entry_readonly" else "ab"],
             echo=False, timeout=3)
         stack.callback(child.close, force=True)
         child.expect_exact(b"armed")
-        assert not _no_writer(child, witness)
-        if case not in ("held", "temp"):
+        assert _writer_refusal(child, witness) == "still_open"
+        if case == "entry_missing":
+            peer_temp.unlink()
+        if case == "entry_replaced":
+            peer_temp.rename(tmp_path / "orphan")
+            peer_temp.touch()
+        if case not in ("held", "temp", "entry_held"):
             child.sendline(b"release")
             child.expect_exact(b"closed")
-            assert _no_writer(child, witness)
+            assert _writer_refusal(child, witness) is None
         if case == "late_sidecar":
             checkpoint.write_text("size=100\n0.pos=96\n")
             owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
@@ -118,6 +147,8 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         versions.clear()
         successor.clear()
         peers = [a] if case == "fewer_peers" else [a, c]
+        if entering:
+            peers.append(queued_d)
         if case == "positive":
             peers.append(b)
         if case == "same_job":
@@ -130,7 +161,7 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
         def publish(rows, complete, *, active_scan):
             # Submit to the real serial worker, then harvest on the normal
             # controller turn. Only the transport response is synthetic.
-            if complete_poll:
+            if complete_poll or entering:
                 for peer in rows:
                     peer.remote_path = str(tmp_path / "one/remote" / peer.name)
                     peer.local_path = str(tmp_path / "one/stage" / peer.name)
@@ -145,6 +176,9 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 future = runtime.status_future
                 assert future is not None
                 reply = future.result(timeout=3)
+                if case == "entry_changed_job":
+                    assert reply.staged_display
+                    c.id = 40
                 if case == "later_reset":
                     assert reply.staged_display
                     stage.rename(temp)
@@ -162,6 +196,67 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 owner.process()
             assert state.adopted is not None and state.adopted.complete == complete
             return reply
+
+        if entering:
+            diagnostics = PerformanceDiagnosticsCollector(lambda: case != "entry_disabled")
+            owner._Controller__context.performance_diagnostics = diagnostics
+            owner.peer_observations = PeerObservations()
+            generation = diagnostics.duration_generation()
+
+            def census(**kwargs):
+                if not complete_poll:
+                    native_poll.note("title_queue_cd")
+                return backend._status_with_private_census.return_value
+
+            backend._status_with_private_census.side_effect = census
+            if case == "entry_broken":
+                broken = stack.enter_context(patch.object(native_poll, "note_stage", side_effect=RuntimeError))
+            reply = publish(peers, complete_poll, active_scan=False)
+            polls = owner.peer_observations.snapshot(generation)["native_polls"]
+            if case == "entry_disabled":
+                assert not polls
+            else:
+                poll, = polls
+                assert poll.get("reason") == (None if complete_poll else "title_queue_cd")
+                if case == "entry_broken":
+                    assert broken.called and "stage_checks" not in poll
+                else:
+                    check, = poll["stage_checks"]
+                    assert set(check) == {"checked_ns", "completion_correlation", "outcome"}
+                    assert check["completion_correlation"] == "completion:" + opaque_trace_correlation(key)
+                    assert int(poll["end_ns"]) <= int(check["checked_ns"]) <= int(poll["accepted_ns"])
+                    assert check["outcome"] == {
+                        "entry_missing": "peer_missing", "entry_held": "still_open",
+                        "entry_other": "peer_not_writable", "entry_readonly": "peer_not_writable",
+                        "entry_replaced": "peer_not_writable",
+                    }.get(case, "verified_peer_writer")
+            assert reply.healthy and reply.complete == complete_poll
+            assert _record(owner, c.file_id)["view"]["status"] == "downloading"
+            assert _record(owner, c.file_id)["transferred_size"] in (None, 0)
+            assert _record(owner, a.file_id)["view"]["status"] == "downloading"
+            assert (key in owner._pending_completions) == complete_poll
+            assert stage.exists() and not owner._pending_completions.regular.has_proof(key)
+            row = _record(owner, key)
+            if case == "entry_changed_job":
+                assert row["view"]["status"] != "moving"
+                return
+            if case not in ("entry_open", "entry_zero", "entry_disabled", "entry_broken"):
+                assert not reply.staged_display and row["view"]["status"] != "moving"
+                return
+            assert row["view"]["status"] == "moving", (row["transferred_size"], row["downloading_speed"])
+            assert versions[0][2].summary.project().visible_state == "moving"
+            assert versions[0][0] < successor[0][0]
+            assert not row["view"]["actions"] and row["downloading_speed"] is None and row["eta"] is None
+            with patch.object(owner, "_get_lftp_status_snapshot", return_value=None):
+                state.begin_poll(asynchronous=True)
+                _turn(owner, active=not complete_poll)
+            assert _record(owner, key)["view"]["status"] == "moving"
+            measured = _running(3, 18)
+            publish([a, measured, queued_d], complete_poll, active_scan=False)
+            assert _record(owner, measured.file_id)["transferred_size"] == 18
+            assert _record(owner, key)["view"]["status"] == "moving"
+            assert all(entry.summary.project().visible_state == "moving" for _, _, entry in versions)
+            return
 
         if complete_poll:
             if case == "after_omission":

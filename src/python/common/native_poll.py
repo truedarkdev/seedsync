@@ -40,3 +40,16 @@ def measure(read: Callable[[], _T], event: dict) -> _T:
             _current.reset(token)
         with suppress(Exception):
             event["end_ns"] = str(monotonic_ns())
+
+
+def note_stage(event: dict, key: str, outcome: str) -> None:
+    """Attach the subsequent worker check without replacing the parser's reason."""
+    from common.breadcrumb_trace import opaque_trace_correlation
+
+    checks = event.setdefault("stage_checks", [])
+    if len(checks) < 32:
+        checks.append({
+            "completion_correlation": "completion:" + opaque_trace_correlation(key),
+            "outcome": outcome,
+            "checked_ns": str(monotonic_ns()),
+        })
