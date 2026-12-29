@@ -563,3 +563,84 @@ def test_parallel_context_observation_does_not_change_membership(lead, rows, exp
     assert len(measured.statuses) == len(plain.statuses) >= 2
     assert event.get('reason') == expected
     assert '/remote' not in repr(event)
+
+
+# LFTP can learn its home after the first queued request. The last queued
+# command keeps the cwd line as its queue position changes from two to one.
+CD = "cd /remote\n"
+CD_QUEUE = "Commands queued:\n" + CD + "1. pget -c /remote/fourth -o /stage/\n"
+EARLY_QUEUE = ('Commands queued:\n1. pget -c "/remote/spaced file" -o /stage/\n'
+               + CD + "2. pget -c /remote/fourth -o /stage/\n")
+
+
+@pytest.mark.parametrize("queue", [EARLY_QUEUE, CD_QUEUE])
+def test_session_directory_keeps_verified_parallel_pgets_authoritative(queue):
+    from controller.completion_retirement import CompletionRetirement
+    from controller.transfer_poll import RunningOwners
+
+    poll = mixed_poll(PGET_LEAD + queue + PGET_ROWS)
+    assert poll.healthy and poll.complete and poll.positive
+    expected = (["spaced file"] if queue == EARLY_QUEUE else []) + ["fourth", "second", "third file"]
+    assert [row.name for row in poll.statuses] == expected
+    assert len(poll.rows) == len(expected)
+    assert all(row.local_path == "/stage/" for row in poll.statuses)
+    missing = ("former", None, None)
+    previous = {missing, ("second", None, None)}
+    owners = RunningOwners.compare(poll.statuses, poll.statuses, previous)
+    assert CompletionRetirement(previous, owners.continuing).missing == {missing}
+
+
+@pytest.mark.parametrize("cwd", [
+    "cd /other", "cd /remote/", "cd /remote/.", "cd //remote", "cd /x/../remote",
+    "cd remote", "cd '/remote'", "cd  /remote", "cd /remote; queue stop", "cd /remote && get /other",
+    "cd /remote [4] pget -c /x -o /stage/", "cd /remote\ncd /remote", "cd /remote\x1b[0m",
+])
+def test_queue_directory_must_be_one_exact_session_path(cwd):
+    poll = mixed_poll(PGET_LEAD + CD_QUEUE.replace(CD, cwd + "\n") + PGET_ROWS)
+    assert poll.healthy and len(poll.statuses) == 3
+    assert not poll.complete and not poll.positive and not poll.rows
+
+
+@pytest.mark.parametrize("lead,queue,rows", [
+    (PGET_LEAD, PGET_QUEUE + CD, PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("1.", "2."), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "fourth"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("fourth", "fourth extra"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("fourth", "fourth -o /other"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("fourth", "fourth [8] get"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE + "2. pget -c /remote/next -o /stage/\n", PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "/other/fourth"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "/remote/second"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "/remote/fourth;get"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("/remote/fourth", "/remote/../remote/fourth"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("/stage/", "/elsewhere/"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("/stage/", "stage/"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("pget", "get"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE.replace("pget -c /remote/fourth -o", "mirror -c /remote/fourth"), PGET_ROWS),
+    (PGET_LEAD, CD_QUEUE, PGET_ROWS.replace("@host", "@other", 1)),
+    (PGET_LEAD, CD_QUEUE, PGET_ROWS.replace("@host/remote", "@host/elsewhere", 1)),
+    (PGET_LEAD, CD_QUEUE, PGET_ROWS.replace("900.1", "900.2")),
+    (PGET_LEAD, CD_QUEUE, PGET_ROWS.split(PGET_B)[0]),
+    (MIXED, CD_QUEUE, FILE_ROW + FOLDER_ROW + FOLDER_CHILD),
+    (f"Now executing: {PGET_A}\n", CD_QUEUE, PGET_A + "\nsftp://user:@host/remote\n"),
+])
+def test_queue_directory_never_proves_mixed_or_ambiguous_jobs(lead, queue, rows):
+    poll = mixed_poll(lead + queue + rows)
+    assert poll.healthy and not poll.complete and not poll.positive and not poll.rows
+
+
+def test_queue_session_directory_is_independent_of_absolute_sibling_paths():
+    parser = LftpJobStatusParser()
+    frame = (PREFIX + PGET_LEAD + EARLY_QUEUE + PGET_ROWS).replace(
+        "@host/remote", "@host/home/user").replace("cd /remote", "cd /home/user")
+    assert len(parser.parse(frame)) == 4 and parser.last_census_complete
+    for changed in (
+        frame.replace("@host/home/user", "@host/home/other", 1),
+        frame.replace("@host)", "@different)"),
+        frame.replace("@host", "@host;extra"),
+        frame.replace("cd /home/user", "cd /remote"),
+        frame.replace("cd /home/user", "cd /home/user; get other"),
+    ):
+        assert len(parser.parse(changed)) == 4
+        assert not parser.last_census_complete
+        assert parser.last_running_row_provenance is LftpRunningRowProvenance.UNAVAILABLE
