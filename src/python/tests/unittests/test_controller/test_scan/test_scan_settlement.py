@@ -16,8 +16,17 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _con
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
 @pytest.mark.parametrize("blocked", [None, ".hidden", "visible"])
-@pytest.mark.parametrize("caller", ["transfer_retirement", "failed_completion_move"])
-def test_obsolete_manifest_cannot_release_a_newer_placement(tmp_path, blocked, caller, caplog):
+def test_obsolete_manifest_cannot_release_a_newer_placement(tmp_path, blocked, caplog):
+    _check_obsolete_manifest(tmp_path, blocked, "transfer_retirement", caplog)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("blocked", [None, ".hidden", "visible"])
+def test_obsolete_recovery_cannot_release_a_newer_placement(tmp_path, blocked, caplog):
+    _check_obsolete_manifest(tmp_path, blocked, "failed_completion_move", caplog)
+
+
+def _check_obsolete_manifest(tmp_path, blocked, caller, caplog):
     with _controller(tmp_path, tmp_path / "out") as (controller, scan):
         final = tmp_path / "out" / "one"
         stage = tmp_path / "one" / "stage"

@@ -105,12 +105,27 @@ def test_recovery_preference_expires_with_its_request(replacement):
     assert schedule.visit_order("one", ["first", *names]) == ["first", *names]
 
 
-@pytest.mark.parametrize("caller", ["transfer_retirement", "failed_completion_move"])
+@pytest.mark.parametrize("event", [
+    "manifest", "between", "other_pair", "revisit", "queued", "missing", "base_missing", "replaced",
+    "io_error", "inflight_error", "new_failure", "other_caller", "multi",
+])
+def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, event, caplog, monkeypatch):
+    _check_covering_scan(tmp_path, "transfer_retirement", event, caplog, monkeypatch)
+
+
+def test_retirement_superseded_before_placement(tmp_path, caplog, monkeypatch):
+    _check_covering_scan(tmp_path, "transfer_retirement", "placed_after", caplog, monkeypatch)
+
+
 @pytest.mark.parametrize("event", [
     "manifest", "between", "other_pair", "revisit", "queued", "missing", "base_missing", "replaced",
     "io_error", "inflight_error", "new_failure", "other_caller", "multi", "placed_after",
 ])
-def test_ordinary_retirement_yields_only_to_a_covering_pair_scan(tmp_path, caller, event, caplog, monkeypatch):
+def test_active_recovery_yields_only_to_a_covering_pair_scan(tmp_path, event, caplog, monkeypatch):
+    _check_covering_scan(tmp_path, "failed_completion_move", event, caplog, monkeypatch)
+
+
+def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
     final = tmp_path / "one"
     stage = final / "incomplete"
     scanners = []
