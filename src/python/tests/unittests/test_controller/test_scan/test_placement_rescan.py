@@ -12,8 +12,11 @@ import pytest
 
 from controller import placement_publication, retirement_overlap
 from controller.scan.contract import ScannerError
+from controller.scan.coverage import PartialInventory, TraversalGaps
 from system import SystemScanner
-from tests.unittests.test_controller.test_scan.test_partial_coverage import _controller
+from tests.unittests.test_controller.test_scan.test_partial_coverage import (
+    _controller, _denied, _during_local_scan,
+)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
@@ -340,3 +343,88 @@ def test_source_retirement_only_notifies_an_active_matching_publication():
         retirement_overlap.source_retired("source")
     retirement_overlap.source_retired("source")
     assert called == [True]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("event", ["hidden", "visible", "inflight", "namespace", "late_error"])
+def test_denial_during_placement(tmp_path, caplog, event):
+    with _controller(tmp_path, tmp_path / "out") as (controller, scan):
+        final, stage = tmp_path / "out/one", tmp_path / "one/stage"
+        blocked = "blocked" if event == "visible" else ".hidden"
+        (final / "hold").mkdir()
+        (final / "z-peer").write_bytes(b"old")
+        (stage / "transfer").write_bytes(b"payload")
+        scan()
+        local = controller._Controller__local_scan_process
+        progress = controller.scans.evidence().progressive
+        inventory = controller._Controller__model_builder.local_library_inventory_snapshot
+        (final / "z-peer").write_bytes(b"newer")
+        peer_visited = Event()
+        stat = os.stat
+        read = SystemScanner.scan_single_if_present
+
+        def check(path, *args, **kwargs):
+            if event == "namespace" and path == str(final) and peer_visited.is_set():
+                raise OSError(5, "namespace inaccessible")
+            return stat(path, *args, **kwargs)
+
+        def visit(scanner, name):
+            if name == "z-peer":
+                peer_visited.set()
+                if event == "late_error":
+                    raise OSError(5, "peer read failure")
+            return read(scanner, name)
+
+        with _denied(final / blocked):
+            local.force_scan("one", caller="final_move")
+            held = "transfer" if event == "inflight" else "hold"
+            with patch.object(SystemScanner, "scan_single_if_present", visit), patch("os.stat", check), \
+                    _during_local_scan(local, held):
+                controller.process()
+                generation = local.generation
+                moved = controller._Controller__move_from_staging("transfer", "one")
+                assert moved is controller.MoveFromStagingResult.COMPLETED
+            controller.process()
+            assert progress.has_root_move_invalidation("one", "transfer")
+            assert not controller.scans.reconciled("one") and controller.scans.reconciled("two")
+            assert controller.scans.observation("local", "one", blocked + "/item") is None
+            assert controller.scans.observation("local", "one", "transfer") is None
+            assert peer_visited.is_set()
+            failed = event in ("namespace", "late_error")
+            assert ("Failed to scan local path" in caplog.text) == failed
+            survey = progress.partial_inventory("one")
+            if failed:
+                assert survey is None
+            else:
+                assert survey.awaiting_move and survey.readable_totals is None
+                assert survey.observe("transfer") is None and survey.observe(blocked) is None
+                assert survey.observe("z-peer").entry.size == 5
+                pending = inventory()[1]["one"]
+                assert (pending.state, pending.file_count, pending.size) == ("scanning", 2, 10)
+            local.run_loop()
+            controller.process()
+            assert local.generation == generation + 1
+            assert not progress.has_root_move_invalidation("one", "transfer")
+            assert controller.scans.observation("local", "one", "transfer").state == "present"
+            assert controller.scans.observation("local", "one", blocked) is None
+            latest = inventory()[1]["one"]
+            assert (latest.state, latest.file_count, latest.size) == ("up_to_date", 2, 12)
+            warnings = [r for r in caplog.records if r.name == "SystemScanner" and r.levelno >= 30]
+            assert len(warnings) == int(event == "visible")
+            assert not controller._Controller__lftp.queue.called
+
+
+def test_deferred_moves_fence_the_old_manifest_even_after_invalidation_release():
+    def admit(*denied):
+        gaps = TraversalGaps(final=frozenset(denied), deferred_moves=frozenset({"first", "second"}))
+        return PartialInventory.admit("one", "local", ("session", 2), gaps, [], frozenset(),
+                                      {}, set(), count_readable=True)
+
+    assert admit() is None
+    assert admit(()) is None
+    survey = admit(("blocked",))
+    assert survey.awaiting_move and survey.readable_totals is None
+    for path in ("blocked", "first", "second/child"):
+        assert survey.observe(path) is None
+    assert survey.observe("absent").state == "absent"
+    assert not admit(("first", "denied")).can_settle_inventory

@@ -488,17 +488,20 @@ class LocalScanner(IScanner):
             return None
         return result
 
-    def __check_placement(self, name: str) -> None:
+    def __defer_placement(self, name: str, deferred: set[str]) -> bool:
         if self.__schedule is None or not self.__path_pair_id:
-            return
+            return False
         try:
             self.__schedule.check_staging_visit(self.__path_pair_id, name)
         except SupersededPlacement:
-            # An earlier, unrelated gap is still a genuine failed traversal.
-            for scanner in (self.__scanner, self.__staging_scanner):
-                if scanner is not None and scanner.scan_had_errors:
-                    raise self.__recoverable_scan_error("scan_had_errors", scanner=scanner) from None
-            raise
+            # Clean scans yield to the queued replacement. A prior denial must
+            # still reach the stable namespace check with all other roots read.
+            if not any(scanner is not None and scanner.scan_had_errors
+                       for scanner in (self.__scanner, self.__staging_scanner)):
+                raise
+            deferred.add(name)
+            return True
+        return False
 
     def __scan_progressively(self, *, selected: str | None = None) -> List[SystemFile]:
         """Publish a manifest and bounded top-level root batches.
@@ -602,6 +605,7 @@ class LocalScanner(IScanner):
                     pass
                 return outcome == "absent"
 
+            deferred: set[str] = set()
             for root_name in manifest.visits:
                 if selected is not None and root_name != selected:
                     continue
@@ -627,8 +631,8 @@ class LocalScanner(IScanner):
                         self.__staging_scanner is not None and self.__staging_path is not None:
                     # Leave the old Stage-only entry to the queued replacement
                     # before starting its read. Preserve gaps already observed.
-                    if selected is None:
-                        self.__check_placement(root_name)
+                    if selected is None and self.__defer_placement(root_name, deferred):
+                        continue
                     try:
                         witness = os.lstat(os.path.join(self.__staging_path, root_name))
                         reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
@@ -705,7 +709,8 @@ class LocalScanner(IScanner):
                         # an ordinary missing-name race.
                         if selected is None and self.__staging_scanner.missing_operation in (
                                 "ordinary_stat", "temporary_stat", "ordinary_read", "temporary_read"):
-                            self.__check_placement(root_name)
+                            if self.__defer_placement(root_name, deferred):
+                                continue
                         if (self.claim_watch is not None and self.__staging_path is not None
                                 and self.__staging_scanner.missing_operation == "temporary_stat"):
                             with suppress(Exception):
@@ -841,7 +846,8 @@ class LocalScanner(IScanner):
                 )
                 if namespace is not None:
                     gaps = TraversalGaps(self.__scanner.unreadable,
-                                         self.__staging_scanner.unreadable if self.__staging_scanner else frozenset())
+                                         self.__staging_scanner.unreadable if self.__staging_scanner else frozenset(),
+                                         deferred_moves=frozenset(deferred))
                     failure.partial[self.__path_pair_id] = Traversal(gaps, manifest.complete(), namespace)
                 raise failure
             progress_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_PROGRESS_PUBLICATION)

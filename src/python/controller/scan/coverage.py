@@ -33,10 +33,11 @@ class TraversalGaps:
     final: frozenset[Components] = frozenset()
     staging: frozenset[Components] = frozenset()
     remote: frozenset[Components] = frozenset()
+    deferred_moves: frozenset[str] = frozenset()
 
     def paths(self, side: ScanSide) -> frozenset[Components]:
         if side == "remote":
-            return self.remote if not self.final and not self.staging else frozenset()
+            return self.remote if not self.final and not self.staging and not self.deferred_moves else frozenset()
         return self.final | self.staging if not self.remote else frozenset()
 
 
@@ -132,12 +133,15 @@ class PartialInventory:
                 unambiguous = False
                 index.add((file.name,))
             roots[file.name] = file
-        # A protected root can change during traversal. Wait for another
-        # count only when every such root was seen and its own paths were
-        # readable. Missing or denied roots still need ordinary settlement.
+        # The old manifest cannot count or authorize a placement deferred
+        # to a successor, even if a newer observation released its move fence.
+        # A real denial on the protected root still blocks settlement.
+        if unreadable.deferred_moves:
+            protected = protected | unreadable.deferred_moves
         eligible = count_readable and side == "local" and unambiguous
         awaiting_move = eligible and bool(protected) and all(
-            name in roots and not index.overlaps((name,)) for name in protected
+            (name in roots or name in unreadable.deferred_moves) and not index.overlaps((name,))
+            for name in protected
         )
         for name in protected:
             index.add((name,))
