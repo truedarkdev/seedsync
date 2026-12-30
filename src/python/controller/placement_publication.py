@@ -205,6 +205,7 @@ def remove_published_source(
                    else sync_directory_if_supported)
     with MoveMutationTracker.retirement_phase(retirement_diagnostics, "claim_rename", metrics=publication_metrics):
         os.rename(src, claimed_path)
+        retirement_overlap.source_retired(src)
     try:
         # The public source name is gone after the claim rename.  Persist
         # the parent before validating or deleting so a crash cannot lose
@@ -1452,6 +1453,7 @@ def _publish_detached(attempt: PublicationAttempt, rename: Callable[[], OSError 
 
 
 def _native_published(attempt: PublicationAttempt) -> None:
+    retirement_overlap.source_retired(attempt.source)
     if attempt.tracker is not None:
         attempt.tracker.mutated()
     record_publication(attempt.tracker, attempt.source, attempt.destination, attempt.parent, "publish")

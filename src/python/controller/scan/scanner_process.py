@@ -775,12 +775,14 @@ class ScannerProcess:
                         watch = ClaimWatch()
                         scanner.watch_retirements(watch)
                 try:
+                    scanner.track_placement_scan(generation, pair)
                     result = execute_scan(
                         scanner, publish, scan_target_path_pair_ids={pair}, generation=generation,
                         session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
                         flow_id=flow,
                     )
                 finally:
+                    scanner.track_placement_scan(None, pair)
                     if watch is not None:
                         watch.close()
                 # Preserve the failed generation and its warning. Only a new
@@ -788,6 +790,11 @@ class ScannerProcess:
                 if (watch is not None and result.failed and (missing := result.vanished_stage.get(pair))
                         and missing not in roots and watch.matched == missing):
                     return generation
+            except SupersededPlacement:
+                # The ordinary coordinator may already be asleep.
+                if self.__wake_event is not None:
+                    self.__wake_event.set()
+                return None
             except _SupersededRetirementScan:
                 return None
             except Exception:
@@ -828,15 +835,12 @@ class ScannerProcess:
             self.__published_probes = (generation, proofs)
 
         publish = self.__publish_result
-        placement_schedule = None
+        placement_schedule = self.__scan_target_queue if self.source in (None, "local") else None
         if (self.source in (None, "local") and scan_target_path_pair_ids and len(scan_target_path_pair_ids) == 1
                 and self.__scan_target_queue is not None):
             pair, = scan_target_path_pair_ids
             schedule = self.__scan_target_queue
             caller = schedule.admitted_caller(pair)
-            if caller == "final_move":
-                placement_schedule = schedule
-                schedule.track_placement_scan((pair, generation))
             if caller in ("transfer_retirement", "failed_completion_move", "manual_move_retry", "final_move"):
                 def publish_progress(result: ScannerResult) -> None:
                     # A selected retirement can overtake an already running
@@ -854,6 +858,8 @@ class ScannerProcess:
         if isinstance(self.__scanner, _ActiveProbes):
             self.__scanner.probe_ready = preview
         try:
+            if placement_schedule is not None:
+                placement_schedule.track_placement_scan(generation, scan_target_path_pair_ids)
             result = execute_scan(
                 self.__scanner, publish, scan_target_path_pair_ids=scan_target_path_pair_ids,
                 generation=generation, session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
@@ -1349,6 +1355,11 @@ class ScannerProcess:
         """Set visit order without scheduling a targeted scan or waking the coordinator."""
         assert self.__scan_target_queue is not None
         self.__scan_target_queue.prefer_roots(pair, names)
+
+    def retired_source(self, pair: str, root: str) -> None:
+        """Invalidate only listings already open on this scanner instance."""
+        if self.__scan_target_queue is not None:
+            self.__scan_target_queue.committed_move(pair, None, root)
 
     def committed_move(self, pair: str, root: str, session: str, generation: int) -> None:
         if self.__scan_target_queue is not None and session == self.__session_token:

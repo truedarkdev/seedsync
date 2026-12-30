@@ -1216,6 +1216,7 @@ def _recover_regular_link(src: str, dst: str, path: str,
                 not matches(src) or not matches(dst) or path_exists(claim):
             return False
         os.rename(src, claim)
+        retirement_overlap.source_retired(src)
         sync_directory(os.path.dirname(src))
         claim_exists = True
     if claim_exists:

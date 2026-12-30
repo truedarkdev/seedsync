@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from common import Constants
 from model import ModelError, ModelFile
 
-from . import retirement_journal
+from . import retirement_journal, retirement_overlap
 from .automatic_move import AutomaticMoveMarkers
 from .peer_observation import observe_peer
 from .automatic_placement import _AutomaticMoveBoundary, move_publication_binding
@@ -26,6 +26,7 @@ from .storage_geometry import retry_root_logical_scopes
 if TYPE_CHECKING:
     from .controller import Controller
     from .pending_regular import RegularRetirement
+    from .scan import ScannerProcess
 
 
 @dataclass
@@ -39,6 +40,7 @@ class _Link:
     remote: tuple[int, int]
     tracker: _MoveMutationTracker = field(default_factory=_MoveMutationTracker)
     scan: LocalMovePublication | None = None
+    scanner: ScannerProcess | None = None
     boundary: _AutomaticMoveBoundary | None = None
     future: Future[OSError | None] | None = None
     committed: bool = False
@@ -58,10 +60,16 @@ class _Link:
         binding = attempt.retirement
         assert binding is not None
         attempt.require_current()
-        return retirement_journal.publish_regular_link(
-            attempt.source, attempt.destination, binding.path, binding.context, binding.roots,
-            self.tracker, guard=self._permit,
-        )
+
+        def notify() -> None:
+            if self.committed and self.scanner is not None and self.scan is not None and self.scan.invalidation:
+                self.scanner.retired_source(self.scope.pair_id, self.scope.root)
+
+        with retirement_overlap.publishing(attempt.source, notify):
+            return retirement_journal.publish_regular_link(
+                attempt.source, attempt.destination, binding.path, binding.context, binding.roots,
+                self.tracker, guard=self._permit,
+            )
 
     def _permit(self, link: Callable[[], None]) -> None:
         observe_peer(self.controller, self.key, "prepared")
@@ -129,7 +137,8 @@ class _Link:
             return False
         scans = controller.stage_execution.scans
         self.scan = scans.publication(file.name, file.path_pair_id, boundary)
-        self.scan.begin(scans.scanner().generation)
+        self.scanner = scans.scanner()
+        self.scan.begin(self.scanner.generation)
         self.boundary = boundary
 
         def commit() -> None:

@@ -42,15 +42,17 @@ class ScanSchedule:
     COMPLETION_WINDOW_MS = 600
     MAX_PENDING_FOLDERS = 32
     MAX_RECOVERY_ROOTS = 32
-    MAX_MOVED_ROOTS = 32
 
-    def __init__(self) -> None:
+    def __init__(self, coordinator: "ScanSchedule | None" = None) -> None:
         self.mutex = Lock()
         self.queue: dict[str | None, str] = {}
         self._admitted_callers: dict[str | None, str] = {}
         self._priority: set[str] = set()
-        self._placement_scan: tuple[str, int] | None = None
-        self._moved: set[str] = set()
+        # Selected readers own their own visit order, but share the local
+        # coordinator's placement notifications and follow-up requests.
+        self._coordinator = coordinator
+        self._generation: int | None = None
+        self._readers: dict[int, tuple[set[str] | None, set[tuple[str, str]]]] = {}
         self._waiting_roots: dict[str | None, set[str]] = {}
         self._first_roots: dict[str | None, set[str]] = {}
         self._waiting_folders: dict[str, set[str]] = {}
@@ -202,23 +204,33 @@ class ScanSchedule:
         requests, self.queue = self.queue, {}
         return {pair for pair in requests if pair is not None} or None
 
-    def track_placement_scan(self, scope: tuple[str, int] | None) -> None:
-        with self.mutex:
-            self._placement_scan = scope
-            self._moved.clear()
+    def track_placement_scan(self, generation: int | None, pairs: set[str] | None = None) -> None:
+        owner = self._coordinator or self
+        with owner.mutex:
+            if self._generation is not None:
+                owner._readers.pop(self._generation, None)
+            self._generation = generation
+            if generation is not None:
+                owner._readers[generation] = pairs, set()
 
-    def committed_move(self, pair: str, generation: int, root: str) -> None:
+    def committed_move(self, pair: str, generation: int | None, root: str) -> None:
         with self.mutex:
-            if self._placement_scan == (pair, generation) and len(self._moved) < self.MAX_MOVED_ROOTS:
-                self._moved.add(root)
+            for current, (pairs, moved) in self._readers.items():
+                if (generation is None or current <= generation) and (pairs is None or pair in pairs):
+                    moved.add((pair, root))
 
     def check_staging_visit(self, pair: str, root: str) -> None:
-        if self._placement_scan is None:
-            return
-        with self.mutex:
-            if (self._placement_scan and self._placement_scan[0] == pair
-                    and root in self._moved and self.queue.get(pair) == "final_move"):
-                raise SupersededPlacement
+        owner = self._coordinator or self
+        with owner.mutex:
+            reader = owner._readers.get(self._generation) if self._generation is not None else None
+            if reader is None or (pair, root) not in reader[1]:
+                return
+            # A committed move may have coalesced with another caller, or its
+            # normal request may not have arrived yet. This receipt expires
+            # with this reader, so the replacement cannot repeat it.
+            if None not in owner.queue and pair not in owner._priority:
+                owner.queue.setdefault(pair, "final_move")
+            raise SupersededPlacement
 
     def final_move_pending(self, pair: str) -> bool:
         with self.mutex:

@@ -14,7 +14,7 @@ from typing import Callable, Protocol, TypeVar, TYPE_CHECKING
 from common.breadcrumb_trace import breadcrumb_effectively_enabled, opaque_trace_correlation
 from model import ModelFile
 
-from . import collision_claim, directory_merge, placement_publication as publication, retirement_journal
+from . import collision_claim, directory_merge, placement_publication as publication, retirement_journal, retirement_overlap
 from .archive_trace import MoveReport
 from .child_placement import ChildPlacementOffer, ChildPlacementSource, MergeLeafOffer
 from .collision_work import CollisionWork
@@ -447,8 +447,14 @@ class StagePublication:
                 collisions.compare_leaf(src, dst, self.pair_id, self.tracker)
                 return MoveFromStagingResult.DEFERRED
             else:
-                publish_bound_stage(src, dst, self.tracker, self.boundary, copy_placement=self.copy_placement,
-                                    retirement=self._retirement, native_directory=self._native_directory)
+                def notify() -> None:
+                    if (type(scanner) is ScannerProcess and self.pair_id and self.scan_fence.invalidation
+                            and self.scan_fence.root == self.name):
+                        scanner.retired_source(self.pair_id, self.name)
+
+                with retirement_overlap.publishing(src, notify):
+                    publish_bound_stage(src, dst, self.tracker, self.boundary, copy_placement=self.copy_placement,
+                                        retirement=self._retirement, native_directory=self._native_directory)
                 self.tracker.mutated()
         self.scan_fence.completed(self.tracker, dst)
         self._request_completed_scan(scanner, record)

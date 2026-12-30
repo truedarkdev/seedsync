@@ -12,7 +12,7 @@ from typing import List, Optional
 from .contract import IScanner, ScannerError, ScanProgressCallback, Traversal
 from .coverage import TraversalGaps
 from .local_manifest import LocalRootManifest, confirm_final_folder
-from .schedule import ScanSchedule
+from .schedule import ScanSchedule, SupersededPlacement
 from .staging_origin import StageRun, StageVisit
 from ..retirement_overlap import ClaimWatch
 from common import overrides, Localization, Constants
@@ -488,6 +488,18 @@ class LocalScanner(IScanner):
             return None
         return result
 
+    def __check_placement(self, name: str) -> None:
+        if self.__schedule is None or not self.__path_pair_id:
+            return
+        try:
+            self.__schedule.check_staging_visit(self.__path_pair_id, name)
+        except SupersededPlacement:
+            # An earlier, unrelated gap is still a genuine failed traversal.
+            for scanner in (self.__scanner, self.__staging_scanner):
+                if scanner is not None and scanner.scan_had_errors:
+                    raise self.__recoverable_scan_error("scan_had_errors", scanner=scanner) from None
+            raise
+
     def __scan_progressively(self, *, selected: str | None = None) -> List[SystemFile]:
         """Publish a manifest and bounded top-level root batches.
 
@@ -615,9 +627,8 @@ class LocalScanner(IScanner):
                         self.__staging_scanner is not None and self.__staging_path is not None:
                     # Leave the old Stage-only entry to the queued replacement
                     # before starting its read. Preserve gaps already observed.
-                    if (selected is None and self.__schedule is not None and self.__path_pair_id
-                            and not self.__scanner.scan_had_errors and not self.__staging_scanner.scan_had_errors):
-                        self.__schedule.check_staging_visit(self.__path_pair_id, root_name)
+                    if selected is None:
+                        self.__check_placement(root_name)
                     try:
                         witness = os.lstat(os.path.join(self.__staging_path, root_name))
                         reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
@@ -689,6 +700,12 @@ class LocalScanner(IScanner):
                         # Staging roots share the same manifest authority as
                         # Final roots.  A vanished root must not be published
                         # as a complete authoritative absence.
+                        # The move may have committed between the visit check
+                        # and the stat. Never turn a read or access error into
+                        # an ordinary missing-name race.
+                        if selected is None and self.__staging_scanner.missing_operation in (
+                                "ordinary_stat", "temporary_stat", "ordinary_read", "temporary_read"):
+                            self.__check_placement(root_name)
                         if (self.claim_watch is not None and self.__staging_path is not None
                                 and self.__staging_scanner.missing_operation == "temporary_stat"):
                             with suppress(Exception):

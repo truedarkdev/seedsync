@@ -170,7 +170,17 @@ def test_moved_stage_retry_does_not_inherit_a_previous_access_failure(tmp_path, 
             name = "moving"
             (stage / name).write_bytes(b"payload")
             local.force_scan("one", caller="transfer_retirement")
-            with patch.object(local, "_ScannerProcess__publish_result", wraps=local._ScannerProcess__publish_result) as sent:
+            read = SystemScanner.scan_single_if_present
+
+            def failed_read(scanner, root):
+                # A successful placement alone now invalidates the old read.
+                # Exercise a separate, genuine I/O failure during that read.
+                if root == name:
+                    raise OSError(5, "in-flight read failed")
+                return read(scanner, root)
+
+            with patch.object(local, "_ScannerProcess__publish_result", wraps=local._ScannerProcess__publish_result) as sent, \
+                    patch.object(SystemScanner, "scan_single_if_present", failed_read):
                 with _during_local_scan(local, name):
                     # Placement finishes between the Stage manifest and its stat.
                     token = updater.begin_final_move_local_root_invalidation(name, "one", local.generation)

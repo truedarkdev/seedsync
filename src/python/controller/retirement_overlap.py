@@ -1,8 +1,10 @@
 """Short-lived evidence for retrying a scan, never for placement or deletion."""
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 import os
 import stat
-from threading import Lock
+from threading import Lock, local
 
 from common import Constants
 
@@ -12,6 +14,26 @@ from .placement_namespace import PRIVATE_COLLISION_ARTIFACT
 _lock = Lock()
 _LIMIT = 32
 _waiting: set["ClaimWatch"] = set()
+_publication = local()
+
+
+@contextmanager
+def publishing(source: str, notify: Callable[[], None]) -> Iterator[None]:
+    """Bind the physical source to the current synchronous publication only."""
+    previous = getattr(_publication, "binding", None)
+    _publication.binding = source, notify
+    try:
+        yield
+    finally:
+        _publication.binding = previous
+
+
+def source_retired(source: str) -> None:
+    """A successful rename invalidates a listing even before journal settlement."""
+    current = getattr(_publication, "binding", None)
+    if current is not None and current[0] == source:
+        with suppress(Exception):
+            current[1]()
 
 
 def _absent(path: str) -> bool:

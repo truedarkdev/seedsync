@@ -3,7 +3,7 @@
 import logging
 from typing import Callable, List, Optional
 
-from .schedule import ScanSchedule, StartupOrder, run_bounded
+from .schedule import ScanSchedule, StartupOrder, SupersededPlacement, run_bounded
 from .contract import IScanner, ScannerError, ScanProgressCallback, Traversal
 from .local_scanner import LocalScanner
 from ..retirement_overlap import ClaimWatch
@@ -40,6 +40,7 @@ class MultiPathLocalScanner(IScanner):
         self.__failed_path_pair_ids: set[str | None] = set()
         self.__schedule = ScanSchedule()
         self.__standalone = True
+        self.__superseded: set[str | None] = set()
 
     @overrides(IScanner)
     def set_base_logger(self, base_logger: logging.Logger) -> None:
@@ -78,6 +79,7 @@ class MultiPathLocalScanner(IScanner):
 
     def set_scan_target_path_pair_ids(self, path_pair_ids: Optional[set[str]]) -> None:
         self.__scan_target_path_pair_ids = None if path_pair_ids is None else set(path_pair_ids)
+        self.__superseded.clear()
 
     def revisit_directory(self, pair: str, root: str) -> SystemFile | None:
         matches = [scanner for scanner in self.__scanners if scanner.path_pair_id == pair]
@@ -87,11 +89,14 @@ class MultiPathLocalScanner(IScanner):
         """Scan the ordinary manifest, visiting the requested roots first."""
         selected, = (scanner for scanner in self.__scanners if scanner.path_pair_id == pair)
         reader = MultiPathLocalScanner([selected.isolated()], self.__performance_diagnostics)
-        order = ScanSchedule()
+        order = ScanSchedule(self.__schedule)
         order.request(pair, first=roots)
         order.take()
         reader.bind_schedule(order)
         return reader
+
+    def track_placement_scan(self, generation: int | None, pair: str) -> None:
+        self.__schedule.track_placement_scan(generation, {pair})
 
     def watch_retirements(self, watch: ClaimWatch) -> None:
         selected, = self.__scanners
@@ -115,12 +120,10 @@ class MultiPathLocalScanner(IScanner):
 
     @overrides(IScanner)
     def scanned_path_pair_ids(self) -> set[str | None]:
-        if self.__scan_target_path_pair_ids is not None:
-            return {
-                scanner.path_pair_id for scanner in self.__scanners
-                if scanner.path_pair_id in self.__scan_target_path_pair_ids
-            }
-        return {scanner.path_pair_id for scanner in self.__scanners}
+        targets = self.__scan_target_path_pair_ids
+        return {scanner.path_pair_id for scanner in self.__scanners
+                if scanner.path_pair_id not in self.__superseded
+                and (targets is None or scanner.path_pair_id in targets)}
 
     @overrides(IScanner)
     def failed_path_pair_ids(self) -> set[str | None]:
@@ -140,9 +143,12 @@ class MultiPathLocalScanner(IScanner):
         scanners = [scanner for scanner in self.__scanners if self.__scan_target_path_pair_ids is None or
                     scanner.path_pair_id in self.__scan_target_path_pair_ids]
 
-        def scan_one(scanner: LocalScanner) -> tuple[LocalScanner, List[SystemFile], Optional[ScannerError]]:
+        def scan_one(scanner: LocalScanner) -> tuple[LocalScanner, List[SystemFile], Optional[ScannerError]] | None:
             try:
                 return scanner, scanner.scan(), None
+            except SupersededPlacement:
+                scanner.pop_managed_extract_file_ids()
+                return None
             except ScannerError as err:
                 if not err.recoverable:
                     raise
@@ -165,7 +171,11 @@ class MultiPathLocalScanner(IScanner):
                 self.__schedule.take()
         aggregation_started = begin_optional_duration(self.__performance_diagnostics, DURATION_LOCAL_SCAN_AGGREGATION)
         try:
-            for scanner, files, err in scan_results:
+            for pair, result in zip(ids, scan_results):
+                if result is None:
+                    self.__superseded.add(pair)
+                    continue
+                scanner, files, err = result
                 if err is not None:
                     recoverable_error_count += 1
                     if scanner.path_pair_id in err.local_access_denied_pairs:
@@ -214,6 +224,10 @@ class MultiPathLocalScanner(IScanner):
                 local_access_denied_pairs=local_access_denied_pairs,
                 vanished_stage=vanished_stage,
             )
+        # A disjoint peer still owns a terminal snapshot and its extract IDs.
+        # Never publish an empty successful scan for the interrupted pairs.
+        if self.__superseded and not self.scanned_path_pair_ids():
+            raise SupersededPlacement
         return all_files
 
     def pop_managed_extract_file_ids(self) -> List[str]:

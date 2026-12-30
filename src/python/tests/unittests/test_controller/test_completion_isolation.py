@@ -312,9 +312,18 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
             if result.generation == 3 and not result.is_scan_final and not third_started.is_set():
                 third_started.set()
                 assert finish_third.wait(10)
-        if result.is_scan_final and result.generation == (2 if committed_checkpoint else 1):
-            first_done.set(); assert continue_scan.wait(15)
     process._ScannerProcess__publish_result=capture_result
+    finish_scan = process._ScannerProcess__finish_scan
+
+    def hold_first_scan(started, targets):
+        # A superseded traversal finishes without a terminal result. Hold the
+        # actual coordinator before its replacement can consume the wake.
+        if process.generation == (2 if committed_checkpoint else 1):
+            first_done.set()
+            assert continue_scan.wait(15)
+        finish_scan(started, targets)
+
+    process._ScannerProcess__finish_scan = hold_first_scan
 
     def consume_new_final():
         # A scanner callback starts before its result is available to the
@@ -930,7 +939,9 @@ def test_no_overlay_real_move_while_local_full_scan_blocked(tmp_path, case, diag
                         assert row["state"] == "downloaded" and row["local_present"] is True
                         assert row["local_size"] == 10 and row["download_progress"] == 100
                         assert row["complete_local_coverage"] is True
-                assert any(g == 1 and final and failed for g, final, failed, _ in scan_events)
+                assert any(g == 1 for g, *_ in scan_events)
+                assert not any(g == 1 and (final or failed or complete)
+                               for g, final, failed, complete in scan_events)
                 after_old_stat=(final/name).stat()
                 assert after_old_stat.st_ino == before_stat.st_ino and (final/name).read_bytes() == b"0123456789"
                 print("STALE_FULL_SCAN", json.dumps({"pair":pair,"before":before_state,"after":after_old,
