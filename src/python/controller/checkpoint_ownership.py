@@ -48,6 +48,7 @@ class _Witness:
     measured: bool = field(default=False, compare=False)
     initial: _InitialZero | None = field(default=None, compare=False, repr=False)
     active_identity: tuple | None = field(default=None, compare=False, repr=False)
+    awaiting_stage: tuple[int, str, str, int, int] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(slots=True)
@@ -137,9 +138,22 @@ class CheckpointOwnership:
             for row in rows:
                 key = row.file_id
                 owner = self._committed.get(key)
-                if (owner is None or owner.measured or owner.active_identity is not None
-                        or row.type is not TransferKind.SEGMENTED or row.total_transfer_state.size_local is not None
+                if (owner is None or owner.active_identity is not None or row.type is not TransferKind.SEGMENTED
+                        or (owner.measured and owner.awaiting_stage is None)
                         or counts.get(key) != 1 or scope.epoch != epoch or not self.continues(scope, row)):
+                    continue
+                raw = row.total_transfer_state
+                if owner.measured:
+                    # The first native count can precede the first scan.
+                    # Bind only that exact job and its next positive leaf.
+                    checkpoint = active_counter(builder.get_active_source_root(key))
+                    if (self._session != scope.session
+                            or owner.awaiting_stage != (self._generation, row.remote_path, row.local_path,
+                                                        raw.size_local, raw.size_remote)
+                            or checkpoint is None or checkpoint[1] != raw.size_remote
+                            or checkpoint[0] > raw.size_local or key not in scope.accepted()):
+                        continue
+                elif raw.size_local is not None:
                     continue
                 candidate = self._from_active(builder, key, owner)
                 if candidate is not owner:
@@ -151,7 +165,7 @@ class CheckpointOwnership:
         stage = builder.get_active_source_root(key)
         if active_counter(stage) is None or builder.get_local_source_root(key) is not None:
             return owner
-        return replace(owner, active_identity=self._active_identity(builder, key))
+        return replace(owner, active_identity=self._active_identity(builder, key), awaiting_stage=None)
 
     def _measured(self, scope, owner, row, builder):
         """Bind the first positive reading to its already scanned temporary leaf once."""
@@ -174,6 +188,14 @@ class CheckpointOwnership:
             return self._from_active(builder, key, owner) if raw.size_local is None else owner
         initial = None
         stage = builder.get_active_source_root(key)
+        if (partial and row.local_path and row.remote_path and self._session == scope.session
+                and self._generation > 0 and scope.generation in (self._generation, self._generation + 1)
+                and type(raw.percent_local) is int and 0 < raw.percent_local < 100
+                and raw.percent_local == raw.size_local * 100 // raw.size_remote
+                and stage is None and builder.get_local_source_root(key) is None):
+            return replace(owner, measured=True, awaiting_stage=(
+                self._generation + 1, row.remote_path, row.local_path, raw.size_local, raw.size_remote,
+            ))
         if (partial and row.local_path and row.remote_path and self._session == scope.session
                 and self._generation == scope.generation and self._generation > 0
                 and stage is not None and stage.is_staging and not stage.is_dir and stage.size == 0

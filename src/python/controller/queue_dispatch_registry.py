@@ -76,9 +76,14 @@ class PendingQueueDispatch:
 
     @property
     def awaiting_file(self) -> bool:
+        return not self.awaiting_journal and self.submitted_file
+
+    @property
+    def submitted_file(self) -> bool:
+        """Transport acceptance alone cannot authorize file completion."""
         return bool(
             self.acknowledged and self.submission_started and self.path_pair_id
-            and not self.is_dir and self.job is None and not self.awaiting_journal
+            and not self.is_dir and self.job is None
             and self.child_source is None and self.queue_guard is None and "/" not in self.name
         )
 

@@ -364,6 +364,13 @@ class RenderProgress:
                 or not roots.keys() <= set(consumed) <= roots.keys() | dispatches.keys()):
             return None
         lane = cls(controller, builder, transfer, owner, None, roots, set(dispatches), continues)
+        target, = dispatches.keys() - queued
+        if dispatches[target].awaiting_journal:
+            resets = getattr(controller, "_queue_resets", None)
+            reset = resets.pending.get(target) if resets is not None else None
+            if reset is None:
+                return None
+            lane.queue_reset = target, dispatches[target].operation_sequence, reset
         lane.trace = trace
         if not lane.current():
             return None
@@ -400,6 +407,7 @@ class RenderProgress:
         self.queued = queued
         self.dispatches = dict(controller._Controller__pending_queues)
         self.partial = None
+        self.queue_reset = None
         self.resumed = False
         self.placements = None
 
@@ -460,9 +468,26 @@ class RenderProgress:
 
     def queues_current(self):
         queued = self.controller._Controller__pending_queues
-        return (len(queued) == len(self.dispatches)
-                and all(key in self.queued and self.dispatches.get(key) is item
-                        and queued.owns_file_check(key, item.operation_sequence) for key, item in queued.items()))
+        if len(queued) != len(self.dispatches):
+            return False
+        for key, item in queued.items():
+            if key not in self.queued or self.dispatches.get(key) is not item:
+                return False
+            if self.queue_reset is not None and key == self.queue_reset[0]:
+                # The backend accepted this root. Only already running peers
+                # can publish while the controller still owns the journal.
+                _, sequence, reset = self.queue_reset
+                resets = getattr(self.controller, "_queue_resets", None)
+                if (not item.awaiting_journal or not item.submitted_file or item.operation_sequence != sequence
+                        or ModelFile.build_file_id(item.name, item.path_pair_id) != key
+                        or not queued.owns(key, item) or resets is None or resets.pending.get(key) is not reset
+                        or (reset.future.done() and (reset.future.cancelled() or reset.future.exception() is not None))
+                        or not reset.current() or key in self.controller._pending_completions
+                        or self.controller._Controller__is_explicitly_stopped(item.name, item.path_pair_id)):
+                    return False
+            elif not queued.owns_file_check(key, item.operation_sequence):
+                return False
+        return True
 
     def matches_queue(self, statuses):
         """Only one new dispatch may extend the exact previous set of peers."""
@@ -481,6 +506,8 @@ class RenderProgress:
         waiting = rows[target]
         dispatch = self.dispatches[target]
         paths = self.controller._placement_paths
+        if self.queue_reset is not None and not _disjoint_preview(self.model, paths, waiting, statuses):
+            return False
         remote, stage = paths.remote(dispatch.path_pair_id), paths.stage(dispatch.path_pair_id)
         return (waiting.state in (TransferStatus.State.RUNNING, TransferStatus.State.QUEUED)
                 and waiting.type is TransferKind.SEGMENTED

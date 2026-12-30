@@ -88,7 +88,8 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
                for k in keys)
     assert all(k in controller._Controller__updater._checkpoint_ownership._committed for k in keys)
     if counterless:
-        assert state.adopted.statuses[-1].total_transfer_state.size_local is None
+        last = next(r for r in state.adopted.statuses if r.file_id == keys[-1])
+        assert last.total_transfer_state.size_local is None
         command.return_value = measured
     command.reset_mock()
     return keys, command
@@ -3209,3 +3210,176 @@ def test_cached_preview_queue_order(tmp_path, pair, case):
                 controller.runtime_turn.run()
             assert state.adopted.statuses is receipt.statuses and command.call_count == 3
             assert [model.published_file(k).transferred_size for k in keys] == [0 if case == "reset" else 70] * 2
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("case", [
+    "handoff", "early", "no_mirror", "disabled", "unacknowledged", "sequence", "missing", "replacement",
+    "reset", "expired", "session", "stopped", "stopped_peer", "overlap", "withdrawn", "failed", "incomplete",
+    "new_scan", "zero_stage", "ahead_stage", "skipped_scan", "shutdown",
+])
+def test_retired_mirror_queue_progress(tmp_path, pair, case):
+    from common import Constants, PerformanceDiagnosticsCollector
+    from controller import render_progress
+    from controller.queue_resets import JournalReset, QueueResets
+    from controller.peer_observation import PeerObservations
+
+    with _downloads(tmp_path) as controller:
+        retire = case != "no_mirror"
+        early = case == "early"
+        scanner = controller._Controller__active_scanner
+        controller._Controller__context.config.lftp.use_temp_file = True
+        scanner._MultiPathActiveScanner__use_temp_file = True
+        for inner in scanner._MultiPathActiveScanner__scanners.values():
+            inner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+
+        def checkpoint(rows):
+            scanner.set_active_files([(n, p, p) for p, n in rows])
+            path = tmp_path / "one" / "stage" / "other.bin.lftp"
+            path.write_bytes(b"x" * 75)
+            amount = {"zero_stage": 0, "ahead_stage": 34}.get(case, 20)
+            path.with_name(path.name + ".lftp-pget-status").write_text(f"size=100\n0.pos={amount}\n")
+            controller._Controller__active_scan_process.run_loop()
+
+        keys, command = _seed(controller, tmp_path, pair, single=True, counterless=True, mirror=retire,
+                              temporary=not early, initial=checkpoint if early else None)
+        key, = keys
+        controller._Controller__context.performance_diagnostics = metrics = PerformanceDiagnosticsCollector(
+            lambda: case != "disabled")
+        generation = metrics.duration_generation()
+        controller.peer_observations = records = PeerObservations()
+        owner = controller._Controller__lftp_owner
+        engine = controller._Controller__lftp
+        state = owner.status
+        model = controller._Controller__model
+        builder = controller._Controller__model_builder
+        controller.placement_continuity.synchronize()
+        mirror = ModelFile.build_file_id("peer", "one")
+        lines = command.return_value.splitlines(keepends=True)
+        command.return_value = _frame_with_count("".join(lines), 30)
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        retired = owner.status_future.result(timeout=2)
+        assert retired.complete and len(retired.statuses) == 1
+        consume = state.consume
+
+        def settle(*args, **kwargs):
+            result = consume(*args, **kwargs)
+            if result.fresh_healthy:
+                state.refresh_at(state.expires_at)
+            return result
+
+        with patch.object(state, "consume", settle), _blocked(controller):
+            if not early:
+                checkpoint([("one", "other.bin")])
+                if case == "skipped_scan":
+                    checkpoint([("one", "other.bin")])
+        assert state.adopted.statuses is retired.statuses and command.call_count == 1
+        pending = controller._pending_completions
+        assert (pending.folders.mirror(mirror) is not None) is retire
+        if not early:
+            builder.request_rebuild()
+            with patch.object(controller, "_get_lftp_status_snapshot", return_value=None):
+                controller.runtime_turn.run()
+        assert model.published_file(key).transferred_size == 30
+        target = ModelFile.build_file_id("next.bin", pair)
+        resets = controller._queue_resets = QueueResets(controller.wake_process)
+        entered, release, issued, deliver = Event(), Event(), Event(), Event()
+
+        def hold(check, current):
+            entered.set()
+            assert release.wait(6)
+            if case == "failed":
+                raise OSError("reset failed")
+
+        def delayed(*args, **kwargs):
+            issued.set()
+            assert deliver.wait(5)
+            return response
+
+        configured = render_progress.queue_transfer_paths
+
+        def paths(file, roots):
+            route = configured(file, roots)
+            if case == "overlap" and file.file_id == target:
+                return route[:2] + (configured(model.get_file(key), roots)[1],)
+            return route
+
+        stream = _stream(controller, "one")
+        try:
+            with patch.object(JournalReset, "run", hold), patch.object(engine, "queue", return_value=True) as terminal:
+                answer = _submit(controller, Controller.Command.Action.QUEUE, target)
+                with patch.object(controller, "_get_lftp_status_snapshot", return_value=None):
+                    _drive(controller, lambda: entered.is_set())
+                assert not answer
+                terminal.assert_called_once()
+            queued = controller._Controller__pending_queues
+            attempt = queued[target]
+            assert attempt.acknowledged and attempt.awaiting_journal
+            assert not queued.owns_file_check(target, attempt.operation_sequence)
+            before = model.published_file(target)
+            other = [line.replace("[3]", "[4]").replace("other.bin", "next.bin").replace("/one/", f"/{pair}/")
+                     for line in lines[2:]]
+            if case != "missing":
+                lines.extend(other[1:])
+                lines.insert(3, other[0].replace("Now executing: ", "-"))
+            response = _frame_with_count("".join(lines), 0 if case == "reset" else 60)
+            if case == "replacement":
+                response = response.replace("[3]", "[7]")
+            elif case == "incomplete":
+                response = response.replace("@host", "@other", 1)
+            command.side_effect = delayed
+            listener = _Subscriber(model, key)
+            model.add_listener(listener)
+            advancing = case in ("handoff", "early", "no_mirror", "disabled")
+            with patch.object(render_progress, "queue_transfer_paths", paths), _blocked(controller) as turn:
+                assert issued.wait(1)
+                poll = owner.status_future
+                if case == "unacknowledged":
+                    attempt.acknowledged = False
+                elif case == "sequence":
+                    queued.next_sequence(target)
+                elif case == "expired":
+                    state.expires_at = datetime.min
+                elif case == "session":
+                    controller._Controller__active_scan_process._ScannerProcess__session_token = "new"
+                elif case in ("stopped", "stopped_peer"):
+                    controller._Controller__persist.stopped_file_names.add(target if case == "stopped" else key)
+                elif case == "withdrawn":
+                    attempt.awaiting_journal = False
+                elif case == "new_scan":
+                    controller._Controller__active_scan_process.run_loop()
+                elif case == "failed":
+                    release.set()
+                    assert isinstance(resets.pending[target].future.exception(timeout=2), OSError)
+                elif case == "shutdown":
+                    owner.begin_closing()
+                deliver.set()
+                reading = poll.result(timeout=2)
+                assert reading.complete is (case != "incomplete")
+                assert listener.ready.wait(1 if advancing else .1) is advancing, records.snapshot(generation)
+                assert not turn.done() and not answer and command.call_count == 2
+                assert owner.status_future is poll and state.adopted is None and state.latest is None
+                assert not controller._completion_custody().census_current()
+                assert model.published_file(key).transferred_size == (60 if advancing else 30)
+                if advancing:
+                    assert not queued.owns_file_check(target, attempt.operation_sequence)
+                    assert model.published_file(target) == before
+                    event = json.loads(next(stream).split("data: ", 1)[1])
+                    assert any(r["file_id"] == key and r["transferred_size"] == 60 for r in event["records"])
+            if advancing or case == "reset":
+                assert owner.status_future is poll
+                with patch.object(state, "consume", settle), _blocked(controller):
+                    assert state.adopted.statuses is reading.statuses and command.call_count == 2
+                    assert not answer and not queued.owns_file_check(target, attempt.operation_sequence)
+                assert model.published_file(key).transferred_size == (0 if case == "reset" else 60)
+                assert listener.records
+                if advancing:
+                    assert all(n == 60 for _, n in listener.records)
+        finally:
+            deliver.set()
+            release.set()
+            resets.close()
+            stream.close()
+        if advancing:
+            assert answer == ["ok"]
