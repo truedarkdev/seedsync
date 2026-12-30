@@ -1262,7 +1262,8 @@ class ModelUpdater:
         succeeded = False
         try:
             self.__children.begin_update(getattr(self._controller, "_Controller__path_pairs_by_id", ()))
-            result = self._update_once_impl(stage_timer, child_trace)
+            with ExitStack() as renders:
+                result = self._update_once_impl(stage_timer, child_trace, renders=renders)
             if self.startup_stage_reads:
                 self.__advance_startup_stage_reads()
             succeeded = True
@@ -2346,7 +2347,8 @@ class ModelUpdater:
                 observe_stage_display(controller, receipt, "peer_active_pending", receipt.staged_display[0].writer.key)
         return confirmed is True
 
-    def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace, *, resumed=None) -> bool:
+    def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace, *, resumed=None,
+                          renders=None, discarded=None) -> bool:
         controller = self._controller
         model_builder = controller._Controller__model_builder
         inventory_revision_getter = getattr(model_builder, "local_library_inventory_revision", None)
@@ -2409,19 +2411,27 @@ class ModelUpdater:
                     controller, transfer.rows.intake.source, choice.route.value, scan_wave.drain.active is not None,
                 )
             lane = None
-            if choice.route is BuildRoute.FULL and resumed is None:
-                lane = RenderProgress.capture(controller, model_builder, transfer, self._continues_regular_counter)
+            if choice.route is BuildRoute.FULL and (
+                    resumed is None or (discarded is not None and transfer.rows.intake.fresh_healthy)):
+                lane = RenderProgress.capture(controller, model_builder, transfer, self._continues_regular_counter,
+                                              continuation=discarded)
+            if isinstance(lane, RenderProgress):
+                lane.bind_render(renders, discarded)
+            elif discarded is not None:
+                discarded.abandoned.result()
             try:
                 with render_costs.measure(timing if lane is None else None):
                     candidate = CandidatePublication.render(
                         folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,
                         self.__retirement_history, lane=lane, timing=timing,
                     )
-            except QueuePollReady:
+            except QueuePollReady as ready:
+                # The replacement uses the same scan wave and single render
+                # worker. Status adoption stays on this controller thread.
                 model_builder.request_rebuild()
                 return self._update_once_impl(stage_timer, child_trace, resumed=(
                     scan_wave, sources, None, local_inventory_revision_before,
-                ))
+                ), discarded=ready.discarded)
             except RenderSuperseded:
                 self.__publication_retry.rearm(model_builder)
                 if scan_wave.drain.source_arrived:

@@ -1,5 +1,7 @@
 """Yield an unpublished Queue render to the same owner's completed native poll."""
 
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import NamedTuple
 import posixpath
 
 from model.transfer import TransferKind, TransferStatus
@@ -19,8 +21,20 @@ def active_generation_snapshot(controller):
         lock.release()
 
 
+class QueueContinuation(NamedTuple):
+    """Keep the replacement behind the abandoned fork on one turn-owned worker."""
+
+    pool: ThreadPoolExecutor
+    abandoned: Future
+    reset: tuple | None
+
+
 class QueuePollReady(Exception):
     """The controller must take the pending poll through ordinary intake once."""
+
+    def __init__(self, discarded: QueueContinuation | None = None):
+        super().__init__()
+        self.discarded = discarded
 
 
 class QueueRender:

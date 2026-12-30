@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 import posixpath
+from threading import Event
 from time import monotonic
 from weakref import ReferenceType, ref
 
@@ -28,7 +29,7 @@ from .pending_folder import MirrorRetirement
 from .pending_regular import RegularRetirement
 from .peer_observation import observe_render_preview
 from .process_wake import queue_busy
-from .queue_render import QueueRender, active_generation_snapshot
+from .queue_render import QueueContinuation, QueuePollReady, QueueRender, active_generation_snapshot
 from .render_admission import RenderAdmission
 from .render_diagnostics import render_observations
 from .split_root_progress import percent_of_root
@@ -39,6 +40,10 @@ from .transfer_status_runtime import TransferStatusRuntime
 
 class RenderSuperseded(Exception):
     """The controller admitted a newer lifecycle while the private render ran."""
+
+
+class _DiscardedQueueBuild(Exception):
+    """The owner already took this render's read through normal intake."""
 
 
 @dataclass(frozen=True)
@@ -186,7 +191,7 @@ class RenderProgress:
     """The controller stays the sole writer and the native executor stays serial."""
 
     @classmethod
-    def capture(cls, controller, builder, transfer, continues):
+    def capture(cls, controller, builder, transfer, continues, *, continuation=None):
         trace = RenderAdmission(controller, transfer)
         source = transfer.rows.intake.source
         if type(builder) is not ModelBuilder or source not in ("cached_inflight", "fresh_healthy", "cached_retry"):
@@ -353,6 +358,8 @@ class RenderProgress:
             trace.record("capture", "no_eligible" if not roots else "consumed_mismatch", eligible=len(roots))
             return None
         lane = cls(controller, builder, transfer, owner, receipt, roots, queued, continues)
+        if continuation is not None:
+            lane.queue_reset = continuation.reset
         lane.resumed = resumed
         lane.placements = placements
         if placements is not None:
@@ -457,6 +464,10 @@ class RenderProgress:
         self.dispatches = dict(controller._Controller__pending_queues)
         self.partial = None
         self.queue_reset = None
+        self.queue_guard = None
+        self.queue_preview = None
+        self.discard = None
+        self.pool = self.discarded = None
         self.resumed = False
         self.placements = None
 
@@ -704,6 +715,10 @@ class RenderProgress:
         # row may carry a reset. Leave that whole result for normal intake.
         # Leave the original engine percentage for ordinary intake.
         intact = not rounded and self.receipt is not None and len(accepted) + len(self.queued) == len(result.statuses)
+        if (self.queue_guard is not None and changed and not excluded and not rounded
+                and len(accepted) == len(self.roots)
+                and all(row.state == TransferStatus.State.QUEUED for row in result.statuses if row.file_id in self.queued)):
+            self.queue_preview = poll
         # Never chain deferrals: a resumed render cannot postpone another
         # placement opportunity, even when the next census also looks idle.
         if (not intact and not rounded and changed and self.deadline is not None and not self.resumed and not excluded
@@ -765,6 +780,35 @@ class RenderProgress:
         finally:
             queue.mutex.release()
 
+    def bind_render(self, renders, discarded):
+        """One turn owns the worker, including a single Queue replacement."""
+        if discarded is not None:
+            self.pool, self.discarded = discarded.pool, discarded.abandoned
+        elif renders is not None and self.receipt is None and not self.controller._pending_completions:
+            self.discard = Event()
+            self.queue_guard = {
+                key: (item.operation_sequence, self.controller.transfer_lifecycle.epoch(key))
+                for key, item in self.dispatches.items()
+            }
+            self.pool = renders.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="SeedSyncRender"))
+
+    def _queue_preview_current(self, poll):
+        controller = self.controller
+        result = poll.read()
+        if (isinstance(result, Exception) or controller._pending_completions
+                or self.builder.pending_invalidation_token_ids() != self.tokens
+                or not self.matches_queue(result.statuses)):
+            return False
+        for key, item in self.dispatches.items():
+            if (self.queue_guard[key] != (item.operation_sequence, controller.transfer_lifecycle.epoch(key))
+                    or controller._Controller__is_explicitly_stopped(item.name, item.path_pair_id)):
+                return False
+        return all(self._owns(root, root.active) for root in self.roots.values()) and self.current()
+
+    def _between_queue_roots(self):
+        if self.discard.is_set():
+            raise _DiscardedQueueBuild()
+
     def serve(self, future):
         controller, owner = self.controller, self.owner
         poll = owner.pending_read(self.epoch)
@@ -804,6 +848,10 @@ class RenderProgress:
                             if self.placements is not None:
                                 deadline = None
                             poll = None
+                    elif self.queue_preview is poll:
+                        # Do not throw away short builds. If another read
+                        # becomes due, the changed census needs real intake.
+                        deadline = monotonic() + _ACTIVE_POLL_INTERVAL.total_seconds()
                     else:
                         poll = None
                 elif monotonic() >= deadline:
@@ -811,6 +859,14 @@ class RenderProgress:
                             or future.done()):
                         poll = None
                         deadline = None
+                    elif self.queue_preview is poll:
+                        if self._queue_preview_current(poll) and not future.done():
+                            # Leave the exact Future with its owner. Only the
+                            # old private model is disposable, never the poll.
+                            self.discard.set()
+                            self.trace.record("release", "queue_poll_ready")
+                            raise QueuePollReady(QueueContinuation(self.pool, future, self.queue_reset))
+                        poll = deadline = None
                     else:
                         # Only an intact, strictly continuing sample can be
                         # followed by another read. Leave all other outcomes
@@ -837,17 +893,25 @@ class RenderProgress:
     def build(self, timing, kwargs):
         controller = self.controller
         private = self.builder.fork_render()
+        if self.discard is not None:
+            private.between_roots = self._between_queue_roots
         check = self.receipt.stage_recheck if self.transfer.rows.intake.fresh_healthy else None
         backend = controller._Controller__lftp
 
         def run():
+            if self.discarded is not None:
+                self.discarded.result()
             with render_observations(delivery=controller.runtime_turn.render_delivery,
                                      diagnostics=controller._Controller__context.performance_diagnostics), \
                     render_costs.measure(timing):
-                candidate = private.build_model(**kwargs)
+                try:
+                    candidate = private.build_model(**kwargs)
+                except _DiscardedQueueBuild:
+                    return None
                 return candidate, check is not None and recheck_peer(backend, check)
 
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="SeedSyncRender") as pool:
+        with (nullcontext(self.pool) if self.pool is not None else
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix="SeedSyncRender")) as pool:
             future = pool.submit(run)
             future.add_done_callback(lambda _: controller.wake_process())
             superseded = self.serve(future)
