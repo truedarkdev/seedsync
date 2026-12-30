@@ -12,6 +12,7 @@ from system import SystemFile
 from .live_progress_projection import active_counter
 from .scan import ScannerResult
 from .placement_paths import PlacementPaths
+from .queue_render import active_generation_snapshot
 from .stop_display_progress import queue_transfer_paths
 from .storage_geometry import configured_transfers_overlap
 
@@ -246,9 +247,17 @@ class CheckpointOwnership:
         key = peer.file_id
         state = controller._lftp_status
         receipt = state.origin(scope.epoch)
-        if receipt is None or not receipt.complete or receipt.unobserved or receipt.exits:
+        preview = None
+        if receipt is None:
+            # A second Queue can supersede the first Queue's measured preview
+            # before intake. It can keep those exact bytes under the old lease.
+            preview = controller._Controller__lftp_owner.discarded_queue_preview(key, scope.epoch)
+            if (preview is None or state.latest is not None or state.adopted is not None
+                    or not state.rows or preview[1] is not controller._Controller__model.active_progress_overlay(key)):
+                return "receipt"
+        elif not receipt.complete or receipt.unobserved or receipt.exits:
             return "receipt"
-        if state.healthy_lease != (scope.expiry, scope.epoch):
+        if state.healthy_lease != (scope.expiry, scope.epoch - 1 if preview is not None else scope.epoch):
             return "lease"
         if key in controller._pending_completions:
             return "completion"
@@ -270,7 +279,13 @@ class CheckpointOwnership:
         if stage is None or not stage.active_stat_witness or stage.active_stat_witness[3:] != (1, "temporary_ctime"):
             return "stage"
         row = builder.get_lftp_status(key)
-        rows = [item for item in receipt.statuses if item.file_id == key]
+        rows = [item for item in state.rows if item.file_id == key]
+        if preview is not None:
+            if preview[0] is not row:
+                return "row"
+            scan = active_generation_snapshot(controller)
+            if scan is None or scan[:2] != (scope.session, self._generation):
+                return "scan_owner"
         if row is None or row.type is not TransferKind.SEGMENTED or len(rows) != 1 or rows[0] is not row:
             return "row"
         # Retention is scoped to the already adopted leaf. New credit still

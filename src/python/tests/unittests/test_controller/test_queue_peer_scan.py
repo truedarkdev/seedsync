@@ -1,6 +1,8 @@
 """Queue must keep an unrelated, already published temporary writer's reading."""
 
 import os
+from contextlib import ExitStack
+from datetime import datetime
 from threading import Event
 from unittest.mock import patch
 
@@ -21,7 +23,9 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _den
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
 @pytest.mark.parametrize("pair", ["one", "two"])
-@pytest.mark.parametrize("change", ["steady", "restart", "replacement", "reset"])
+@pytest.mark.parametrize("change", ["steady", "restart", "replacement", "reset", "consecutive", "consecutive_replaced",
+                                     "consecutive_restart", "consecutive_cancel", "consecutive_reset",
+                                     "consecutive_expired", "consecutive_stopped"])
 def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
     final = tmp_path / "one" / "final"
     with _downloads(tmp_path) as controller, _denied(final / "unrelated"):
@@ -63,6 +67,9 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
         assert survey is not None
         assert survey.observe("other.bin").state == "absent"
 
+        consecutive = change.startswith("consecutive")
+        operator = controller._Controller__updater
+        epoch = controller._Controller__progress_publication_epoch
         sent, release, ingress = Event(), Event(), Event()
         listener = _Subscriber(model, keys[0])
         model.add_listener(listener)
@@ -82,11 +89,16 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
         def delayed(*args, **kwargs):
             if sent.is_set() and kwargs.get("status_poll"):
                 assert release.wait(5)
-                readings.append(0 if change == "reset" else 70 + len(readings))
+                settled = terminal.call_count == 2
+                reset = change == "reset" or (change == "consecutive_reset" and settled)
+                readings.append(0 if reset else 70 + len(readings))
                 lines = count(readings[-1]).splitlines(keepends=True)
                 lines.insert(4, "\tCommands queued:\n"
                              f"\t1. pget -c {tmp_path / pair / 'remote' / 'next.bin'} "
                              f"-o {tmp_path / pair / 'stage'}/\n")
+                if settled:
+                    lines.insert(5, f"\t2. pget -c {tmp_path / 'one' / 'remote' / 'waiting.bin'} "
+                                 f"-o {tmp_path / 'one' / 'stage'}/\n")
                 return "".join(lines)
             return count(50)
 
@@ -116,23 +128,83 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
                     assert sent.wait(1)
                     assert command.call_count == 2
                 terminal.assert_called_once()
-                _drive(controller, lambda: answer and owner.status_future is not None)
-                assert answer == ["ok"]
-                pending = owner.status_future
-                assert not pending.done() and state.adopted is None
+                if consecutive:
+                    with patch.object(controller, "_get_lftp_status_snapshot", return_value=None):
+                        _drive(controller, lambda: answer)
+                else:
+                    _drive(controller, lambda: answer and owner.status_future is not None)
+                    pending = owner.status_future
+                    assert not pending.done()
+                assert answer == ["ok"] and state.adopted is None
                 expected = 30 if change in ("restart", "replacement") else 50
                 assert model.published_file(keys[0]).transferred_size == expected, listener.records
                 if expected == 50:
                     assert listener.records and all(n == 50 for _, n in listener.records)
             finally:
                 ingress.set()
-                release.set()
-            if change in ("steady", "reset"):
+                if not consecutive:
+                    release.set()
+            if consecutive:
+                second = ModelFile.build_file_id("waiting.bin", "one")
+                listener.ready.clear()
+                ingress.clear()
+                assert controller._Controller__progress_publication_epoch == epoch + 1
+                # No intervening poll between command submission and confirmation.
+                with ExitStack() as stack, patch.object(RenderProgress, "observe", observed):
+                    with _blocked(controller):
+                        try:
+                            pending = owner.status_future
+                            release.set()
+                            result = pending.result(timeout=2)
+                            assert listener.ready.wait(1), listener.records
+                            peer, = [row for row in result.statuses if row.file_id == keys[0]]
+                            amount = peer.total_transfer_state.size_local
+                            assert amount == readings[-1] == model.published_file(keys[0]).transferred_size
+                            assert owner.status_future is pending and state.adopted is state.latest is None
+                            assert scans.resume_blocked("one", "other.bin")
+                            assert operator.queue_peer_denial(model.published_file(keys[0])) == "receipt"
+                            assert not controller._completion_custody().census_current()
+                            if change == "consecutive_cancel":
+                                owner.discard_status(cancel=True)
+                            elif change == "consecutive_expired":
+                                state.expires_at = datetime.min
+                            elif change == "consecutive_stopped":
+                                controller._Controller__persist.stopped_file_names.add(keys[0])
+                            elif change == "consecutive_restart":
+                                local._ScannerProcess__session_token = "new-session"
+                            elif change == "consecutive_replaced":
+                                path = tmp_path / "one" / "stage" / "other.bin.lftp"
+                                replacement = path.with_suffix(".new")
+                                replacement.write_bytes(path.read_bytes())
+                                replacement.replace(path)
+                                controller._Controller__active_scan_process.run_loop()
+                            stack.enter_context(patch.object(controller, "_get_lftp_status_snapshot", return_value=None))
+                            sent.clear()
+                            answer = _submit(controller, Controller.Command.Action.QUEUE, second)
+                        finally:
+                            ingress.set()
+                        assert sent.wait(1)
+                    _drive(controller, lambda: answer)
+                assert answer == ["ok"] and terminal.call_count == 2
+                assert controller._Controller__progress_publication_epoch == epoch + 2
+                assert owner.status_future is None and state.adopted is state.latest is None
+                assert owner.discarded_queue_preview(keys[0], epoch + 1) is None
+                if change in ("consecutive", "consecutive_reset"):
+                    assert model.published_file(keys[0]).transferred_size == amount, listener.records
+                    assert [n for _, n in listener.records] == [50, amount]
+                    assert not controller._completion_custody().census_current()
+                    state.refresh_at()
+                    assert controller._get_lftp_status_snapshot() is None
+                    pending = owner.status_future
+                else:
+                    assert model.published_file(keys[0]).transferred_size == 30
+            if change in ("steady", "reset", "consecutive", "consecutive_reset"):
                 receipt = pending.result(timeout=2)
-                assert receipt.healthy and receipt.complete and len(receipt.statuses) == 3
+                assert receipt.healthy and receipt.complete and len(receipt.statuses) == (4 if consecutive else 3)
                 peer, = [row for row in receipt.statuses if row.file_id == keys[0]]
                 assert peer.total_transfer_state.size_local == readings[-1]
-                assert command.call_count == 2 + len(readings) and len(readings) in (1, 2)
+                assert command.call_count == 2 + len(readings)
+                assert len(readings) in ((2, 3) if consecutive else (1, 2))
 
                 with patch.object(state, "consume", settle):
                     controller.runtime_turn.run()
