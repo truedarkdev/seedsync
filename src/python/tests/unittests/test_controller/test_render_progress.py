@@ -1911,6 +1911,7 @@ def test_advancing_peer_after_partial_harvest(tmp_path, pair, case):
 @pytest.mark.parametrize("pair", ["one", "two"])
 @pytest.mark.parametrize("coverage", [
     "ready", "waiting", "unknown", "changed_queue", "reset", "replacement", "dispatch", "inode", "growth", "position",
+    "adopted", "late_ingress",
 ])
 def test_queue_retains_a_newer_peer_preview(tmp_path, pair, coverage):
     from common import Constants
@@ -2025,7 +2026,7 @@ def test_queue_retains_a_newer_peer_preview(tmp_path, pair, coverage):
                 ]
                 for listener in listeners[int(rejected):]:
                     assert all(size == 40 for _, size in listener.records)
-                if coverage not in ("waiting", "unknown"):
+                if coverage not in ("waiting", "unknown", "adopted", "late_ingress"):
                     for listener in listeners:
                         listener.ready.clear()
                     stream = _stream(controller, pair)
@@ -2059,7 +2060,27 @@ def test_queue_retains_a_newer_peer_preview(tmp_path, pair, coverage):
             fresh = owner.status_future.result(timeout=2)
             calls = command.call_count
             with patch.object(state, "consume", settle):
-                controller.runtime_turn.run()
+                if coverage in ("adopted", "late_ingress"):
+                    active_rows = model._Model__active
+                    observe = active_rows._observe
+                    checks = []
+
+                    def check(key, file, counters, *args):
+                        if counters.transferred_size == 70:
+                            checks.append(key)
+                            if len(checks) == 2 and coverage == "late_ingress":
+                                with controller._Controller__command_queue.mutex:
+                                    return observe(key, file, counters, *args)
+                        return observe(key, file, counters, *args)
+
+                    with patch.object(active_rows, "_observe", check), _blocked(controller) as turn:
+                        assert not turn.done() and state.adopted.statuses is fresh.statuses
+                        assert len(checks) == 2 and set(checks) == set(keys)
+                        expected = 70 if coverage == "adopted" else 40
+                        assert [model.published_file(k).transferred_size for k in keys] == [expected] * 2
+                        assert owner.status_future is None and state.latest is state.adopted
+                else:
+                    controller.runtime_turn.run()
             assert command.call_count == calls
         assert fresh.complete and fresh.healthy and len(fresh.statuses) == 4
         assert state.adopted.statuses is fresh.statuses
@@ -2340,3 +2361,109 @@ def test_adopt_a_returning_regular_counter_before_placement(tmp_path, pair, chan
                 assert listener.records and all(value == 60 for _, value in listener.records)
         if change == "zero":
             assert model.published_file(keys[0]).transferred_size == 0
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("change", [
+    "steady", "revoked", "unacknowledged", "pending", "stopped", "missing", "extra", "late",
+    "overlap", "stale_scan", "late_scan", "replacement", "regression", "command", "session",
+])
+def test_fresh_regular_progress_during_queued_peer_rebuild(tmp_path, pair, change):
+    from controller import transfer_progress_publication as publication
+    from controller.queue_dispatch_registry import PendingQueueDispatch
+
+    with _downloads(tmp_path) as controller:
+        (tmp_path / "one" / "remote" / "extra.bin").write_bytes(b"extra")
+        keys, command = _seed(controller, tmp_path, pair, queued=True)
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        model = controller._Controller__model
+        builder = controller._Controller__model_builder
+        queued = controller._Controller__pending_queues
+        for key, dispatch in queued.items():
+            queued.acknowledge_queue(key, dispatch, LftpCompletion("accepted"))
+            assert queued.owns_file_check(key, dispatch.operation_sequence)
+        waiting = ModelFile.build_file_id("waiting.bin", "one")
+        dispatch = queued[waiting]
+        command.return_value = _frame_with_count(command.return_value, 40)
+        if change == "replacement":
+            command.return_value = command.return_value.replace("[3]", "[8]")
+        if change == "regression":
+            command.return_value = command.return_value.replace("got 40 of 100 (40%)", "got 10 of 100 (10%)", 1)
+        if change == "missing":
+            command.return_value = command.return_value.replace("waiting.bin", "different.bin")
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        fresh = owner.status_future.result(timeout=2)
+        assert fresh.complete and fresh.healthy and len(fresh.statuses) == 4
+        if change == "revoked":
+            queued.next_sequence(waiting)
+        elif change == "unacknowledged":
+            dispatch.acknowledged = False
+        elif change == "pending":
+            controller._pending_completions.add(("waiting.bin", "one", None))
+        elif change == "stopped":
+            controller._Controller__persist.stopped_file_names.add(waiting)
+        elif change == "extra":
+            extra = ModelFile.build_file_id("extra.bin", "one")
+            attempt = PendingQueueDispatch(monotonic(), "extra.bin", "one", submission_started=True,
+                                           acknowledged=True, operation_sequence=queued.next_sequence(extra))
+            assert queued.reserve(extra, attempt)
+        elif change == "stale_scan":
+            controller._Controller__active_scan_process.run_loop()
+            controller._Controller__active_scan_process.pop_latest_result()
+        configured = publication.queue_transfer_paths
+        original = builder.build_read_only_lftp_root_counter_overlays
+        projected = []
+
+        def route(file, paths):
+            result = configured(file, paths)
+            if change == "overlap" and file.file_id == waiting:
+                # The waiting Final aliases the first writer's Stage.
+                return result[:2] + (configured(model.get_file(keys[0]), paths)[1],)
+            return result
+
+        def project(*args, **kwargs):
+            result = original(*args, **kwargs)
+            projected.append(result)
+            if change == "late":
+                queued.next_sequence(waiting)
+            elif change == "late_scan":
+                controller._Controller__active_scan_process.run_loop()
+            elif change == "session":
+                controller._Controller__active_scan_process._ScannerProcess__session_token = "new"
+            return result
+
+        stream = _stream(controller, pair)
+        busy = publication.queue_busy
+        consume = state.consume
+
+        def settle(*args, **kwargs):
+            result = consume(*args, **kwargs)
+            if result.fresh_healthy:
+                state.refresh_at(state.expires_at)
+            return result
+
+        with patch.object(publication, "queue_transfer_paths", route), \
+                patch.object(builder, "build_read_only_lftp_root_counter_overlays", project), \
+                patch.object(publication, "queue_busy", lambda queue: change == "command" or busy(queue)), \
+                patch.object(state, "consume", settle), _blocked(controller) as turn:
+            assert state.adopted.statuses is fresh.statuses and state.adopted is state.latest
+            assert command.call_count == 1 and owner.status_future is None and not turn.done()
+            if change == "extra":
+                assert queued.owns_file_check(extra, attempt.operation_sequence)
+            if change in ("late", "late_scan", "session"):
+                assert projected
+            if change in ("steady", "overlap", "replacement", "regression"):
+                assert model.published_file(keys[0]).transferred_size == (40 if change == "steady" else 20)
+                assert model.published_file(keys[1]).transferred_size == 40
+                assert controller.get_model_root_updates(pair, [keys[1]])["records"][0]["transferred_size"] == 40
+                event = json.loads(next(stream).split("data: ", 1)[1])
+                assert any(row["file_id"] == keys[1] and row["transferred_size"] == 40 for row in event["records"])
+                assert queued[waiting] is dispatch and queued.owns_file_check(waiting, dispatch.operation_sequence)
+            else:
+                assert [model.published_file(k).transferred_size for k in keys] == [20, 20]
+        stream.close()
+        assert state.adopted.statuses is fresh.statuses and command.call_count == 1
+        if change == "steady":
+            assert [model.published_file(k).transferred_size for k in keys] == [40, 40]

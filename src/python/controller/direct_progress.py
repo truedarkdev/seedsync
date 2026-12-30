@@ -115,7 +115,7 @@ class DirectProgress:
             self, model: Model, builder: ModelBuilder, poll: CounterPoll, *,
             known: Callable[[str], bool], stopped: Callable[[str, str | None], bool],
             current: Callable[[], bool], lifecycle: Callable[[str], object],
-            before_rebuild: bool = False,
+            before_rebuild: bool = False, confirm_peer: Callable[[str], bool] | None = None,
     ) -> None:
         if not poll.fresh:
             return
@@ -205,7 +205,8 @@ class DirectProgress:
                     self.outcome = "lifecycle_epoch"
                     return
             _, self.outcome = model.publish_active_lftp_root_counters(
-                overlays, self.jobs, lambda _: current(), lifecycle, retire_omitted=not changed and not before_rebuild,
+                overlays, self.jobs, lambda key: current() and (confirm_peer is None or confirm_peer(key)),
+                lifecycle, retire_omitted=not changed and not before_rebuild, require_all=confirm_peer is not None,
             )
             if self.accepted:
                 self._retain(model, builder, overlays)
@@ -214,7 +215,8 @@ class DirectProgress:
         finally:
             # A rejected projection retires with the replacement, so observers
             # cannot see the previous raw base between two validated counters.
-            self.clear_pending = not stale and not self.accepted
+            # A late Queue fence cannot discard an already visible measurement.
+            self.clear_pending = not stale and not self.accepted and confirm_peer is None
             self.publish_ms = (time.monotonic_ns() - started) // 1_000_000
 
     def _retain(self, model: Model, builder: ModelBuilder, overlays: _Overlays) -> None:

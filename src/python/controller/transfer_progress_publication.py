@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property, partial
+import posixpath
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
@@ -23,7 +24,11 @@ from .pending_completion_floor import (
     PendingCompletionPublication, PendingFloorCandidate, PendingFloorDecision, PendingFloorEvidence,
     completion_job_identity, project_pending_completion_floor,
 )
+from .process_wake import queue_busy
+from .queue_dispatch_registry import QueueDispatchRegistry
 from .root_publication import StructuralRootInstall
+from .stop_display_progress import queue_transfer_paths
+from .storage_geometry import configured_transfers_overlap
 
 if TYPE_CHECKING:
     from .build_route import BuildInputs, BuildRoute
@@ -119,6 +124,68 @@ class ProgressAuthority:
     witnessed: Callable[[str, JobIdentity, ActiveProgressOverlay], bool] | None = None
 
 
+class _QueuedPeers:
+    """Keep acknowledged queued roots out of a running file's counter publication."""
+
+    def __init__(self, controller, pending, queues, receipt):
+        self.controller = controller
+        self.owner = controller._Controller__lftp_owner
+        self.receipt = receipt
+        self.pending = pending
+        self.queues = queues
+        self.attempts = tuple((key, item, item.operation_sequence) for key, item in queues.items())
+        self.paths = controller._placement_paths
+        self.refresh = controller._path_pair_refresh.generation
+        self.session = controller._Controller__active_scan_process.session_token
+        self.routes = []
+
+    def current(self):
+        c, state = self.controller, self.owner.status
+        return (c._Controller__lftp_owner is self.owner and not self.owner.closing and not self.owner.operation_count()
+                and c._Controller__pending_queues is self.queues and len(self.attempts) == len(self.queues)
+                and self.owner.status_future is None and state.latest is self.receipt and state.adopted is self.receipt
+                and not state.retry_active and c._Controller__active_scan_process.session_token == self.session
+                and state.expires_at is not None and datetime.now() < state.expires_at
+                and not c._path_pair_refresh.requested and c._path_pair_refresh.generation == self.refresh
+                and not c._transfer_settings.pending()
+                and not queue_busy(c._Controller__command_queue)
+                and all(self.queues.get(key) is item and self.queues.owns_file_check(key, sequence)
+                        and key not in self.pending and not c._Controller__is_explicitly_stopped(item.name, item.path_pair_id)
+                        for key, item, sequence in self.attempts))
+
+    def route(self, file, row):
+        if file is None or file.is_dir or file.file_id != row.file_id or not file.path_pair_id:
+            return None
+        route = queue_transfer_paths(file, self.paths)
+        if (route is None or route[0] != row.remote_path
+                or posixpath.dirname(route[1]).rstrip("/") + "/" != row.local_path):
+            return None
+        return route
+
+    def bind(self, model):
+        if not self.current() or self.receipt.staged_display:
+            return False
+        waiting = set()
+        for row in self.receipt.statuses:
+            if row.type is not TransferKind.SEGMENTED:
+                return False
+            key = row.file_id
+            if row.state is TransferStatus.State.RUNNING and key not in self.queues:
+                continue
+            if row.state is not TransferStatus.State.QUEUED or key not in self.queues or key in waiting:
+                return False
+            route = self.route(model.published_file(key), row)
+            if route is None:
+                return False
+            waiting.add(key)
+            self.routes.append(route)
+        return waiting == self.queues.keys()
+
+    def disjoint(self, file, row):
+        route = self.route(file, row)
+        return route is not None and not any(configured_transfers_overlap(route, peer) for peer in self.routes)
+
+
 class ProgressPublication:
     """Use one poll's evidence for direct, delta, and structural publication."""
 
@@ -212,7 +279,7 @@ class ProgressPublication:
                 and builder.continuing_regular_counter(row, previous, base))
 
     def publish_rebuilding_files(self, builder: ModelBuilder, rows: Sequence[TransferStatus],
-                                 continues: Callable[[TransferStatus, bool], bool]) -> None:
+                                 continues: Callable[[TransferStatus, bool], bool], controller) -> None:
         """Publish the new counters only. The already selected full render still runs."""
         poll = self._poll
         if (self.direct.outcome != "poll_gate" or not poll.intake.fresh_healthy or not rows
@@ -228,6 +295,16 @@ class ProgressPublication:
         membership = receipt.membership_states(poll.intake.rows, poll.epoch)
         if membership is None or any(state is None for state in membership):
             return
+        queues = getattr(controller, "_Controller__pending_queues", None)
+        waiting = None
+        if queues:
+            # Bound comparison and per-root ownership checks. Larger
+            # transactions still take the unchanged structural path.
+            if not isinstance(queues, QueueDispatchRegistry) or len(queues) * len(rows) > 64:
+                return
+            waiting = _QueuedPeers(controller, self._pending, queues, receipt)
+            if not waiting.bind(self._model):
+                return
         previous = status_rows_by_file_id(poll.prior)
         selected = []
         initial = []
@@ -237,6 +314,9 @@ class ProgressPublication:
                     or key in self._pending or len(previous.get(key, ())) != 1 or not continues(row, False)):
                 continue
             prior, job = self._model.published_file_with_job_identity(key)
+            if waiting is not None and (not waiting.disjoint(prior, row) or not prior.is_stoppable
+                                        or not continues(row, True)):
+                continue
             if (prior is not None and (job is None or job == (row.id, row.type.value))
                     and (builder.continuing_regular_counter(row, previous[key][0], prior)
                          or self._ahead_of_base(builder, row, previous[key][0], prior, job, continues))):
@@ -246,9 +326,14 @@ class ProgressPublication:
                     initial.append((row, prior))
         if selected:
             raw = {row.file_id: poll.raw[row.file_id] for row in selected}
+            def confirm(key):
+                return key not in self._pending and continues(self.statuses[key], True)
+
             self.direct.publish(self._model, builder, CounterPoll(True, selected, raw, len(selected), set()),
-                                known=self._contains, stopped=self._authority.stopped, current=self._current,
-                                lifecycle=self._authority.root_epoch, before_rebuild=True)
+                                known=self._contains, stopped=self._authority.stopped,
+                                current=lambda: self._current() and (waiting is None or waiting.current()),
+                                lifecycle=self._authority.root_epoch, before_rebuild=True,
+                                confirm_peer=confirm if waiting is not None else None)
         if not self.direct.accepted or not self.direct.published:
             return
         # A non-stoppable file cannot own an active overlay. Render just

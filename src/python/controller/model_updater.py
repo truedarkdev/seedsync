@@ -2407,11 +2407,10 @@ class ModelUpdater:
             if (choice.route is BuildRoute.FULL and not choice.delta.applied and not choice.roots.applied
                     and isinstance(model_builder, ModelBuilder) and transfer.rows.intake.fresh_healthy
                     and not controller._Controller__malformed_status_only_file_ids
-                    and not getattr(controller, "_Controller__pending_queues", None)
                     and getattr(getattr(controller, "_path_pair_refresh", None), "requested", None) is False):
                 transfer.progress.publish_rebuilding_files(
                     model_builder, transfer.rows.consumed,
-                    self._continues_regular_counter,
+                    self._continues_regular_counter, controller,
                 )
             timing = None
             with suppress(Exception):
