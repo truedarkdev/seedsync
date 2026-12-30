@@ -27,7 +27,7 @@ from .pending_completion_floor import regular_job_identity
 from .pending_regular import RegularRetirement
 from .peer_observation import observe_render_preview
 from .process_wake import queue_busy
-from .queue_render import QueueRender
+from .queue_render import QueueRender, active_generation_snapshot
 from .render_admission import RenderAdmission
 from .render_diagnostics import render_observations
 from .stop_display_progress import queue_transfer_paths
@@ -77,17 +77,6 @@ class _Placements:
                 and all(pending.regular.record(r.file_id) is r and not pending.regular.stopping(r.file_id)
                         and authority.current(r) and not controller._Controller__is_explicitly_stopped(r.name, r.pair_id)
                         for r in self.records))
-
-
-def _active_generation(controller):
-    scanner = controller._Controller__active_scan_process
-    lock = scanner.root_scan_admission_lock
-    if not lock.acquire(blocking=False):
-        return None
-    try:
-        return scanner.root_scan_authority_snapshot(None)
-    finally:
-        lock.release()
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,7 +292,7 @@ class RenderProgress:
         lane.resumed = resumed
         lane.placements = placements
         if placements is not None:
-            lane.placement_scan = _active_generation(controller)
+            lane.placement_scan = active_generation_snapshot(controller)
         lane.trace = trace
         if not lane.owner_current():
             trace.record("capture", "owner_fence", eligible=len(roots))
@@ -440,7 +429,7 @@ class RenderProgress:
                 or state.queue_refresh is not None or self.owner.placement_turn_due):
             reason = "queue_read"
         elif self.placements is not None and (
-                self.placement_scan is None or self.placement_scan != _active_generation(controller)
+                self.placement_scan is None or self.placement_scan != active_generation_snapshot(controller)
                 or not self.placements.current(controller)):
             reason = "owner_fence"
         elif state.retry_active:

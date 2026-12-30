@@ -2605,7 +2605,7 @@ def test_fresh_mixed_render_reuses_a_verified_base(tmp_path, pair, change):
             assert values == sorted(values)
 
 
-def _stage_backed_jobs(controller, tmp_path, pair, *, initial=False, waiting=2):
+def _stage_backed_jobs(controller, tmp_path, pair, *, initial=False, waiting=2, repair=False):
     from common import Constants
 
     active = controller._Controller__active_scanner
@@ -2627,6 +2627,31 @@ def _stage_backed_jobs(controller, tmp_path, pair, *, initial=False, waiting=2):
     state = controller._lftp_status
     model = controller._Controller__model
     assert all(r.total_transfer_state.size_local is None for r in state.rows)
+    if repair:
+        sidecar = tmp_path / "one" / "stage" / "other.bin.lftp.lftp-pget-status"
+        sidecar.write_bytes(b"size=-2\n0.pos=0\n")
+        active.set_active_files([("other.bin", "one", "one"), ("second.bin", pair, pair)])
+        controller._Controller__active_scan_process.run_loop()
+        measured = command.return_value
+        command.return_value = "".join(line for line in measured.splitlines(keepends=True) if "got " not in line)
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        pending = controller._Controller__lftp_owner.status_future
+        receipt = pending.result(timeout=2)
+        consume = state.consume
+
+        def settle(*args, **kwargs):
+            result = consume(*args, **kwargs)
+            if result.fresh_healthy:
+                state.refresh_at(state.expires_at)
+            return result
+
+        with patch.object(state, "consume", settle):
+            controller.runtime_turn.run()
+        assert state.adopted.statuses is receipt.statuses and command.call_count == 1
+        command.reset_mock()
+        command.return_value = measured
+        assert keys[0] in controller._Controller__updater._checkpoint_ownership.rechecks
     if not initial:
         checkpoint([("one", "other.bin"), (pair, "second.bin")])
         state.refresh_at(state.expires_at)
@@ -2740,3 +2765,109 @@ def test_stage_backed_writer_during_disjoint_turnover(tmp_path, pair, change):
             assert listener.records and all(value == 60 for _, value in listener.records)
         if change == "reset":
             assert model.published_file(keys[0]).transferred_size == 0
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("change", [
+    "ready", "unrepaired", "expired", "missing", "replacement", "stop", "new_scan", "epoch", "session",
+    "changed_queue", "handoff", "new_marker", "retired", "scan_busy",
+])
+def test_queue_render_recovery_intake(tmp_path, pair, change):
+    from dataclasses import replace
+
+    with _downloads(tmp_path) as controller:
+        keys, command = _stage_backed_jobs(controller, tmp_path, pair, repair=True)
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        model = controller._Controller__model
+        active = controller._Controller__active_scan_process
+        checks = controller._Controller__updater._checkpoint_ownership
+        markers = controller._Controller__malformed_status_only_file_ids
+        assert markers == {keys[0]} and checks.rechecks[keys[0]].recovered
+        assert keys[0] not in checks._committed and keys[1] in checks._committed
+        if change == "replacement":
+            command.return_value = command.return_value.replace("[3]", "[7]")
+        if change == "unrepaired":
+            checks.rechecks[keys[0]].recovered = False
+        stream = _stream(controller, pair)
+        original = ModelBuilder.build_model
+        entered = Event()
+        started, resumed = [], []
+
+        def delayed(*args, **kwargs):
+            assert entered.wait(4)
+            return command.return_value
+
+        def build(current, **kwargs):
+            pending = owner.status_future
+            if pending is None:
+                resumed.append(state.adopted)
+                # The recovered writer still needs its authoritative render.
+                assert model.published_file(keys[0]).transferred_size == 20
+                assert model.published_file(keys[1]).transferred_size == 60
+                assert keys[0] not in checks._committed
+                state.refresh_at(state.expires_at)
+            else:
+                started.append(pending)
+                entered.set()
+                assert pending.result(timeout=2).healthy
+                if change == "expired":
+                    check = checks.rechecks[keys[0]]
+                    check.owner = replace(check.owner, expiry=datetime.min)
+                elif change == "missing":
+                    checks.rechecks.clear()
+                elif change == "new_scan":
+                    active.run_loop()
+                elif change == "stop":
+                    controller._Controller__persist.stopped_file_names.add(keys[0])
+                elif change == "epoch":
+                    controller.transfer_lifecycle.epochs[keys[0]] += 1
+                elif change == "session":
+                    active._ScannerProcess__session_token = "new"
+                elif change == "changed_queue":
+                    controller._Controller__pending_queues.next_sequence(ModelFile.build_file_id("waiting.bin", "one"))
+                elif change == "handoff":
+                    controller._pending_completions.add(("peer", "one", None))
+                elif change == "new_marker":
+                    markers.add(keys[1])
+                elif change == "scan_busy":
+                    held, release = Event(), Event()
+
+                    def admit():
+                        with active.root_scan_admission_lock:
+                            held.set()
+                            assert release.wait(3)
+
+                    with ThreadPoolExecutor(1) as pool:
+                        scan = pool.submit(admit)
+                        try:
+                            assert held.wait(2)
+                            return original(current, **kwargs)
+                        finally:
+                            release.set()
+                            scan.result(timeout=2)
+                elif change == "retired":
+                    owner.discard_status()
+            return original(current, **kwargs)
+
+        command.side_effect = delayed
+        state.refresh_at()
+        controller._Controller__model_builder.request_rebuild()
+        try:
+            with patch.object(ModelBuilder, "build_model", build):
+                controller.runtime_turn.run()
+            pending, = started
+            assert command.call_count == 1
+            if change != "ready":
+                assert not resumed and state.adopted is None
+                assert owner.status_future is (None if change == "retired" else pending)
+                assert [model.published_file(k).transferred_size for k in keys] == [20, 20]
+                return
+            assert resumed == [state.adopted] and state.adopted.statuses is pending.result().statuses
+            assert owner.status_future is None and not markers and not checks.rechecks
+            assert all(k in checks._committed and model.published_file(k).transferred_size == 60 for k in keys)
+            event = json.loads(next(stream).split("data: ", 1)[1])
+            assert next(row for row in event["records"] if row["file_id"] == keys[1])["transferred_size"] == 60
+        finally:
+            entered.set()
+            stream.close()

@@ -8,6 +8,17 @@ from . import render_costs
 from .process_wake import queue_busy
 
 
+def active_generation_snapshot(controller):
+    scanner = controller._Controller__active_scan_process
+    lock = scanner.root_scan_admission_lock
+    if not lock.acquire(blocking=False):
+        return None
+    try:
+        return scanner.root_scan_authority_snapshot(None)
+    finally:
+        lock.release()
+
+
 class QueuePollReady(Exception):
     """The controller must take the pending poll through ordinary intake once."""
 
@@ -28,6 +39,7 @@ class QueueRender:
         self.tokens = builder.pending_invalidation_token_ids()
         self.refresh = controller._path_pair_refresh.generation
         self.session = controller._Controller__active_scan_process.session_token
+        self.markers = frozenset(controller._Controller__malformed_status_only_file_ids)
         self.lifecycles = {key: controller.transfer_lifecycle.epoch(key) for key in rows.keys() | dispatches.keys()}
 
     @classmethod
@@ -48,6 +60,21 @@ class QueueRender:
         trace.record("capture", "queue_render")
         return lane
 
+    def _markers_current(self):
+        # A repaired checkpoint needs this poll to finish reconciliation.
+        # Yield the private render only. Never use a marker as preview evidence.
+        if self.markers != self.controller._Controller__malformed_status_only_file_ids:
+            return False
+        if not self.markers:
+            return True
+        scan = active_generation_snapshot(self.controller)
+        if scan is None or scan[0] != self.session or not self.markers <= self.rows.keys():
+            return False
+        checks = self.controller._Controller__updater._checkpoint_ownership
+        return all(checks.recovered_for_intake(
+            self.rows[key], self.session, scan[1], self.epoch, self.lifecycles[key], self.owner.status.expires_at,
+        ) for key in self.markers)
+
     def current(self):
         controller, owner = self.controller, self.owner
         pending = controller._Controller__pending_queues
@@ -58,7 +85,7 @@ class QueueRender:
                 and all(controller.transfer_lifecycle.epoch(key) == value for key, value in self.lifecycles.items())
                 and controller._Controller__model is self.model and controller._Controller__model_builder is self.builder
                 and self.builder.pending_invalidation_token_ids() == self.tokens
-                and not controller._Controller__malformed_status_only_file_ids and not controller._pending_completions
+                and self._markers_current() and not controller._pending_completions
                 and not controller._path_pair_refresh.requested and controller._path_pair_refresh.generation == self.refresh
                 and not controller._transfer_settings.pending() and not queue_busy(controller._Controller__command_queue)
                 and len(self.dispatches) == len(pending)

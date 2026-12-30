@@ -109,6 +109,15 @@ class CheckpointOwnership:
         self._committed: dict[str, _Witness] = {}
         self._pending: dict[str, _Witness] | None = None
 
+    def recovered_for_intake(self, row, session, generation, epoch, lifecycle, expiry) -> bool:
+        """Only ordinary intake can retire the marker or commit a repaired writer."""
+        check = self.rechecks.get(row.file_id)
+        job = _identity(row)
+        return (check is not None and check.recovered and job is not None
+                and session == self._session and generation == self._generation
+                and check.scan_generation < generation and check.owner.expiry > datetime.now()
+                and check.owner == _Witness(job, lifecycle, epoch, session, expiry))
+
     def stage(self, scope: CheckpointScope, rows: Sequence[TransferStatus], counts: Mapping[str, int],
               epoch: int, source: str, fresh: bool, *, builder=None) -> None:
         if fresh:
