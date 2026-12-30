@@ -565,7 +565,8 @@ class ProgressPublication:
             if (overlay is not None and shown is not None and job == (row.id, row.type.value)
                     and type(count) is int and type(overlay.transferred_size) is int
                     and count < overlay.transferred_size == shown.transferred_size
-                    and builder.preview_regular(row, row, self._model.get_file(key), retained=overlay)):
+                    and builder.preview_regular(row, state.preview_base(row, overlay),
+                                                self._model.get_file(key), retained=overlay)):
                 self.render_peers[key] = overlay, job
 
     def _protected(self) -> tuple[ProtectedOverlays, frozenset[str]]:

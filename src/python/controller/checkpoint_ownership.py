@@ -302,7 +302,22 @@ class CheckpointOwnership:
             return "counter"
         if model.published_file_job_identity(key) != (row.id, row.type.value):
             return "job"
-        if not builder.preview_regular(row, row, model.get_file(key), retained=overlay):
+        base = state.preview_base(row, overlay)
+        if base is not row:
+            scan = active_generation_snapshot(controller)
+            if scan is None or scan[0] != scope.session:
+                return "scan_owner"
+            if scan[1] != self._generation:
+                # Another writer can change in an unread scan. Only retain
+                # this peer when the next result confirms its exact leaf.
+                current, _ = controller._Controller__active_scan_process.unread_active_leaf(
+                    row.path_pair_id, row.name, scope.session, self._generation + 1)
+                if (current is None or current.active_stat_witness != stage.active_stat_witness
+                        or current.scan_incomplete or current.name_lossy or current.has_staging_collision
+                        or not current.status_sidecar_ready or current.size != stage.size
+                        or current.status_sidecar_coverage != stage.status_sidecar_coverage):
+                    return "scan_owner"
+        if not builder.preview_regular(row, base, model.get_file(key), retained=overlay):
             return "projection"
         return None
 

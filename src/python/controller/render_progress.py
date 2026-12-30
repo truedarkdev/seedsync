@@ -709,6 +709,9 @@ class RenderProgress:
                 progress.render_peers[key] = overlay, jobs[key]
                 if self.receipt is None and key in changed and overlay == accepted[key]:
                     self.owner.remember_queue_preview(poll, self.roots[key].active, overlay)
+                elif self.roots[key].adopted_preview and key in changed and overlay == accepted[key]:
+                    root = self.roots[key]
+                    self.owner.status.remember_preview_base(root.row, root.active, overlay)
         if changed:
             native_poll.stamp(timing, "preview_published_ns")
         # A mirror carries child observations, and an unreadable regular

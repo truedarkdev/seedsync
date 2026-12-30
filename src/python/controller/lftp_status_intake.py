@@ -6,6 +6,7 @@ import time
 from typing import Callable, Iterator, Literal, NamedTuple, Sequence, get_args
 
 from lftp import LftpError, LftpJobStatusParserError
+from model import ActiveProgressOverlay
 from model.transfer import TransferExit, TransferKind, TransferPoll as LftpStatusResult, TransferStatus
 
 
@@ -160,6 +161,12 @@ class PeerLease:
     jobs: dict[str, tuple[int, str]]
 
 
+class _PreviewBase(NamedTuple):
+    prior: TransferStatus
+    active: TransferStatus
+    overlay: ActiveProgressOverlay
+
+
 @dataclass
 class LftpStatusState:
     """Keep poll deadlines and adopted status together on the Controller turn."""
@@ -181,6 +188,17 @@ class LftpStatusState:
     render_overrun: StatusReceipt | None = None
     queue_refresh: tuple[str, int, int] | None = None
     native_observation: dict | None = field(default=None, repr=False, compare=False)
+    _preview_bases: dict[str, _PreviewBase] = field(default_factory=dict, repr=False, compare=False)
+
+    def remember_preview_base(self, prior: TransferStatus, active: TransferStatus, overlay: ActiveProgressOverlay) -> None:
+        """A re-adopted preview can still be ahead of the committed model."""
+        self._preview_bases[active.file_id] = _PreviewBase(prior, active, overlay)
+
+    def preview_base(self, active: TransferStatus, overlay: ActiveProgressOverlay) -> TransferStatus:
+        witness = self._preview_bases.get(active.file_id)
+        if witness is not None and witness.active is active and witness.overlay is overlay:
+            return witness.prior
+        return active
 
     @property
     def census(self) -> tuple | None:
@@ -224,10 +242,14 @@ class LftpStatusState:
         self._poll_started_ns = None
         self.render_overrun = None
         self.peers = self._carry(peers or set(), epoch - 1, epoch)
+        if self._preview_bases:
+            self._preview_bases = {key: base for key, base in self._preview_bases.items()
+                                   if peers and key in peers and self.healthy_lease == (self.expires_at, epoch - 1)}
         self.latest = self.positive = self.adopted = None
 
     def accept_native(self, result: LftpStatusResult, epoch: int, poll: str | None) -> tuple[tuple[tuple[object, ...], ...], bool, bool, int, str | None]:
         census = (result.rows if result.complete else (), result.healthy, result.complete, epoch, poll)
+        self._preview_bases.clear()
         started, self._poll_started_ns = self._poll_started_ns, None
         self.positive = (PositiveStatusRows(result.statuses, result.rows, epoch, started_ns=started)
                          if result.healthy is True and result.positive is True else None)
