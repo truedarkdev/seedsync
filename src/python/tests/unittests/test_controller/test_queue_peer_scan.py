@@ -2,6 +2,7 @@
 
 import os
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import datetime
 from threading import Event
 from unittest.mock import patch
@@ -23,7 +24,8 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _den
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
 @pytest.mark.parametrize("pair", ["one", "two"])
-@pytest.mark.parametrize("change", ["steady", "restart", "replacement", "reset", "consecutive", "consecutive_replaced",
+@pytest.mark.parametrize("change", ["renewed", "renewed_ready", "renewed_reset", "renewed_expired", "renewed_replaced",
+                                     "steady", "restart", "replacement", "reset", "consecutive", "consecutive_replaced",
                                      "consecutive_restart", "consecutive_cancel", "consecutive_reset",
                                      "consecutive_expired", "consecutive_stopped"])
 def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
@@ -75,9 +77,11 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
         model.add_listener(listener)
         target = ModelFile.build_file_id("next.bin", pair)
         observe = RenderProgress.observe
+        preview = Event()
 
         def observed(lane, poll):
             result = observe(lane, poll)
+            preview.set()
             state.refresh_at(state.expires_at)
             assert ingress.wait(4)
             return result
@@ -90,7 +94,7 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
             if sent.is_set() and kwargs.get("status_poll"):
                 assert release.wait(5)
                 settled = terminal.call_count == 2
-                reset = change == "reset" or (change == "consecutive_reset" and settled)
+                reset = change in ("reset", "renewed_reset") or (change == "consecutive_reset" and settled)
                 readings.append(0 if reset else 70 + len(readings))
                 lines = count(readings[-1]).splitlines(keepends=True)
                 lines.insert(4, "\tCommands queued:\n"
@@ -102,6 +106,16 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
                 return "".join(lines)
             return count(50)
 
+        renewed = change.startswith("renewed")
+        if renewed:
+            command.return_value = count(40)
+            state.refresh_at()
+            assert controller._get_lftp_status_snapshot() is None
+            fresh = owner.status_future.result(timeout=2)
+            committed = operator._checkpoint_ownership._committed
+            prior_owner = committed[keys[0]]
+            assert prior_owner.expiry == state.expires_at
+
         command.side_effect = delayed
         engine = controller._Controller__lftp
         with _during_local_scan(local, "a-hold"), \
@@ -109,7 +123,12 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
             try:
                 with patch.object(RenderProgress, "observe", observed), _blocked(controller):
                     assert scans.resume_blocked("one", "other.bin")
+                    assert preview.wait(2), listener.records
                     assert listener.ready.wait(2)
+                    if renewed:
+                        assert state.adopted.statuses is fresh.statuses
+                        assert committed[keys[0]] is prior_owner and prior_owner.expiry < state.expires_at
+                        assert [n for _, n in listener.records] == [40, 50]
                     assert model.published_file(keys[0]).transferred_size == 50
                     reason = scans.evidence().progressive.queue_peer_refresh_denial
                     assert reason("one", "other.bin", local.session_token) is None
@@ -126,7 +145,7 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
                     answer = _submit(controller, Controller.Command.Action.QUEUE, target)
                     ingress.set()
                     assert sent.wait(1)
-                    assert command.call_count == 2
+                    assert command.call_count == (3 if renewed else 2)
                 terminal.assert_called_once()
                 if consecutive:
                     with patch.object(controller, "_get_lftp_status_snapshot", return_value=None):
@@ -136,9 +155,43 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
                     pending = owner.status_future
                     assert not pending.done()
                 assert answer == ["ok"] and state.adopted is None
+                if renewed:
+                    # Queue retained the measurement. Now render the older
+                    # structural base before the next native read finishes.
+                    assert model.published_file(keys[0]).transferred_size == 50
+                    carried = committed[keys[0]]
+                    assert carried.expiry == prior_owner.expiry and carried.publication_epoch == epoch + 1
+                    if change == "renewed_expired":
+                        committed[keys[0]] = replace(carried, expiry=datetime.min)
+                    elif change == "renewed_replaced":
+                        path = tmp_path / "one" / "stage" / "other.bin.lftp"
+                        replacement = path.with_suffix(".new")
+                        replacement.write_bytes(path.read_bytes())
+                        replacement.replace(path)
+                        controller._Controller__active_scan_process.run_loop()
+                    with _blocked(controller):
+                        assert owner.status_future is pending and not pending.done()
+                        if change == "renewed_ready":
+                            release.set()
+                            receipt = pending.result(timeout=2)
+                            assert receipt.complete and receipt.healthy
+                            assert owner.status_future is pending and state.adopted is None
+                    assert not controller._completion_custody().census_current()
+                    if change in ("renewed_expired", "renewed_replaced"):
+                        assert model.published_file(keys[0]).transferred_size == 40
+                        return
+                    if change == "renewed_ready":
+                        values = [n for _, n in listener.records]
+                        assert values == sorted(values)
+                        assert set(values) <= {40, 50, readings[-1]}
+                    else:
+                        assert all(n == 50 for _, n in listener.records[1:])
                 expected = 30 if change in ("restart", "replacement") else 50
-                assert model.published_file(keys[0]).transferred_size == expected, listener.records
-                if expected == 50:
+                if change == "renewed_ready":
+                    assert model.published_file(keys[0]).transferred_size in (50, readings[-1])
+                else:
+                    assert model.published_file(keys[0]).transferred_size == expected, listener.records
+                if expected == 50 and not renewed:
                     assert listener.records and all(n == 50 for _, n in listener.records)
             finally:
                 ingress.set()
@@ -198,12 +251,12 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
                     pending = owner.status_future
                 else:
                     assert model.published_file(keys[0]).transferred_size == 30
-            if change in ("steady", "reset", "consecutive", "consecutive_reset"):
+            if change in ("steady", "reset", "renewed", "renewed_ready", "renewed_reset", "consecutive", "consecutive_reset"):
                 receipt = pending.result(timeout=2)
                 assert receipt.healthy and receipt.complete and len(receipt.statuses) == (4 if consecutive else 3)
                 peer, = [row for row in receipt.statuses if row.file_id == keys[0]]
                 assert peer.total_transfer_state.size_local == readings[-1]
-                assert command.call_count == 2 + len(readings)
+                assert command.call_count == (3 if renewed else 2) + len(readings)
                 assert len(readings) in ((2, 3) if consecutive else (1, 2))
 
                 with patch.object(state, "consume", settle):

@@ -350,11 +350,26 @@ class CheckpointOwnership:
                 continue
             check = self.rechecks.get(key)
             prior = check.owner if check is not None else self._committed.get(key)
-            if (prior is None or prior.publication_epoch != previous_epoch
-                    or (owner := scope.owner(row)) is None or replace(prior, publication_epoch=scope.epoch) != owner):
+            if prior is None or prior.publication_epoch != previous_epoch or (owner := scope.owner(row)) is None:
                 continue
             peer = model.published_file(key)
             if peer is None or peer.is_dir or peer.state != ModelFile.State.DOWNLOADING:
+                continue
+            if prior.expiry != owner.expiry:
+                # Intake can renew the status lease before Queue supersedes
+                # the render that would commit its checkpoint. Carry only the
+                # surviving measured peer, under its original shorter lease.
+                overlay = model.active_progress_overlay(key)
+                count = row.total_transfer_state.size_local
+                if (check is not None or key in scope.markers or not scope.now < prior.expiry < owner.expiry
+                        or row.type is not TransferKind.SEGMENTED or not prior.active_identity
+                        or prior.active_identity[2:] != (1, "temporary_ctime")
+                        or model.published_file_job_identity(key) != prior.job or overlay is None
+                        or type(count) is not int or type(overlay.transferred_size) is not int
+                        or not count < overlay.transferred_size == peer.transferred_size):
+                    continue
+                owner = replace(owner, expiry=prior.expiry)
+            if replace(prior, publication_epoch=scope.epoch) != owner:
                 continue
             source = queue_transfer_paths(peer, roots)
             if source is None or configured_transfers_overlap(destination, source):
