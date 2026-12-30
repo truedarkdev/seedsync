@@ -37,8 +37,9 @@ from .pending_completion_proof import (
     CompletionRoute,
 )
 from .checkpoint_release import CheckpointSources
-from .scan.scanner_process import ScannerProcess, force_scan_with_caller
+from .scan.scanner_process import ScannerProcess, force_scan_with_caller, matching_staged_directory
 from .scan.authority import datetime_strictly_after
+from .scan.intake import current_pair_scan_cohort
 from .completion_history import CompletionHistory, completed_scopes
 
 from .update_timing import _ModelFinalizationBreadcrumbSpan
@@ -103,6 +104,34 @@ class CandidateDiff:
                 and (proof := self.moves.controller.scans.proof(file, allow_reconciled=True)) is not None
                 and proof[0] is local)
 
+    def _late_mirror_root(self, scans: _ProgressiveScanAccumulator, pair: str, file: ModelFile, retired_at):
+        """Corroborate this turn's Active result before the builder adopts Local."""
+        controller = self.moves.controller
+        observed = scans.progressing_local_root(pair, file.name)
+        active = self.candidate.model_builder.get_active_source_root(file.file_id)
+        current = self.candidate.scan_wave.drain.active
+        if (observed is None or scans.failure_pending(pair, file.name)
+                or active is None or current is None or current.failed or not current.is_scan_final
+                or current.unknown_path_pair_ids or len(current.files) > 128
+                or datetime_strictly_after(current.scan_started_at, retired_at) is not True):
+            return None
+        matches = [root for root in current.files if root.path_pair_id == pair and root.name == file.name]
+        if len(matches) != 1 or matches[0] is not active or not matching_staged_directory(observed[0], active):
+            return None
+        # A newer admission can contradict either observation. Busy scanners
+        # keep their queues and the next render can retry.
+        for scanner, token in (
+                (controller._Controller__local_scan_process, observed[1:]),
+                (controller._Controller__active_scan_process, (current.session_token, current.generation))):
+            if not isinstance(scanner, ScannerProcess) or not scanner.root_scan_admission_lock.acquire(blocking=False):
+                return None
+            try:
+                if current_pair_scan_cohort(scanner, pair, token) is None:
+                    return None
+            finally:
+                scanner.root_scan_admission_lock.release()
+        return observed
+
     def _mirror_preview(
             self, old: ModelFile, new: ModelFile, retired: MirrorRetirement, remote: SystemFile | None,
             local: SystemFile | None, scans: _ProgressiveScanAccumulator, *, terminal: bool, covered: bool,
@@ -121,9 +150,16 @@ class CandidateDiff:
                 or not retired.matches_source(remote, progress, controller._Controller__remote_scan_process)):
             return False
         if terminal:
-            token = controller.scans.local_directory_receipt(new)
-            if (token is None or token[0] != retired.baseline[0] or token[1] <= retired.baseline[1]
-                    or local is None or local is not self.candidate.model_builder.get_local_source_root(key)):
+            if covered and local is None:
+                observed = self._late_mirror_root(scans, pair, new, receipt.retired_at)
+                if observed is None:
+                    return False
+                local, token = observed[0], observed[1:]
+            else:
+                token = controller.scans.local_directory_receipt(new)
+                if local is None or local is not self.candidate.model_builder.get_local_source_root(key):
+                    return False
+            if token is None or token[0] != retired.baseline[0] or token[1] <= retired.baseline[1]:
                 return False
             started = scans.current_root_scan_source_started_at(pair, new.name, *token)
             builder = self.candidate.model_builder
@@ -209,7 +245,7 @@ class CandidateDiff:
             scans = self.candidate.folders.local_scans()
             if scans is not None and not scans.has_root_move_invalidation(pair, new.name):
                 covered = pair in self.candidate.evidence.remote_pairs or controller.scans.remote_covered(new)
-                if (waiting and local is None) or (terminal and not covered):
+                if (waiting and local is None) or (terminal and (not covered or local is None)):
                     verified = self._mirror_preview(
                         old, new, retired, remote, local, scans, terminal=terminal, covered=covered,
                     )

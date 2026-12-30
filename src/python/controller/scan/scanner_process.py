@@ -44,6 +44,21 @@ _build_root_shape_details = build_root_shape_details
 _record_root_shape_breadcrumb = record_root_shape_breadcrumb
 
 
+def matching_staged_directory(local: SystemFile, active: SystemFile) -> bool:
+    """Compare the bounded Local and Active observations used for a mirror preview."""
+    if (local.size != active.size or local.scan_incomplete or not local.is_staging or local.has_staging_collision
+            or local.timestamp_created != active.timestamp_created):
+        return False
+    leaves = tuple(islice(local.iter_children(), 64))
+    seen = tuple(islice(active.iter_children(), 64))
+    return (len(leaves) < 64 and len(leaves) == len(seen)
+            and all(not node.is_dir and node.is_staging and not node.has_staging_collision
+                    and not node.scan_incomplete and not node.status_sidecar_ready
+                    and node.name == prior.name and node.size == prior.size
+                    and node.timestamp_created == prior.timestamp_created and node.mtime_ns == prior.mtime_ns
+                    for node, prior in zip(leaves, seen)))
+
+
 def has_started_worker(process: "AppProcess | ScannerProcess") -> bool:
     """An inline scanner can own live directory readers without a coordinator ID."""
     return process.pid is not None or (isinstance(process, ScannerProcess) and process.is_alive())
@@ -1059,18 +1074,7 @@ class ScannerProcess:
             if outcomes.get(name) != (True, True) or len(event.files) > 128:
                 return None
             roots = [root for root in event.files if root.path_pair_id == pair and root.name == name]
-            if (len(roots) != 1 or roots[0].size != matches[0].size or roots[0].scan_incomplete
-                    or not roots[0].is_staging or roots[0].has_staging_collision
-                    or roots[0].timestamp_created != matches[0].timestamp_created):
-                return None
-            leaves = tuple(islice(roots[0].iter_children(), 64))
-            seen = tuple(islice(matches[0].iter_children(), 64))
-            if (len(leaves) >= 64 or len(leaves) != len(seen)
-                    or any(node.is_dir or not node.is_staging or node.has_staging_collision
-                           or node.scan_incomplete or node.status_sidecar_ready
-                           or node.name != prior.name or node.size != prior.size
-                           or node.timestamp_created != prior.timestamp_created or node.mtime_ns != prior.mtime_ns
-                           for node, prior in zip(leaves, seen))):
+            if len(roots) != 1 or not matching_staged_directory(roots[0], matches[0]):
                 return None
             break
         if not matches[0].is_dir or generation != self.__scan_generation or self.__terminate_event.is_set():
