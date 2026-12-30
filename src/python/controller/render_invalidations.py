@@ -365,9 +365,11 @@ class RenderInvalidations:
                     MODEL_BUILDER_INVALIDATION_EXPLICIT, MODEL_BUILDER_INVALIDATION_LFTP_STATUSES,
                     MODEL_BUILDER_INVALIDATION_ACTIVE_FILES, MODEL_BUILDER_INVALIDATION_LOCAL_FILES,
                     MODEL_BUILDER_INVALIDATION_REMOTE_FILES, MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
+                    MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS,
                 })
                 and all(ids is not None and key not in ids for reason, ids in self.tokens.values()
-                        if reason == MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES))
+                        if reason in (MODEL_BUILDER_INVALIDATION_DOWNLOADED_FILES,
+                                      MODEL_BUILDER_INVALIDATION_DOWNLOADED_TIMESTAMPS)))
 
     def only_active_inputs(self) -> bool:
         """Whether live transfer inputs are the only outstanding invalidation.
