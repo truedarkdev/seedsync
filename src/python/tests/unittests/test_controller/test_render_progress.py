@@ -22,7 +22,7 @@ from web.handler.model_api import ModelApiHandler
 
 
 def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=False, single=False, initial=None,
-          temporary=False, starting_second=False):
+          temporary=False, starting_second=False, mirror_pair="one"):
     rows = [("one", "other.bin"), (pair, "second.bin")]
     if single:
         rows.pop()
@@ -63,7 +63,7 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         command.return_value = "".join(lines)
     if mirror:
         lines = command.return_value.splitlines(keepends=True)
-        job = f"[5] mirror -c {root / 'one' / 'remote' / 'peer'} {root / 'one' / 'stage'}/"
+        job = f"[5] mirror -c {root / mirror_pair / 'remote' / 'peer'} {root / mirror_pair / 'stage'}/"
         lines.insert(3 if single else 4, f"\t-{job} -- 40/100 (40%)\n")
         lines.append(f" {job}  -- 40/100 (40%)\n")
         lines.append("\\transfer `payload.bin'\n`payload.bin', got 40 of 100 (40%)\n")
@@ -2871,3 +2871,143 @@ def test_queue_render_recovery_intake(tmp_path, pair, change):
         finally:
             entered.set()
             stream.close()
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("change", [
+    "steady", "disabled", "unverified", "overlap", "binding", "session", "superseded", "late_retirement",
+    "late_scan", "stop", "shutdown", "reset", "replacement", "missing", "late_mirror_stop",
+])
+def test_repeated_progress_during_partial_intake(tmp_path, pair, change):
+    from common import PerformanceDiagnosticsCollector
+    from controller import render_progress
+    from controller.peer_observation import PeerObservations
+
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, "one", starting_second=True, mirror=True, mirror_pair=pair)
+        controller._Controller__context.performance_diagnostics = metrics = PerformanceDiagnosticsCollector(
+            lambda: change != "disabled")
+        generation = metrics.duration_generation()
+        controller.peer_observations = records = PeerObservations()
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        model = controller._Controller__model
+        listener = _Subscriber(model, keys[0])
+        model.add_listener(listener)
+        controller.placement_continuity.synchronize()
+        mirror = ModelFile.build_file_id("peer", pair)
+        lines = command.return_value.splitlines(keepends=True)
+        frame = "".join(lines[:4] + lines[5:-3])
+        command.return_value = frame
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        retired = owner.status_future.result(timeout=2)
+        assert retired.complete and len(retired.statuses) == 2
+        consume = state.consume
+
+        def settle(*args, **kwargs):
+            result = consume(*args, **kwargs)
+            if result.fresh_healthy:
+                state.refresh_at(state.expires_at)
+            return result
+
+        with patch.object(state, "consume", settle):
+            controller.runtime_turn.run()
+        assert state.adopted.statuses is retired.statuses and command.call_count == 1
+        pending = controller._pending_completions
+        assert mirror in pending and pending.folders.mirror(mirror) is not None
+        if change != "unverified":
+            stage = tmp_path / "one" / "stage" / "second.bin"
+            stage.write_bytes(b"x" * 20)
+            stage.with_name("second.bin.lftp-pget-status").write_bytes(b"size=100\n0.pos=20\n")
+            controller._Controller__local_scan_process.prioritize_scan("one")
+            controller._Controller__local_scan_process.run_loop()
+        command.return_value = _frame_with_count(frame, 40)
+        listener.ready.clear()
+        configured = render_progress.queue_transfer_paths
+
+        def paths(file, roots):
+            route = configured(file, roots)
+            if change == "overlap" and file.file_id == mirror:
+                return route[:2] + (configured(model.get_file(keys[0]), roots)[1],)
+            return route
+
+        with patch.object(render_progress, "queue_transfer_paths", paths), _blocked_across_poll(controller):
+            assert listener.ready.wait(1), records.snapshot(generation)["render_admissions"]
+            first = owner.status_future.result(timeout=2)
+            assert model.published_file(keys[0]).transferred_size == 40
+        assert command.call_count == 2 and owner.placement_turn_due
+        if change == "binding":
+            controller.transfer_lifecycle.epochs[mirror] = controller.transfer_lifecycle.epoch(mirror) + 1
+        elif change == "session":
+            controller._Controller__local_scan_process._ScannerProcess__session_token = "new"
+        elif change == "superseded":
+            pending.folders.discard(mirror)
+        refused = change in ("unverified", "overlap", "binding", "session", "superseded")
+        response = _frame_with_count(frame, 0 if change == "reset" else 60)
+        if change == "replacement":
+            response = response.replace("[4]", "[8]")
+        if change == "missing":
+            lines = response.splitlines(keepends=True)
+            response = "".join(lines[:3] + lines[4:7])
+        entered, release = Event(), Event()
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            return response
+
+        command.side_effect = delayed
+        listener.ready.clear()
+        stream = _stream(controller, "one")
+        try:
+            with _blocked(controller) as turn:
+                assert state.adopted.statuses is first.statuses
+                if refused:
+                    assert not entered.wait(.2) and command.call_count == 2
+                    assert state.latest is state.adopted
+                    return
+                assert entered.wait(1), records.snapshot(generation)["render_admissions"]
+                reading = owner.status_future
+                assert state.latest is None and not controller._completion_custody().census_current()
+                if change == "late_retirement":
+                    pending.folders.discard(mirror)
+                elif change == "late_scan":
+                    controller._Controller__active_scan_process.run_loop()
+                elif change in ("stop", "late_mirror_stop"):
+                    controller._Controller__persist.stopped_file_names.add(keys[0] if change == "stop" else mirror)
+                elif change == "shutdown":
+                    owner.begin_closing()
+                release.set()
+                result = reading.result(timeout=2)
+                assert result.healthy and result.complete
+                if change in ("steady", "disabled"):
+                    assert listener.ready.wait(1)
+                    end = monotonic() + 1
+                    while owner.status_future is not None and monotonic() < end:
+                        Event().wait(.005)
+                    assert owner.status_future is None and state.latest is state.adopted
+                    assert controller._completion_custody().census_current()
+                    assert [model.published_file(k).transferred_size for k in keys] == [60, 60]
+                    event = json.loads(next(stream).split("data: ", 1)[1])
+                    assert any(r["file_id"] == keys[0] and r["transferred_size"] == 60 for r in event["records"])
+                    # No chained placement deferral even if another poll becomes due.
+                    Event().wait(.15)
+                    assert state.next_poll_at <= datetime.now()
+                    state.refresh_at(state.expires_at)
+                else:
+                    assert not listener.ready.wait(.12)
+                    assert state.latest is None and owner.status_future is reading
+                    assert model.published_file(keys[0]).transferred_size == 40
+                assert command.call_count == 3 and not turn.done()
+        finally:
+            release.set()
+            stream.close()
+        if change in ("steady", "disabled"):
+            assert owner.status_future is None and not owner.placement_turn_due
+            assert model.published_file(keys[0]).transferred_size == 60
+        elif change == "reset":
+            with patch.object(state, "consume", settle):
+                controller.runtime_turn.run()
+            assert state.adopted.statuses is result.statuses and command.call_count == 3
+            assert model.published_file(keys[0]).transferred_size == 0

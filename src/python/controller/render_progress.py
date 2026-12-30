@@ -24,6 +24,7 @@ from .model_builder import ModelBuilder
 from .omitted_stage import has_unpublished_stage
 from .pending_completion import PendingCompletionSnapshot
 from .pending_completion_floor import regular_job_identity
+from .pending_folder import MirrorRetirement
 from .pending_regular import RegularRetirement
 from .peer_observation import observe_render_preview
 from .process_wake import queue_busy
@@ -69,11 +70,17 @@ def _disjoint_preview(model, paths, prior, statuses):
 class _Placements:
     snapshot: PendingCompletionSnapshot
     records: tuple[RegularRetirement, ...]
+    mirrors: tuple[tuple[str, str, str, MirrorRetirement], ...]
 
     def current(self, controller):
         pending = controller._pending_completions
         authority = regular_authority(controller, pending)
         return (pending.snapshot() is self.snapshot
+                and all(pending.folders.mirror(key) is retired and monotonic() < retired.deadline
+                        and retired.baseline[0] == controller._Controller__local_scan_process.session_token
+                        and authority.binding(key, pair) == retired.binding and authority.contains(name, pair)
+                        and not controller._Controller__is_explicitly_stopped(name, pair)
+                        for key, name, pair, retired in self.mirrors)
                 and all(pending.regular.record(r.file_id) is r and not pending.regular.stopping(r.file_id)
                         and authority.current(r) and not controller._Controller__is_explicitly_stopped(r.name, r.pair_id)
                         for r in self.records))
@@ -87,8 +94,8 @@ class _PartialPreview:
     placements: _Placements | None = None
 
 
-def _regular_placements(controller, rows):
-    """Only concurrent, disjoint regular retirements can share a render with these writers."""
+def _disjoint_placements(controller, rows):
+    """Only verified retirements can share a render with an all-regular writer census."""
     snapshot = controller._pending_completions.snapshot()
     paths = controller._placement_paths
     model = controller._Controller__model
@@ -98,24 +105,32 @@ def _regular_placements(controller, rows):
             or any(row.type is not TransferKind.SEGMENTED or row.state is not TransferStatus.State.RUNNING
                    for row in rows)):
         return None
-    retiring, records = [], []
+    retiring, records, mirrors = [], [], []
     for key in snapshot.file_ids:
         file = model.published_file(key)
         record = controller._pending_completions.regular.record(key)
-        if (file is None or file.is_dir or not file.path_pair_id or file.explicitly_stopped
-                or record is None or (record.name, record.pair_id) != (file.full_path, file.path_pair_id)
-                or regular_job_identity(record.job) is None
+        if (file is None or not file.path_pair_id or file.explicitly_stopped
                 or (route := queue_transfer_paths(file, paths)) is None):
             return None
+        if file.is_dir:
+            retired = controller._pending_completions.folders.mirror(key)
+            if (record is not None or retired is None or file.parent is not None
+                    or type(retired.binding.lifecycle_epoch) is not int):
+                return None
+            mirrors.append((key, file.full_path, file.path_pair_id, retired))
+        else:
+            if (record is None or (record.name, record.pair_id) != (file.full_path, file.path_pair_id)
+                    or regular_job_identity(record.job) is None):
+                return None
+            records.append(record)
         retiring.append(route)
-        records.append(record)
     for row in rows:
         file = model.published_file(row.file_id)
         if (file is None or file.is_dir or (route := queue_transfer_paths(file, paths)) is None
                 or route[0] != row.remote_path or posixpath.dirname(route[1]).rstrip("/") + "/" != row.local_path
                 or any(configured_transfers_overlap(route, peer) for peer in retiring)):
             return None
-    return _Placements(snapshot, tuple(records))
+    return _Placements(snapshot, tuple(records), tuple(mirrors))
 
 
 class RenderProgress:
@@ -607,7 +622,7 @@ class RenderProgress:
                 and not self.transfer.retired_folders
                 and self.transfer.evictions is None):
             measured = next(row for row in eligible if row.file_id in changed)
-            placements = (_regular_placements(self.controller, result.statuses)
+            placements = (_disjoint_placements(self.controller, result.statuses)
                           if self.controller._pending_completions else None)
             if placements is not None or not self.controller._pending_completions:
                 self.partial = poll, _PartialPreview(self.epoch, self.active_session, ref(measured), placements)
