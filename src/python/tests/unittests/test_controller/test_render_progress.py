@@ -22,7 +22,7 @@ from web.handler.model_api import ModelApiHandler
 
 
 def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=False, single=False, initial=None,
-          temporary=False):
+          temporary=False, starting_second=False):
     rows = [("one", "other.bin"), (pair, "second.bin")]
     if single:
         rows.pop()
@@ -38,7 +38,7 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         _drive(controller, lambda: reply)
         assert reply == ["ok"]
     if initial is None and not temporary:
-        for p, n in rows:
+        for p, n in rows[:1] if starting_second else rows:
             stage = root / p / "stage" / n
             stage.write_bytes(b"x" * 20)
             stage.with_name(n + ".lftp-pget-status").write_bytes(b"size=100\n0.pos=20\n")
@@ -81,7 +81,8 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         controller.runtime_turn.run()
     expected = {ModelFile.build_file_id(n, p) for p, n in waiting} if queued else set()
     assert set(controller._Controller__pending_queues) == expected
-    assert all(model.get_file(k).is_stoppable is (not temporary) for k in keys)
+    assert all(model.get_file(k).is_stoppable is (not temporary and not (starting_second and k == keys[-1]))
+               for k in keys)
     assert all(k in controller._Controller__updater._checkpoint_ownership._committed for k in keys)
     if counterless:
         assert state.adopted.statuses[-1].total_transfer_state.size_local is None
@@ -2048,3 +2049,148 @@ def test_queue_retains_a_newer_peer_preview(tmp_path, pair, coverage):
             for listener in listeners[int(rejected):]:
                 values = [size for _, size in listener.records]
                 assert values == sorted(values)
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("change", [
+    "steady", "queue", "stop", "shutdown", "retired", "stale_scan", "session", "expired", "missing",
+    "changed_job", "reset", "delayed", "failed", "different_pending",
+])
+def test_placement_turn_does_not_hold_continuing_regular_progress(tmp_path, pair, change):
+    from common import PerformanceDiagnosticsCollector
+    from controller.automatic_placement import regular_authority
+    from controller.peer_observation import PeerObservations
+
+    with _downloads(tmp_path) as controller:
+        (tmp_path / pair / "remote" / "new.bin").write_bytes(b"new")
+        keys, command = _seed(controller, tmp_path, pair, starting_second=True)
+        controller._Controller__context.performance_diagnostics = metrics = PerformanceDiagnosticsCollector(lambda: True)
+        generation = metrics.duration_generation()
+        controller.peer_observations = records = PeerObservations()
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        model = controller._Controller__model
+        listener = _Subscriber(model, keys[0])
+        model.add_listener(listener)
+        frame = command.return_value
+        controller.placement_continuity.synchronize()
+        completions = controller._pending_completions
+        authority = regular_authority(controller, completions)
+        for job, (name, p) in enumerate((("waiting.bin", "one"), ("next.bin", pair)), 17):
+            key = ModelFile.build_file_id(name, p)
+            completions.add((name, p, None))
+            completions.regular.retire(key, name, p, (job, "pget"), authority.binding(key, p))
+        stage = tmp_path / pair / "stage" / "second.bin"
+        stage.write_bytes(b"x" * 20)
+        stage.with_name("second.bin.lftp-pget-status").write_bytes(b"size=100\n0.pos=20\n")
+        controller._Controller__local_scan_process.run_loop()
+        command.return_value = _frame_with_count(frame, 40)
+        with _blocked(controller, deadline=datetime.now() + timedelta(milliseconds=80)):
+            assert listener.ready.wait(1), records.snapshot(generation)["render_admissions"]
+            pending = owner.status_future
+            first = pending.result(timeout=2)
+            assert model.published_file(keys[0]).transferred_size == 40
+        assert command.call_count == 1 and owner.status_future is pending and owner.placement_turn_due
+        payload = tmp_path / "one" / "stage" / "waiting.bin"
+        final = tmp_path / "one" / "final" / "waiting.bin"
+        shutil.copy2(tmp_path / "one" / "remote" / "waiting.bin", payload)
+        active = controller._Controller__active_scan_process
+        completions.regular.schedule(authority, controller._Controller__active_scanner.set_pending_regular_requests,
+                                     active.force_scan)
+        active.run_loop()
+        completions.regular.observe(active.pop_latest_result(), active.generation, authority)
+        assert completions.regular.current(ModelFile.build_file_id("waiting.bin", "one"), authority)
+        controller._Controller__local_scan_process.prioritize_scan("one")
+        controller._Controller__local_scan_process.run_loop()
+        response = _frame_with_count(frame, 0 if change == "reset" else 60)
+        if change == "missing":
+            lines = response.splitlines(keepends=True)
+            response = "".join(lines[:3] + lines[4:7])
+        elif change == "changed_job":
+            response = response.replace("[4]", "[8]")
+        elif change == "different_pending":
+            completions.add(("outside", "one", None))
+        entered, release, sent = Event(), Event(), Event()
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            if change == "failed":
+                raise RuntimeError("no response")
+            return response
+
+        command.side_effect = delayed
+        stream = _stream(controller, "one")
+        try:
+            with _blocked(controller) as turn:
+                assert state.adopted.statuses is first.statuses
+                assert all(model.published_file(k).is_stoppable for k in keys)
+                if change == "different_pending":
+                    assert not entered.wait(.2) and command.call_count == 1
+                    assert state.latest is state.adopted
+                    return
+                assert entered.wait(1), records.snapshot(generation)["render_admissions"]
+                current = owner.status_future
+                assert current is not None and current is not pending
+                assert not controller._completion_custody().census_current()
+                assert state.latest is None and not final.exists()
+                if change == "shutdown":
+                    owner.begin_closing()
+                elif change == "retired":
+                    completions.regular.discard(ModelFile.build_file_id("waiting.bin", "one"))
+                elif change == "stale_scan":
+                    active.run_loop()
+                elif change == "session":
+                    active._ScannerProcess__session_token = "new"
+                elif change == "expired":
+                    state.expires_at = datetime.min
+                if change != "delayed":
+                    release.set()
+                    if change == "failed":
+                        with pytest.raises(RuntimeError, match="no response"):
+                            current.result(timeout=2)
+                    else:
+                        result = current.result(timeout=2)
+                        assert result.complete and result.healthy
+                advancing = change in ("steady", "queue", "stop")
+                if advancing:
+                    end = monotonic() + 1
+                    while owner.status_future is not None and monotonic() < end:
+                        Event().wait(.005)
+                    assert [model.published_file(k).transferred_size for k in keys] == [60, 60]
+                    assert state.latest is state.adopted and owner.status_future is None
+                    assert controller._completion_custody().census_current()
+                    event = json.loads(next(stream).split("data: ", 1)[1])
+                    assert any(row["file_id"] == keys[0] and row["transferred_size"] == 60 for row in event["records"])
+                else:
+                    Event().wait(.08)
+                    assert model.published_file(keys[0]).transferred_size == 40
+                    assert state.latest is None and owner.status_future is current
+                    assert not controller._completion_custody().census_current()
+                assert not turn.done() and not final.exists() and command.call_count == 2
+                assert state.adopted.statuses is first.statuses
+                if change in ("queue", "stop"):
+                    queue = change == "queue"
+                    action = Controller.Command.Action.QUEUE if queue else Controller.Command.Action.STOP
+                    target = ModelFile.build_file_id("new.bin", pair) if queue else keys[1]
+                    with patch.object(controller._Controller__lftp, "queue" if queue else "kill",
+                                      side_effect=lambda *a, **k: sent.set() or True) as terminal:
+                        _submit(controller, action, target)
+                        assert sent.wait(1) and not turn.done()
+                        terminal.assert_called_once()
+        finally:
+            release.set()
+            stream.close()
+        if change == "steady":
+            assert final.read_bytes() == b"x" * 100 and not payload.exists()
+            assert [model.published_file(k).transferred_size for k in keys] == [60, 60]
+        elif change in ("reset", "changed_job", "missing", "delayed"):
+            assert not final.exists() and payload.exists()
+            assert owner.placement_turn_due and owner.placement_preview is None
+            assert owner.status_future is current
+            adopted = current.result(timeout=2)
+            with _blocked(controller):
+                assert state.adopted.statuses is adopted.statuses
+                Event().wait(.15)
+                assert command.call_count == 2
+            assert model.published_file(keys[0]).transferred_size == (0 if change == "reset" else 60)

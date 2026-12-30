@@ -17,10 +17,14 @@ from system import SystemFile
 
 from . import render_costs
 from .active_progress_publication import admit_direct_root_counters, status_rows_by_file_id
+from .automatic_placement import regular_authority
 from .lftp_operation_owner import LftpOperationOwner
 from .lftp_status_intake import _ACTIVE_POLL_INTERVAL, positive_running_mirror_identity
 from .model_builder import ModelBuilder
 from .omitted_stage import has_unpublished_stage
+from .pending_completion import PendingCompletionSnapshot
+from .pending_completion_floor import regular_job_identity
+from .pending_regular import RegularRetirement
 from .peer_observation import observe_render_preview
 from .process_wake import queue_busy
 from .queue_render import QueueRender
@@ -44,11 +48,68 @@ class _Root:
     initial: SystemFile | None = None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _Placements:
+    snapshot: PendingCompletionSnapshot
+    records: tuple[RegularRetirement, ...]
+
+    def current(self, controller):
+        pending = controller._pending_completions
+        authority = regular_authority(controller, pending)
+        return (pending.snapshot() is self.snapshot
+                and all(pending.regular.record(r.file_id) is r and not pending.regular.stopping(r.file_id)
+                        and authority.current(r) and not controller._Controller__is_explicitly_stopped(r.name, r.pair_id)
+                        for r in self.records))
+
+
+def _active_generation(controller):
+    scanner = controller._Controller__active_scan_process
+    lock = scanner.root_scan_admission_lock
+    if not lock.acquire(blocking=False):
+        return None
+    try:
+        return scanner.root_scan_authority_snapshot(None)
+    finally:
+        lock.release()
+
+
 @dataclass(frozen=True, slots=True)
 class _PartialPreview:
     epoch: int
     session: str
     row: ReferenceType[TransferStatus]
+    placements: _Placements | None = None
+
+
+def _regular_placements(controller, rows):
+    """Only concurrent, disjoint regular retirements can share a render with these writers."""
+    snapshot = controller._pending_completions.snapshot()
+    paths = controller._placement_paths
+    model = controller._Controller__model
+    # Bound path comparisons on the controller. Larger sets retain the
+    # ordinary exclusive placement pass.
+    if (not rows or not snapshot.file_ids or len(snapshot.file_ids) * len(rows) > 64
+            or any(row.type is not TransferKind.SEGMENTED or row.state is not TransferStatus.State.RUNNING
+                   for row in rows)):
+        return None
+    retiring, records = [], []
+    for key in snapshot.file_ids:
+        file = model.published_file(key)
+        record = controller._pending_completions.regular.record(key)
+        if (file is None or file.is_dir or not file.path_pair_id or file.explicitly_stopped
+                or record is None or (record.name, record.pair_id) != (file.full_path, file.path_pair_id)
+                or regular_job_identity(record.job) is None
+                or (route := queue_transfer_paths(file, paths)) is None):
+            return None
+        retiring.append(route)
+        records.append(record)
+    for row in rows:
+        file = model.published_file(row.file_id)
+        if (file is None or file.is_dir or (route := queue_transfer_paths(file, paths)) is None
+                or route[0] != row.remote_path or posixpath.dirname(route[1]).rstrip("/") + "/" != row.local_path
+                or any(configured_transfers_overlap(route, peer) for peer in retiring)):
+            return None
+    return _Placements(snapshot, tuple(records))
 
 
 class RenderProgress:
@@ -68,15 +129,19 @@ class RenderProgress:
             return None
         fresh = source == "fresh_healthy"
         resumed = fresh and owner.placement_turn_due
+        placements = None
         if resumed:
-            # A partial preview still needs normal intake. Once the very
-            # same row has been adopted, a continuing census with no
-            # handoff need not exclude peers for a second entire render.
+            # A partial preview still needs normal intake. The exact
+            # adopted reading may continue alongside unchanged, disjoint
+            # regular retirements once every writer can be verified.
             marker, owner.placement_preview = owner.placement_preview, None
             current = owner.status.origin(epoch)
+            placements = marker.placements if marker is not None else None
             if (marker is None or marker.epoch != epoch
                     or marker.session != controller._Controller__active_scan_process.session_token
-                    or current is None or current.staged_display or controller._pending_completions
+                    or current is None or current.staged_display
+                    or (placements is not None and not placements.current(controller))
+                    or (controller._pending_completions and placements is None)
                     or transfer.retired_folders or transfer.evictions is not None
                     or not any(row is marker.row() for row in current.statuses)):
                 trace.record("capture", "placement_turn")
@@ -183,6 +248,12 @@ class RenderProgress:
                     and model.get_file(key).transferred_size != raw.size_local):
                 # The overlay can already show this newly adopted poll.
                 # The private builder still owns the preceding base.
+                # The newly stoppable writer can already have both its
+                # current measurement and its matching published overlay.
+                if (placements is not None and jobs.get(key) == (prior.id, prior.type.value)
+                        and builder.preview_regular(prior, prior, shown, initial=initial)):
+                    roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), active, initial)
+                    continue
                 if (jobs.get(key) != (prior.id, prior.type.value) or len(previous.get(key, ())) != 1
                         or not builder.preview_regular(prior, previous[key][0], model.get_file(key), initial=initial)):
                     trace.skip("behind_overlay")
@@ -190,11 +261,17 @@ class RenderProgress:
                 prior, shown = previous[key][0], model.get_file(key)
             roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), active, initial)
         consumed = {row.file_id for row in transfer.rows.consumed}
+        if placements is not None and len(roots) != len(seen):
+            trace.record("capture", "placement_turn")
+            return None
         if not roots or not (seen - queued <= consumed <= seen) or len(consumed) != len(transfer.rows.consumed):
             trace.record("capture", "no_eligible" if not roots else "consumed_mismatch", eligible=len(roots))
             return None
         lane = cls(controller, builder, transfer, owner, receipt, roots, queued, continues)
         lane.resumed = resumed
+        lane.placements = placements
+        if placements is not None:
+            lane.placement_scan = _active_generation(controller)
         lane.trace = trace
         if not lane.owner_current():
             trace.record("capture", "owner_fence", eligible=len(roots))
@@ -288,6 +365,7 @@ class RenderProgress:
         self.dispatches = dict(controller._Controller__pending_queues)
         self.partial = None
         self.resumed = False
+        self.placements = None
 
     def current(self):
         if not self.owner_current():
@@ -329,6 +407,10 @@ class RenderProgress:
                 or any(row is not prior for row, prior in zip(state.rows, self.prior_rows))
                 or state.queue_refresh is not None or self.owner.placement_turn_due):
             reason = "queue_read"
+        elif self.placements is not None and (
+                self.placement_scan is None or self.placement_scan != _active_generation(controller)
+                or not self.placements.current(controller)):
+            reason = "owner_fence"
         elif state.retry_active:
             reason = "retry"
         elif state.expires_at is None or datetime.now() >= state.expires_at:
@@ -501,10 +583,13 @@ class RenderProgress:
         # Never chain deferrals: a resumed render cannot postpone another
         # placement opportunity, even when the next census also looks idle.
         if (not intact and changed and self.deadline is not None and not self.resumed and not excluded
-                and not self.controller._pending_completions and not self.transfer.retired_folders
+                and not self.transfer.retired_folders
                 and self.transfer.evictions is None):
             measured = next(row for row in eligible if row.file_id in changed)
-            self.partial = poll, _PartialPreview(self.epoch, self.active_session, ref(measured))
+            placements = (_regular_placements(self.controller, result.statuses)
+                          if self.controller._pending_completions else None)
+            if placements is not None or not self.controller._pending_completions:
+                self.partial = poll, _PartialPreview(self.epoch, self.active_session, ref(measured), placements)
         observe_render_preview(self.controller, timing, self.receipt, poll.correlation,
                                self.transfer.rows.intake.source, len(changed), intact, epoch=self.epoch)
         self.trace.record("observe", "continuing" if intact else "needs_intake", eligible=len(accepted))
@@ -588,6 +673,11 @@ class RenderProgress:
                         if self.deadline is not None:
                             if not self.finish_measurement(poll):
                                 self.trace.record("serve", "handoff_refused")
+                                deadline = None
+                            # Leave time for the established placement pass.
+                            # A late or contradictory read must be harvested
+                            # normally, without another resumed preview.
+                            if self.placements is not None:
                                 deadline = None
                             poll = None
                     else:
