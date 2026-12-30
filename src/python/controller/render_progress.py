@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import posixpath
 from time import monotonic
+from weakref import ReferenceType, ref
 
 from common import native_poll
 from model import ActiveProgressOverlay, ModelFile
@@ -43,6 +44,13 @@ class _Root:
     initial: SystemFile | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _PartialPreview:
+    epoch: int
+    session: str
+    row: ReferenceType[TransferStatus]
+
+
 class RenderProgress:
     """The controller stays the sole writer and the native executor stays serial."""
 
@@ -59,10 +67,22 @@ class RenderProgress:
             trace.record("capture", "owner_type")
             return None
         fresh = source == "fresh_healthy"
-        if fresh and owner.placement_turn_due:
-            trace.record("capture", "placement_turn")
+        resumed = fresh and owner.placement_turn_due
+        if resumed:
+            # A partial preview still needs normal intake. Once the very
+            # same row has been adopted, a continuing census with no
+            # handoff need not exclude peers for a second entire render.
+            marker, owner.placement_preview = owner.placement_preview, None
+            current = owner.status.origin(epoch)
+            if (marker is None or marker.epoch != epoch
+                    or marker.session != controller._Controller__active_scan_process.session_token
+                    or current is None or current.staged_display or controller._pending_completions
+                    or transfer.retired_folders or transfer.evictions is not None
+                    or not any(row is marker.row() for row in current.statuses)):
+                trace.record("capture", "placement_turn")
+                owner.placement_turn_due = False
+                return None
             owner.placement_turn_due = False
-            return None
         if not isinstance(getattr(controller._get_lftp_status_snapshot, "__self__", None), TransferStatusRuntime):
             trace.record("capture", "adapter")
             return None
@@ -158,7 +178,11 @@ class RenderProgress:
                     continue
                 retain[key] = overlay, jobs[key]
                 shown = base
-            elif raw.size_local > shown.transferred_size:
+            elif raw.size_local > shown.transferred_size or (
+                    resumed and jobs.get(key) == (prior.id, prior.type.value)
+                    and model.get_file(key).transferred_size != raw.size_local):
+                # The overlay can already show this newly adopted poll.
+                # The private builder still owns the preceding base.
                 if (jobs.get(key) != (prior.id, prior.type.value) or len(previous.get(key, ())) != 1
                         or not builder.preview_regular(prior, previous[key][0], model.get_file(key), initial=initial)):
                     trace.skip("behind_overlay")
@@ -170,6 +194,7 @@ class RenderProgress:
             trace.record("capture", "no_eligible" if not roots else "consumed_mismatch", eligible=len(roots))
             return None
         lane = cls(controller, builder, transfer, owner, receipt, roots, queued, continues)
+        lane.resumed = resumed
         lane.trace = trace
         if not lane.owner_current():
             trace.record("capture", "owner_fence", eligible=len(roots))
@@ -246,6 +271,8 @@ class RenderProgress:
         self.tokens = builder.pending_invalidation_token_ids()
         self.queued = queued
         self.dispatches = dict(controller._Controller__pending_queues)
+        self.partial = None
+        self.resumed = False
 
     def current(self):
         if not self.owner_current():
@@ -450,6 +477,13 @@ class RenderProgress:
         # A mirror carries child observations, and an unreadable regular
         # row may carry a reset. Leave that whole result for normal intake.
         intact = self.receipt is not None and len(accepted) + len(self.queued) == len(result.statuses)
+        # Never chain deferrals: a resumed render cannot postpone another
+        # placement opportunity, even when the next census also looks idle.
+        if (not intact and changed and self.deadline is not None and not self.resumed and not excluded
+                and not self.controller._pending_completions and not self.transfer.retired_folders
+                and self.transfer.evictions is None):
+            measured = next(row for row in eligible if row.file_id in changed)
+            self.partial = poll, _PartialPreview(self.epoch, self.active_session, ref(measured))
         observe_render_preview(self.controller, timing, self.receipt, poll.correlation,
                                self.transfer.rows.intake.source, len(changed), intact, epoch=self.epoch)
         self.trace.record("observe", "continuing" if intact else "needs_intake", eligible=len(accepted))
@@ -556,8 +590,12 @@ class RenderProgress:
             timeout = max(0., deadline - monotonic()) if deadline is not None else 1.
             controller.wait_for_process_wake(observed, timeout)
         if self.deadline is not None and owner.pending_read(self.epoch) is not None:
-            # The next fresh full must get its entire placement opportunity.
+            # Preserve the next placement turn unless ordinary intake
+            # confirms this exact partial preview and no work is waiting.
             owner.placement_turn_due = True
+            owner.placement_preview = None
+            if self.partial is not None and not superseded and owner.pending_read(self.epoch) is self.partial[0]:
+                owner.placement_preview = self.partial[1]
         self.trace.record("release", "superseded" if superseded else "render_finished")
         return superseded
 

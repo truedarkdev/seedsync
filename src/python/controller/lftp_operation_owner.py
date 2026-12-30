@@ -165,6 +165,8 @@ class LftpOperationOwner:
         self._status: LftpStatusPoll | None = None
         self._early_read: LftpStatusPoll | None = None
         self.placement_turn_due = False
+        # One weak scheduling witness, never a status or a placement proof.
+        self.placement_preview = None
         self.status = LftpStatusState()
 
     @property
@@ -314,6 +316,7 @@ class LftpOperationOwner:
         except RuntimeError:
             return False
         if command.action == "status":
+            self.placement_preview = None
             self._status = LftpStatusPoll(future, *(status_binding or ()), timing=timing)
             if timing is not None and self.request_observer is not None:
                 _emit(self.request_observer, timing, self._status.epoch, "submitted")
@@ -328,6 +331,7 @@ class LftpOperationOwner:
 
     def discard_status(self, *, cancel: bool = False, refresh: bool = False) -> None:
         poll, self._status = self._status, None
+        self.placement_preview = None
         self._early_read = None
         if refresh:
             self.status.refresh_at()

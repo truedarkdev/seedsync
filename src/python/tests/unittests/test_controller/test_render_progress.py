@@ -1781,3 +1781,108 @@ def test_ready_queue_poll_overtakes_unpublished_render(tmp_path, pair, case):
             assert [r["reason"] for r in proof["render_admissions"]] == ["queue_render", "queue_poll_ready"]
             assert [r["phase"] for r in proof["native_requests"]] == ["submitted", "taken"]
             assert not proof["render_previews"]
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("case", ["steady", "pending", "prior_pending", "session", "superseded", "disabled",
+                                  "broken", "reset", "replacement", "move", "consecutive"])
+def test_advancing_peer_after_partial_harvest(tmp_path, pair, case):
+    from common import PerformanceDiagnosticsCollector
+    from controller.peer_observation import PeerObservations
+    with _downloads(tmp_path) as controller:
+        keys, command = _seed(controller, tmp_path, pair, mirror=True, queued=True)
+        controller._Controller__context.performance_diagnostics = metrics = PerformanceDiagnosticsCollector(
+            lambda: case != "disabled")
+        generation = metrics.duration_generation()
+        controller.peer_observations = records = PeerObservations()
+        if case == "broken":
+            records.append_admission = Mock(side_effect=RuntimeError("observation failed"))
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        model = controller._Controller__model
+        listener = _Subscriber(model, keys[-1])
+        model.add_listener(listener)
+        for key, item in controller._Controller__pending_queues.items():
+            controller._Controller__pending_queues.acknowledge_queue(key, item, LftpCompletion("accepted"))
+        if case == "prior_pending":
+            controller._pending_completions.add(("outside", "one", None))
+        frame = command.return_value
+        stream = _stream(controller, pair)
+        command.return_value = _frame_with_count(frame, 40)
+        with _blocked(controller, deadline=datetime.now() + timedelta(milliseconds=80)):
+            assert listener.ready.wait(1)
+            pending = owner.status_future
+            assert pending is not None
+            first = pending.result(timeout=2)
+            assert first.complete and first.healthy and len(first.statuses) == 5
+            assert model.published_file(keys[-1]).transferred_size == 40
+        assert command.call_count == 1 and owner.status_future is pending
+        assert owner.placement_turn_due
+        next(stream)
+        if case == "pending":
+            controller._pending_completions.add(("outside", "one", None))
+        elif case == "move":
+            source = tmp_path / "two" / "remote" / "peer"
+            stage = tmp_path / "two" / "stage" / "peer"
+            final = tmp_path / "two" / "final" / "peer"
+            shutil.copytree(source, stage)
+            controller._Controller__local_scan_process.prioritize_scan("two")
+            controller._Controller__local_scan_process.run_loop()
+            controller._pending_completions.add(("peer", "two", "two"))
+        elif case == "session":
+            controller._Controller__active_scan_process._ScannerProcess__session_token = "new"
+        elif case == "superseded":
+            owner.discard_status(refresh=True)
+            assert controller._get_lftp_status_snapshot() is None
+            pending = owner.status_future
+            first = pending.result(timeout=2)
+        command.return_value = _frame_with_count(frame, 0 if case == "reset" else 60)
+        if case == "replacement":
+            command.return_value = command.return_value.replace("[4]", "[7]")
+        listener.ready.clear()
+        protected = case in ("pending", "prior_pending", "session", "superseded", "move")
+        advancing = not protected and case not in ("reset", "replacement")
+        with _blocked(controller) as turn:
+            assert state.adopted.statuses is first.statuses
+            end = monotonic() + (1 if advancing else .3)
+            while model.published_file(keys[-1]).transferred_size == 40 and monotonic() < end:
+                Event().wait(.005)
+            assert not turn.done()
+            assert model.published_file(keys[-1]).transferred_size == (60 if advancing else 40)
+            assert command.call_count == (1 if protected and case != "superseded" else 2)
+            if protected:
+                assert owner.status_future is None and state.latest is state.adopted
+                assert any(r["reason"] == "placement_turn" for r in records.snapshot(generation)["render_admissions"])
+            else:
+                successor = owner.status_future
+                assert successor is not None and successor is not pending
+                second = successor.result(timeout=2)
+                assert state.latest is None and second.complete
+                if advancing:
+                    event = json.loads(next(stream).split("data: ", 1)[1])
+                    assert next(r for r in event["records"] if r["file_id"] == keys[-1])["transferred_size"] == 60
+        stream.close()
+        if case == "move":
+            _drive(controller, lambda: final.exists() and not stage.exists())
+            assert (final / "payload.bin").read_bytes() == (source / "payload.bin").read_bytes()
+        if case == "consecutive":
+            assert owner.placement_turn_due and owner.placement_preview is None
+            command.return_value = _frame_with_count(frame, 80)
+            with _blocked(controller):
+                assert state.adopted.statuses is second.statuses
+                Event().wait(.2)
+                assert command.call_count == 2 and state.latest is state.adopted
+            return
+        if not protected:
+            assert owner.status_future is successor
+            consume = state.consume
+
+            def settle(*args, **kwargs):
+                result = consume(*args, **kwargs)
+                state.refresh_at(datetime.now() + timedelta(seconds=5))
+                return result
+
+            with patch.object(state, "consume", settle):
+                controller.runtime_turn.run()
+            assert state.adopted.statuses is second.statuses and command.call_count == 2
+            assert model.published_file(keys[-1]).transferred_size == (0 if case == "reset" else 60)
