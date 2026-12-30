@@ -49,7 +49,7 @@ class TransferProgressFence:
     floors: Callable[[], MutableMapping]
     evict: Callable[[set[str]], None]
     stop_display: Callable[[], StopDisplayProgress | None]
-    queue_peers: Callable[[ModelFile, Callable[[str], int]], set[str]]
+    queue_peers: Callable[[ModelFile, Callable[[str], int], bool], set[str]]
     retire_status: Callable[[set[str]], None]
     transition: Callable[[str, bool], None] | None = None
     evict_queued: Callable[[str, int], None] | None = None
@@ -94,7 +94,7 @@ class TransferLifecycle:
         if isinstance(target, ModelFile):
             # Stop and Queue revoke only overlapping ownership. Each
             # disjoint peer must match its own published job and epoch.
-            peers.update(progress.queue_peers(target, self.epoch))
+            peers.update(progress.queue_peers(target, self.epoch, not explicit_stop and queue_sequence is not None))
         if display is not None:
             peers = display.prepare(file_id, explicit_stop=explicit_stop, peers=peers)
         if explicit_stop:

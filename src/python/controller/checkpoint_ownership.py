@@ -46,6 +46,7 @@ class _Witness:
     # Preview evidence never participates in checkpoint or command authority.
     measured: bool = field(default=False, compare=False)
     initial: _InitialZero | None = field(default=None, compare=False, repr=False)
+    active_identity: tuple | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(slots=True)
@@ -125,6 +126,8 @@ class CheckpointOwnership:
         key, raw = row.file_id, row.total_transfer_state
         previous = self._committed.get(key)
         positive = type(raw.size_local) is int and raw.size_local > 0
+        if positive:
+            owner = replace(owner, active_identity=self._active_identity(builder, key))
         partial = positive and type(raw.size_remote) is int and raw.size_local < raw.size_remote
         if previous is not None and previous.measured:
             initial = previous.initial
@@ -148,6 +151,20 @@ class CheckpointOwnership:
                 and builder.get_local_source_root(key) is None):
             initial = _InitialZero(self._generation, stage, stage.active_stat_witness, row.remote_path, row.local_path)
         return replace(owner, measured=True, initial=initial)
+
+    @staticmethod
+    def _active_identity(builder, key):
+        stage = builder.get_active_source_root(key)
+        if stage is None:
+            return None
+        witness = stage.active_stat_witness
+        # A writer may advance ctime, but not change inode, link count or site.
+        return witness[:2] + witness[3:] if witness else ()
+
+    def same_queue_stage(self, builder, key):
+        previous = self._committed.get(key)
+        return (previous is not None and previous.active_identity != ()
+                and previous.active_identity == self._active_identity(builder, key))
 
     def finish(self, success: bool) -> None:
         if not success:
@@ -207,7 +224,7 @@ class CheckpointOwnership:
             if check is not None:
                 check.owner = owner
             else:
-                self._committed[key] = owner
+                self._committed[key] = replace(owner, active_identity=prior.active_identity)
 
     def presentation(self, scope: CheckpointScope, rows: Sequence[TransferStatus], filtered: Sequence[TransferStatus],
                      counts: Mapping[str, int], epoch: int, source: str, fresh: bool) -> set[str]:

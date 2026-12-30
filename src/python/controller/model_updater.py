@@ -1390,6 +1390,38 @@ class ModelUpdater:
         )
         return AuxiliaryResults(extraction, latest_validation_statuses)
 
+    def witnessed_queue_peer(self, peer: ModelFile) -> bool:
+        """Only preserve a measured temporary peer; grant no Local scan or action authority."""
+        controller = self._controller
+        builder = controller._Controller__model_builder
+        state = controller._lftp_status
+        key = peer.file_id
+        epoch = controller._Controller__progress_publication_epoch
+        receipt = state.origin(epoch)
+        if (type(builder) is not ModelBuilder or peer.is_dir or not peer.is_stoppable
+                or receipt is None or not receipt.complete or receipt.unobserved or receipt.exits
+                or state.healthy_lease != (state.expires_at, epoch) or key in controller._pending_completions
+                or builder.get_local_source_root(key) is not None or not controller.scans.remote_covered(peer)
+                or controller.scans.resume_blocked(peer.path_pair_id, peer.full_path)
+                or controller.scans.awaiting_local_scan(peer)):
+            return False
+        stage = builder.get_active_source_root(key)
+        if stage is None or not stage.active_stat_witness or stage.active_stat_witness[3:] != (1, "temporary_ctime"):
+            return False
+        row = builder.get_lftp_status(key)
+        rows = [item for item in receipt.statuses if item.file_id == key]
+        if (row is None or row.type is not TransferKind.SEGMENTED
+                or len(rows) != 1 or rows[0] is not row
+                or not self._continues_regular_counter(row, True)):
+            return False
+        model = controller._Controller__model
+        overlay = model.active_progress_overlay(key)
+        count = row.total_transfer_state.size_local
+        return (overlay is not None and type(count) is int and type(overlay.transferred_size) is int
+                and count < overlay.transferred_size == peer.transferred_size
+                and model.published_file_job_identity(key) == (row.id, row.type.value)
+                and builder.preview_regular(row, row, model.get_file(key), retained=overlay))
+
     def carry_queue_checkpoints(self, target: ModelFile, previous_epoch: int) -> None:
         controller = self._controller
         self._checkpoint_ownership.carry_queue_peers(
@@ -2309,6 +2341,9 @@ class ModelUpdater:
         if require_current_scan:
             # The preview cannot wait for scanner admission inside publication.
             # Only startup and Queue turnover need the current generation.
+            if initial is None and not self._checkpoint_ownership.same_queue_stage(
+                    self._controller._Controller__model_builder, row.file_id):
+                return False
             scanner = self._controller._Controller__active_scan_process
             lock = scanner.root_scan_admission_lock
             if not lock.acquire(blocking=False):
@@ -2344,6 +2379,11 @@ class ModelUpdater:
         if resumed is None:
             sources = adopt_sources(controller, model, model_builder, scan_wave, transfer, self.__local_addition_render)
         self._apply_worker_results(scan_wave, transfer, auxiliary)
+        if type(model_builder) is ModelBuilder:
+            transfer.progress.preserve_queue_peers(
+                model_builder, transfer.rows.consumed, self._continues_regular_counter,
+                self._checkpoint_ownership.same_queue_stage,
+            )
         if resumed is not None and interrupted is not None:
             interrupted.preserve_disjoint(transfer)
         if isinstance(model_builder, ModelBuilder):

@@ -215,32 +215,46 @@ class RenderProgress:
         epoch = transfer.rows.epoch
         state = owner.status
         dispatches = controller._Controller__pending_queues
-        if (len(dispatches) != 1 or state.latest is not None or state.adopted is not None
-                or not state.rows or len(state.rows) != 1 or state.queue_refresh is not None
+        if (not dispatches or state.latest is not None or state.adopted is not None
+                or not state.rows or state.queue_refresh is not None
                 or owner.placement_turn_due or owner.pending_read(epoch) is None):
             return None
-        target, = dispatches
-        prior, = state.rows
-        key = prior.file_id
-        if (key == target or prior.type is not TransferKind.SEGMENTED
-                or prior.state is not TransferStatus.State.RUNNING or not prior.path_pair_id
-                or not prior.name or "/" in prior.name or builder.get_lftp_status(key) is not prior
-                or key in controller._pending_completions or not continues(prior, True)
-                or not dispatches.owns_file_check(target, dispatches[target].operation_sequence)):
-            return None
+        model = controller._Controller__model
+        roots, queued = {}, set()
+        for prior in state.rows:
+            key = prior.file_id
+            if (prior.type is not TransferKind.SEGMENTED or not prior.path_pair_id
+                    or not prior.name or "/" in prior.name or key in roots or key in queued
+                    or key in controller._pending_completions):
+                return None
+            if prior.state is TransferStatus.State.QUEUED and key in dispatches:
+                queued.add(key)
+                continue
+            if (prior.state is not TransferStatus.State.RUNNING or key in dispatches
+                    or builder.get_lftp_status(key) is not prior or not continues(prior, True)):
+                return None
+            shown = model.published_file(key)
+            if (shown is None or not shown.is_stoppable or shown.is_dir
+                    or shown.state != ModelFile.State.DOWNLOADING):
+                return None
+            if key in transfer.progress.render_peers:
+                # The verified overlay leads the private structural base.
+                overlay, job = transfer.progress.render_peers[key]
+                if job != (prior.id, prior.type.value) or overlay != model.active_progress_overlay(key):
+                    return None
+                shown = model.get_file(key)
+            elif not builder.preview_regular(prior, prior, shown):
+                return None
+            roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), prior)
         consumed = [row.file_id for row in transfer.rows.consumed]
-        if consumed.count(key) != 1 or set(consumed) - {key, target} or consumed.count(target) > 1:
+        if (not roots or len(dispatches.keys() - queued) != 1 or len(set(consumed)) != len(consumed)
+                or not roots.keys() <= set(consumed) <= roots.keys() | dispatches.keys()):
             return None
-        shown = controller._Controller__model.published_file(key)
-        if (shown is None or not shown.is_stoppable or shown.is_dir
-                or shown.state != ModelFile.State.DOWNLOADING or not builder.preview_regular(prior, prior, shown)):
-            return None
-        roots = {key: _Root(prior, shown, controller.transfer_lifecycle.epoch(key), prior)}
-        lane = cls(controller, builder, transfer, owner, None, roots, {target}, continues)
+        lane = cls(controller, builder, transfer, owner, None, roots, set(dispatches), continues)
         lane.trace = trace
         if not lane.current():
             return None
-        trace.record("capture", "queue_peer", eligible=1)
+        trace.record("capture", "queue_peer", eligible=len(roots))
         return lane
 
     def __init__(self, controller, builder, transfer, owner, receipt, roots, queued, continues):
@@ -252,6 +266,7 @@ class RenderProgress:
         self.receipt = receipt
         self.epoch = transfer.rows.epoch
         self.bound = owner.pending_read(self.epoch) if receipt is None else None
+        self.prior_rows = tuple(owner.status.rows) if receipt is None else ()
         self.roots = roots
         self.continues = continues
         self.refresh = controller._path_pair_refresh.generation
@@ -310,8 +325,8 @@ class RenderProgress:
         elif self.receipt is None and (
                 state.adopted is not None or state.latest is not None or state.expires_at != self.expiry
                 or self.bound is None or self.owner.pending_read(epoch) is not self.bound
-                or not state.rows or len(state.rows) != 1
-                or state.rows[0] is not next(iter(self.roots.values())).active
+                or not state.rows or len(state.rows) != len(self.prior_rows)
+                or any(row is not prior for row, prior in zip(state.rows, self.prior_rows))
                 or state.queue_refresh is not None or self.owner.placement_turn_due):
             reason = "queue_read"
         elif state.retry_active:
@@ -332,19 +347,25 @@ class RenderProgress:
                         and queued.owns_file_check(key, item.operation_sequence) for key, item in queued.items()))
 
     def matches_queue(self, statuses):
-        """Match both real running rows; only the separately witnessed peer may publish."""
-        if (len(statuses) != 2 or any(type(row.id) is not int or row.id < 0 for row in statuses)
-                or statuses[0].id == statuses[1].id):
+        """Only one new dispatch may extend the exact previous set of peers."""
+        if (len(statuses) != len(self.prior_rows) + 1 or any(type(row.id) is not int or row.id < 0 for row in statuses)
+                or len({(row.state, row.id) for row in statuses}) != len(statuses)):
             return False
         rows = {row.file_id: row for row in statuses}
         if rows.keys() != self.queued | self.roots.keys():
             return False
-        target, = self.queued
+        for prior in self.prior_rows:
+            row = rows[prior.file_id]
+            if (row.id, row.type, row.state, row.remote_path, row.local_path) != (
+                    prior.id, prior.type, prior.state, prior.remote_path, prior.local_path):
+                return False
+        target, = self.queued - {row.file_id for row in self.prior_rows}
         waiting = rows[target]
         dispatch = self.dispatches[target]
         paths = self.controller._placement_paths
         remote, stage = paths.remote(dispatch.path_pair_id), paths.stage(dispatch.path_pair_id)
-        return (waiting.state is TransferStatus.State.RUNNING and waiting.type is TransferKind.SEGMENTED
+        return (waiting.state in (TransferStatus.State.RUNNING, TransferStatus.State.QUEUED)
+                and waiting.type is TransferKind.SEGMENTED
                 and bool(remote) and bool(stage)
                 and waiting.remote_path == posixpath.join(remote, dispatch.name)
                 and waiting.local_path == stage.rstrip("/") + "/")
@@ -502,7 +523,7 @@ class RenderProgress:
         matches = self.model.matching_active_progress_overlays(visible, controller.transfer_lifecycle.epoch)
         for row in transfer.rows.consumed:
             key = row.file_id
-            if (key in matches and row is self.roots[key].active and transfer.rows.counts.get(key) == 1
+            if (key in matches and key in self.roots and row is self.roots[key].active and transfer.rows.counts.get(key) == 1
                     and key not in controller._pending_completions and key not in controller._Controller__pending_queues
                     and not controller._Controller__is_explicitly_stopped(row.name, row.path_pair_id)):
                 transfer.progress.render_peers[key] = visible[key]

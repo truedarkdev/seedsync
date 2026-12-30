@@ -1222,8 +1222,11 @@ class Controller:
             TransferProgressFence(
                 lambda: self.__model, lambda: self.__persist.display_progress_floors, evict,
                 lambda: self.__dict__.get("stop_display"),
-                lambda file, epoch: queue_progress_peers(
-                    file, self.__model, self._placement_paths, self.scans.ready, epoch,
+                lambda file, epoch, queued: queue_progress_peers(
+                    file, self.__model, self._placement_paths,
+                    lambda peer: self.scans.ready(peer) or (
+                        queued and type(self.__updater) is ModelUpdater and self.__updater.witnessed_queue_peer(peer)
+                    ), epoch,
                     getattr(getattr(self, "_Controller__model_builder", None), "owns_folder_progress", None),
                 ),
                 self.__invalidate_transfer_status_locked, transition, evict_queued,

@@ -1886,3 +1886,165 @@ def test_advancing_peer_after_partial_harvest(tmp_path, pair, case):
                 controller.runtime_turn.run()
             assert state.adopted.statuses is second.statuses and command.call_count == 2
             assert model.published_file(keys[-1]).transferred_size == (0 if case == "reset" else 60)
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("coverage", [
+    "ready", "waiting", "unknown", "changed_queue", "reset", "replacement", "dispatch", "inode", "growth", "position",
+])
+def test_queue_retains_a_newer_peer_preview(tmp_path, pair, coverage):
+    from common import Constants
+
+    with _downloads(tmp_path) as controller:
+        active = controller._Controller__active_scanner
+        active._MultiPathActiveScanner__use_temp_file = True
+        for scanner in active._MultiPathActiveScanner__scanners.values():
+            scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+        controller._Controller__context.config.lftp.use_temp_file = True
+
+        def initial(rows):
+            active.set_active_files([(n, p, p) for p, n in rows])
+            for p, n in rows:
+                root = tmp_path / p / "stage" / (n + ".lftp")
+                root.write_bytes(b"x" * 75)
+                root.with_name(root.name + ".lftp-pget-status").write_text("size=100\n0.pos=20\n")
+            controller._Controller__active_scan_process.run_loop()
+
+        keys, command = _seed(controller, tmp_path, pair, initial=initial)
+        owner = controller._Controller__lftp_owner
+        model = controller._Controller__model
+        engine = controller._Controller__lftp
+        state = owner.status
+        builder = controller._Controller__model_builder
+        third = ModelFile.build_file_id("waiting.bin", "one")
+        state.next_poll_at = datetime.now() + timedelta(seconds=5)
+        with patch.object(engine, "queue", return_value=True) as terminal:
+            answer = _submit(controller, Controller.Command.Action.QUEUE, third)
+            with patch.object(controller, "_get_lftp_status_snapshot", return_value=None):
+                _drive(controller, lambda: answer)
+            assert answer == ["ok"]
+            terminal.assert_called_once()
+        lines = command.return_value.splitlines(keepends=True)
+        lines.insert(4, f"\tCommands queued:\n\t1. pget -c {tmp_path / 'one' / 'remote' / 'waiting.bin'} "
+                        f"-o {tmp_path / 'one' / 'stage'}/\n")
+        if coverage == "position":
+            # A native job ID and a Queue position may have the same number.
+            lines = [line.replace("[3]", "[2]") for line in lines]
+        command.return_value = frame = "".join(lines)
+        lines[4] += f"\t2. pget -c {tmp_path / pair / 'remote' / 'next.bin'} -o {tmp_path / pair / 'stage'}/\n"
+        after = "".join(lines)
+        if coverage == "changed_queue":
+            after = after.replace("waiting.bin", "unlisted.bin")
+        if coverage == "replacement":
+            after = after.replace("[3]", "[6]")
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        prior = owner.status_future.result(timeout=2)
+        consume = state.consume
+
+        def settle(*args, **kwargs):
+            result = consume(*args, **kwargs)
+            if result.fresh_healthy:
+                state.refresh_at(datetime.now() + timedelta(seconds=5))
+            return result
+
+        with patch.object(state, "consume", settle):
+            controller.runtime_turn.run()
+        assert state.adopted.statuses is prior.statuses and command.call_count == 1
+        command.reset_mock()
+        sent, release = Event(), Event()
+        target = ModelFile.build_file_id("next.bin", pair)
+
+        def delayed(*args, **kwargs):
+            if sent.is_set():
+                assert release.wait(5)
+                return _frame_with_count(after, 0 if coverage == "reset" else 70)
+            return _frame_with_count(frame, 40)
+
+        command.side_effect = delayed
+        listeners = [_Subscriber(model, k) for k in keys]
+        for listener in listeners:
+            model.add_listener(listener)
+        ready = controller.scans.ready
+        covered = controller.scans.remote_covered
+
+        def available(file):
+            return ready(file) if coverage not in ("waiting", "unknown") or file.file_id not in keys else False
+
+        def remote(file):
+            return False if coverage == "unknown" and file.file_id == keys[0] else covered(file)
+
+        with patch.object(engine, "queue", side_effect=lambda *a, **k: sent.set() or True) as terminal, \
+                patch.object(controller.scans, "ready", available), patch.object(controller.scans, "remote_covered", remote):
+            try:
+                (tmp_path / pair / "remote" / "new.bin").write_bytes(b"added")
+                controller._Controller__remote_scan_process.run_loop()
+                with _blocked(controller):
+                    assert all(listener.ready.wait(1) for listener in listeners)
+                    assert [model.published_file(k).transferred_size for k in keys] == [40, 40]
+                    answer = _submit(controller, Controller.Command.Action.QUEUE, target)
+                    assert sent.wait(1)
+                terminal.assert_called_once()
+                _drive(controller, lambda: answer and owner.status_future is not None)
+                assert answer == ["ok"]
+                if coverage in ("inode", "growth"):
+                    root = tmp_path / "one" / "stage" / "other.bin.lftp"
+                    if coverage == "inode":
+                        alternate = root.with_suffix(".new")
+                        alternate.write_bytes(root.read_bytes())
+                        alternate.replace(root)
+                    else:
+                        root.write_bytes(b"x" * 85)
+                        root.with_name(root.name + ".lftp-pget-status").write_text("size=100\n0.pos=46\n")
+                    controller._Controller__active_scan_process.run_loop()
+                builder.request_rebuild()
+                controller.runtime_turn.run()
+                rejected = coverage in ("unknown", "inode")
+                assert [model.published_file(k).transferred_size for k in keys] == [
+                    20 if rejected else 40, 40,
+                ]
+                for listener in listeners[int(rejected):]:
+                    assert all(size == 40 for _, size in listener.records)
+                if coverage not in ("waiting", "unknown"):
+                    for listener in listeners:
+                        listener.ready.clear()
+                    stream = _stream(controller, pair)
+                    with patch.object(state, "consume", settle), _blocked(controller) as turn:
+                        pending = owner.status_future
+                        if coverage == "dispatch":
+                            controller._Controller__pending_queues.next_sequence(third)
+                        release.set()
+                        result = pending.result(timeout=2)
+                        assert result.complete and result.healthy and len(result.statuses) == 4
+                        if coverage in ("ready", "growth", "position"):
+                            assert all(listener.ready.wait(.5) for listener in listeners)
+                            assert [model.published_file(k).transferred_size for k in keys] == [70, 70]
+                            event = json.loads(next(stream).split("data: ", 1)[1])
+                            assert any(row["transferred_size"] == 70 for row in event["records"])
+                        else:
+                            assert not listeners[0].ready.wait(.08)
+                            assert [model.published_file(k).transferred_size for k in keys] == [
+                                20 if coverage == "inode" else 40, 40,
+                            ]
+                        assert not turn.done() and owner.status_future is pending and state.adopted is None
+                    stream.close()
+            finally:
+                release.set()
+        if coverage == "inode":
+            # The replacement vetoes preview. QueueRender took this exact
+            # receipt through ordinary intake after the held build released.
+            assert owner.status_future is None
+            fresh = result
+        else:
+            fresh = owner.status_future.result(timeout=2)
+            calls = command.call_count
+            with patch.object(state, "consume", settle):
+                controller.runtime_turn.run()
+            assert command.call_count == calls
+        assert fresh.complete and fresh.healthy and len(fresh.statuses) == 4
+        assert state.adopted.statuses is fresh.statuses
+        assert [model.published_file(k).transferred_size for k in keys] == ([0, 0] if coverage == "reset" else [70, 70])
+        if coverage != "reset":
+            for listener in listeners[int(rejected):]:
+                values = [size for _, size in listener.records]
+                assert values == sorted(values)

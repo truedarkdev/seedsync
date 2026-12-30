@@ -404,6 +404,31 @@ class ProgressPublication:
             return "missing_local", False
         return ("applied" if stored and (pending or adding) else "unknown"), False
 
+    def preserve_queue_peers(self, builder, rows, continues, same_stage):
+        """A disjoint Queue retired the census, not the peer's published reading."""
+        poll = self._poll
+        state = poll.state
+        if (poll.intake.source not in ("cached_inflight", "cached_retry")
+                or state.adopted is not None or state.latest is not None or state.retry_active
+                or state.expires_at is None or state.healthy_lease != (state.expires_at, poll.epoch - 1)
+                or datetime.now() >= state.expires_at or not self._current()):
+            return
+        for row in rows:
+            key = row.file_id
+            if (row.type is not TransferKind.SEGMENTED or row.state is not TransferStatus.State.RUNNING
+                    or key in self._pending or key in self.statuses or len(poll.raw.get(key, ())) != 1
+                    or poll.raw[key][0] is not row or builder.get_lftp_status(key) is not row
+                    or not same_stage(builder, key) or not continues(row, False)):
+                continue
+            shown, job = self._model.published_file_with_job_identity(key)
+            overlay = self._model.active_progress_overlay(key)
+            count = row.total_transfer_state.size_local
+            if (overlay is not None and shown is not None and job == (row.id, row.type.value)
+                    and type(count) is int and type(overlay.transferred_size) is int
+                    and count < overlay.transferred_size == shown.transferred_size
+                    and builder.preview_regular(row, row, self._model.get_file(key), retained=overlay)):
+                self.render_peers[key] = overlay, job
+
     def _protected(self) -> tuple[ProtectedOverlays, frozenset[str]]:
         if self._authority.read_epoch(0) != self._poll.epoch:
             return {}, frozenset()
