@@ -19,6 +19,7 @@ from common.performance_diagnostics import (
     DURATION_MODEL_UPDATE_FINALIZATION_MARKER_RECONCILIATION,
 )
 from model import Model, ModelDiff, ModelDiffUtil, ModelError, ModelFile
+from model.transfer import TransferStatus
 
 from .automatic_placement import move_publication_binding, regular_authority
 from .staging_leaf_proof import verified_complete_transfer_tree
@@ -205,12 +206,39 @@ class CandidateDiff:
                 }, poll_correlation=self.candidate.transfer.observations.correlation,
             )
 
+    @staticmethod
+    def _terminal_mirror(new: ModelFile) -> bool:
+        return (new.state == ModelFile.State.DOWNLOADED and new.final_move_pending
+                and new.complete_local_coverage and new.local_size == new.remote_size)
+
+    def _mirror_owner(self, old: ModelFile, new: ModelFile, retired: MirrorRetirement) -> ModelFile | None:
+        key, pair = new.file_id, new.path_pair_id
+        controller = self.moves.controller
+        if (pair is None or not old.is_dir or old.file_id != key
+                or old.state != ModelFile.State.DOWNLOADING or old.explicitly_stopped
+                or old.final_move_pending or old.final_move_active or old.final_move_succeeded
+                or new.explicitly_stopped or new.final_move_succeeded
+                or not new.remote_present or new.current_child_active or not new.remote_size
+                or new.remote_size != old.remote_size or new.remote_modified_timestamp != old.remote_modified_timestamp
+                or self.moves.placements.stopped(new.full_path, pair)
+                or self.candidate.choice.pair.build is not None or self.candidate.local_source(key, new)[0] != "staging"
+                or controller._path_pair_refresh.requested or not self.pending.contains_scope(new.name, pair)
+                or retired.binding != move_publication_binding(controller, key, pair)
+                or retired.baseline[0] != controller._Controller__local_scan_process.session_token):
+            return None
+        return self.candidate.retired_publication(new, retired.identity)
+
+    def _accepted_mirror_scan(self, new: ModelFile, retired: MirrorRetirement,
+                              remote: SystemFile | None, local: SystemFile | None) -> bool:
+        proof = self.moves.controller.scans.proof(new, allow_reconciled=True)
+        return (proof is not None and proof[0] is local and proof[1] == retired.baseline[0]
+                and proof[2] > retired.baseline[1] and verified_complete_transfer_tree(remote, local) is not None)
+
     def _deferred_mirror(self, old: ModelFile, new: ModelFile) -> ModelFile | None:
         key, pair = new.file_id, new.path_pair_id
         retired = self.pending.folders.mirror(key)
         controller = self.moves.controller
-        terminal = (new.state == ModelFile.State.DOWNLOADED and new.final_move_pending
-                    and new.complete_local_coverage and new.local_size == new.remote_size)
+        terminal = self._terminal_mirror(new)
         # A first Local visit can see the directory before any leaf checkpoint.
         # Only a later, independently verified tree can supersede that zero.
         initial = (old.local_present and new.local_present and old.local_size == new.local_size == 0
@@ -220,25 +248,13 @@ class CandidateDiff:
         waiting = ((new.state == ModelFile.State.DOWNLOADING or active_zero) and not new.complete_local_coverage
                    and new.local_size is not None and new.remote_size is not None
                    and (initial or 0 < new.local_size < new.remote_size))
-        if (retired is None or pair is None or not old.is_dir or old.file_id != key
-                or old.state != ModelFile.State.DOWNLOADING or old.explicitly_stopped
-                or old.final_move_pending or old.final_move_active or old.final_move_succeeded
-                or not (terminal or waiting) or new.explicitly_stopped or new.final_move_succeeded
-                or not new.remote_present or new.current_child_active or not new.remote_size
-                or new.remote_size != old.remote_size or new.remote_modified_timestamp != old.remote_modified_timestamp
-                or self.moves.placements.stopped(new.full_path, pair)
-                or self.candidate.choice.pair.build is not None or self.candidate.local_source(key, new)[0] != "staging"
-                or controller._path_pair_refresh.requested or not self.pending.contains_scope(new.name, pair)
-                or retired.binding != move_publication_binding(controller, key, pair)
-                or retired.baseline[0] != controller._Controller__local_scan_process.session_token):
+        if retired is None or not (terminal or waiting):
             return None
-        remote, local = self.candidate.source_roots(new)
-        published = self.candidate.retired_publication(new, retired.identity)
+        published = self._mirror_owner(old, new, retired)
         if published is None:
             return None
-        proof = controller.scans.proof(new, allow_reconciled=True)
-        accepted = (terminal and proof is not None and proof[0] is local and proof[1] == retired.baseline[0]
-                    and proof[2] > retired.baseline[1] and verified_complete_transfer_tree(remote, local) is not None)
+        remote, local = self.candidate.source_roots(new)
+        accepted = terminal and self._accepted_mirror_scan(new, retired, remote, local)
         verified = accepted
         decision = "accepted_local" if verified else "retained_unverified"
         covered = True if verified else None
@@ -577,6 +593,24 @@ class CandidateDiff:
                 self.candidate.model_builder.request_rebuild()
                 self.rebuild_requested = True
 
+    def _starts_writer(self, diff: ModelDiff) -> bool:
+        old, new = diff.old_file, diff.new_file
+        if (new is None or new.state != ModelFile.State.DOWNLOADING
+                or (old is not None and old.state == ModelFile.State.DOWNLOADING)):
+            return False
+        rows = self.candidate.transfer.rows.raw_index.get(new.file_id, ())
+        return (len(rows) == 1 and rows[0].state == TransferStatus.State.RUNNING
+                and rows[0].path_pair_id is not None and rows[0].path_pair_id == new.path_pair_id)
+
+    def _verified_retirement(self, diff: ModelDiff) -> bool:
+        old, new = diff.old_file, diff.new_file
+        if (old is None or new is None or not new.is_dir or not self._terminal_mirror(new)
+                or new.file_id in self.moves.parked or new.file_id in self.moves.recovering):
+            return False
+        retired = self.pending.folders.mirror(new.file_id)
+        return (retired is not None and self._mirror_owner(old, new, retired) is not None
+                and self._accepted_mirror_scan(new, retired, *self.candidate.source_roots(new)))
+
     def apply(self, model_diff: Sequence[ModelDiff], pending_candidate_file_ids: set[str], warnings: bool) -> None:
         controller = self.moves.controller
         transfer = self.candidate.transfer
@@ -604,6 +638,16 @@ class CandidateDiff:
                         and pending_completions.regular.record(file.file_id) is not None)
 
             model_diff = sorted(model_diff, key=retiring_checkpoint, reverse=True)
+        # Local can verify a mirror on a later turn with no new evictions.
+        # Only advance proven retirements past a starting writer. Preparation
+        # still checks the current owner and proof after any earlier callbacks.
+        if (len(model_diff) > 1 and self.candidate.evidence.poll.active and transfer.rows.intake.accepted_snapshot
+                and any(pending_completions.folders.mirror(key) is not None for key in pending_candidate_file_ids)):
+            for index, diff in enumerate(model_diff):
+                if self._starts_writer(diff):
+                    tail = sorted(model_diff[index:], key=self._verified_retirement, reverse=True)
+                    model_diff = [*model_diff[:index], *tail]
+                    break
         # A retained row can be structurally unchanged when another job
         # takes the slot. Offer its verified display before the peer update.
         previews = []
