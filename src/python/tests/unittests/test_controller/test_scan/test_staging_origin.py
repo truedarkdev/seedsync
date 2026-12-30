@@ -133,6 +133,14 @@ def test_retry_scan_yields_only_to_a_covering_pair_scan(tmp_path, event, caplog,
     _check_covering_scan(tmp_path, "manual_move_retry", event, caplog, monkeypatch)
 
 
+@pytest.mark.parametrize("event", [
+    "placed_after", "other_pair", "revisit", "queued", "missing", "base_missing", "replaced",
+    "io_error", "inflight_error", "multi", "other_caller", "peer_waiting",
+])
+def test_final_move_requires_admission_and_another_placement_scan(tmp_path, event, caplog, monkeypatch):
+    _check_covering_scan(tmp_path, "final_move", event, caplog, monkeypatch)
+
+
 def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
     final = tmp_path / "one"
     stage = final / "incomplete"
@@ -194,7 +202,7 @@ def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
     try:
         if event == "other_caller":
             process.force_scan("one", caller="final_move", first=("first",))
-        elif caller in ("failed_completion_move", "manual_move_retry"):
+        elif caller in ("failed_completion_move", "manual_move_retry", "final_move"):
             process.force_scan("one", caller=caller)
         else:
             scan_retired_roots(process, [("first", "one", None)])
@@ -218,11 +226,11 @@ def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
                         stage.mkdir()
                 elif event == "missing":
                     temp.unlink()
-                elif event == "placed_after":
+                elif event in ("placed_after", "peer_waiting"):
                     temp.rename(stage / "transfer")
                 elif event not in ("io_error", "multi", "other_caller"):
                     temp.rename(final / "transfer")
-                if event in ("manifest", "between", "inflight_error", "new_failure", "multi", "other_caller", "placed_after"):
+                if event in ("manifest", "between", "inflight_error", "new_failure", "multi", "other_caller", "placed_after", "peer_waiting"):
                     scan_retired_roots(process, [("transfer", "one", None)])
                 elif event == "other_pair":
                     scan_retired_roots(process, [("peer", "two", None)])
@@ -232,9 +240,11 @@ def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
                     process.force_scan("one", caller="final_move")
                 process.join(2)
                 assert not process.is_alive()
-                if event == "placed_after":
+                if event in ("placed_after", "peer_waiting"):
                     assert process.root_scan_authority_snapshot("one")[1:] == (2, 2)
                     (stage / "transfer").rename(final / "transfer")
+                    process.force_scan("two" if event == "peer_waiting" else "one", caller="final_move")
+                elif caller == "final_move" and event in ("other_pair", "inflight_error", "multi"):
                     process.force_scan("one", caller="final_move")
             finally:
                 resume.set()
@@ -283,7 +293,7 @@ def _check_covering_scan(tmp_path, caller, event, caplog, monkeypatch):
                 assert visit["trigger"] == caller and visit["artifact"] == "ordinary"
                 assert visit["listed_final"] and not visit["listed_temporary"]
                 assert visit["operation"] == "temporary_stat" and visit["final_now"] == "file"
-            if event in ("queued", "other_pair", "revisit"):
+            if event in ("queued", "other_pair", "revisit", "peer_waiting"):
                 visit, = visits_missing
                 assert visit["trigger"] == caller and not visit["preferred"]
                 assert visit["listed_temporary"] and not visit["listed_final"] and visit["final_now"] == "file"

@@ -831,14 +831,18 @@ class ScannerProcess:
         if (self.source in (None, "local") and scan_target_path_pair_ids and len(scan_target_path_pair_ids) == 1
                 and self.__scan_target_queue is not None):
             pair, = scan_target_path_pair_ids
-            if self.__scan_target_queue.admitted_caller(pair) in (
-                    "transfer_retirement", "failed_completion_move", "manual_move_retry"):
+            schedule = self.__scan_target_queue
+            caller = schedule.admitted_caller(pair)
+            if caller in ("transfer_retirement", "failed_completion_move", "manual_move_retry", "final_move"):
                 def publish_progress(result: ScannerResult) -> None:
                     # A selected retirement can overtake an already running
                     # recovery. Only yield on progress after a covering admission.
                     if (result.producer == "local" and result.scanned_path_pair_ids == {pair}
                             and _retirement_boundary(result)):
-                        self.__local_scan_current(pair, generation, stop_retirement=True)
+                        # Keep a placement traversal unless another placement
+                        # has also requested fresh inventory for this pair.
+                        if caller != "final_move" or schedule.final_move_pending(pair):
+                            self.__local_scan_current(pair, generation, stop_retirement=True)
                     self.__publish_result(result)
 
                 publish = publish_progress

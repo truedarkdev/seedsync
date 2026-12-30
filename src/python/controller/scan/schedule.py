@@ -195,6 +195,10 @@ class ScanSchedule:
         requests, self.queue = self.queue, {}
         return {pair for pair in requests if pair is not None} or None
 
+    def final_move_pending(self, pair: str) -> bool:
+        with self.mutex:
+            return self.queue.get(pair) == "final_move"
+
     def priority_pending(self, pair: str | None = None) -> bool:
         with self.mutex:
             return pair in self._priority if pair is not None else bool(self._priority)
