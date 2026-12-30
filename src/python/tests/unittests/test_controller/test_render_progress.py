@@ -2194,3 +2194,128 @@ def test_placement_turn_does_not_hold_continuing_regular_progress(tmp_path, pair
                 Event().wait(.15)
                 assert command.call_count == 2
             assert model.published_file(keys[0]).transferred_size == (0 if change == "reset" else 60)
+
+
+@pytest.mark.parametrize("pair,change", [
+    (pair, change) for pair in ("one", "two") for change in (
+        "steady", "move", "growing", "inode", "changed_job", "zero", "lower", "terminal",
+        "pending", "expired", "extra_credit", "sidecar", "later_scan", "epoch", "stop",
+    )
+] + [("one", "single")])
+def test_adopt_a_returning_regular_counter_before_placement(tmp_path, pair, change):
+    from dataclasses import replace
+    from common import Constants
+
+    with _downloads(tmp_path) as controller:
+        active = controller._Controller__active_scanner
+        active._MultiPathActiveScanner__use_temp_file = True
+        for scanner in active._MultiPathActiveScanner__scanners.values():
+            scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+        controller._Controller__context.config.lftp.use_temp_file = True
+
+        def initial(rows):
+            active.set_active_files([(n, p, p) for p, n in rows])
+            for p, n in rows:
+                root = tmp_path / p / "stage" / (n + ".lftp")
+                root.write_bytes(b"x" * 75)
+                root.with_name(root.name + ".lftp-pget-status").write_text("size=100\n0.pos=20\n")
+            controller._Controller__active_scan_process.run_loop()
+
+        keys, command = _seed(controller, tmp_path, pair, initial=initial, single=change == "single")
+        controller._pending_completions.add(("peer", "one", "one"))
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        model = controller._Controller__model
+        builder = controller._Controller__model_builder
+        frame = command.return_value
+        entered, release = Event(), Event()
+
+        def delayed(*args, **kwargs):
+            if command.call_count == 1:
+                return _frame_with_count(frame, 40)
+            entered.set()
+            assert release.wait(5)
+            response = _frame_with_count(frame, 60)
+            if change == "changed_job":
+                return response.replace("[3]", "[8]")
+            count = {"zero": 0, "lower": 30, "terminal": 100}.get(change, 60)
+            return response.replace("got 60 of 100 (60%)", f"got {count} of 100 ({count}%)", 1)
+
+        command.side_effect = delayed
+        try:
+            with _blocked(controller, deadline=datetime.now() + timedelta(milliseconds=80)):
+                assert entered.wait(1)
+                pending = owner.status_future
+                assert [model.published_file(k).transferred_size for k in keys] == [40] * len(keys)
+        finally:
+            release.set()
+        second = pending.result(timeout=2)
+        assert owner.placement_turn_due and owner.placement_preview is None
+        assert command.call_count == 2 and second.complete and second.healthy
+        assert all(model.get_file(k).transferred_size == 20 for k in keys)
+        if change == "move":
+            source = tmp_path / "one" / "remote" / "peer"
+            stage = tmp_path / "one" / "stage" / "peer"
+            final = tmp_path / "one" / "final" / "peer"
+            shutil.copytree(source, stage)
+            controller._Controller__local_scan_process.prioritize_scan("one")
+            controller._Controller__local_scan_process.run_loop()
+        if change in ("growing", "inode", "sidecar", "later_scan"):
+            root = tmp_path / "one" / "stage" / "other.bin.lftp"
+            if change == "inode":
+                alternate = root.with_suffix(".new")
+                alternate.write_bytes(root.read_bytes())
+                alternate.replace(root)
+            amount = {"growing": 50, "later_scan": 65, "sidecar": 0}.get(change, 20)
+            root.with_name(root.name + ".lftp-pget-status").write_text(f"size=100\n0.pos={amount}\n")
+            controller._Controller__active_scan_process.run_loop()
+        if change == "pending":
+            controller._pending_completions.add(("other.bin", "one", "one"))
+        elif change == "stop":
+            controller._Controller__persist.stopped_file_names.add(keys[0])
+        elif change == "epoch":
+            controller.transfer_lifecycle.epochs[keys[0]] += 1
+        elif change == "expired":
+            witnesses = controller._Controller__updater._checkpoint_ownership._committed
+            witnesses[keys[0]] = replace(witnesses[keys[0]], expiry=datetime.min)
+        elif change == "extra_credit":
+            project = builder.build_read_only_lftp_root_counter_overlays
+
+            def altered(*args, **kwargs):
+                result = project(*args, **kwargs)
+                if result and keys[0] in result:
+                    result[keys[0]] = replace(result[keys[0]], transferred_size=75)
+                return result
+
+            builder.build_read_only_lftp_root_counter_overlays = altered
+        listeners = [_Subscriber(model, k) for k in keys]
+        for listener in listeners:
+            model.add_listener(listener)
+        stream = _stream(controller, pair)
+        advancing = change in ("steady", "move", "single", "growing")
+        with _blocked(controller) as turn:
+            assert not turn.done() and state.adopted.statuses is second.statuses
+            assert state.latest is state.adopted and owner.status_future is None
+            assert command.call_count == 2
+            assert model.published_file(keys[0]).transferred_size == (60 if advancing else 40)
+            if change != "stop":
+                assert model.published_file(keys[-1]).transferred_size == 60
+                assert controller.get_model_root_updates(pair, [keys[-1]])["records"][0]["transferred_size"] == 60
+                assert controller._completion_custody().census_current()
+                event = json.loads(next(stream).split("data: ", 1)[1])
+                assert any(row["file_id"] == keys[-1] and row["transferred_size"] == 60 for row in event["records"])
+            if change == "move":
+                assert not final.exists()
+        stream.close()
+        if change == "move":
+            # Private copy completion may be delivered on a later turn.
+            command.side_effect = None
+            command.return_value = _frame_with_count(frame, 60)
+            _drive(controller, lambda: final.exists() and not stage.exists())
+            assert not stage.exists() and (final / "payload.bin").read_bytes() == (source / "payload.bin").read_bytes()
+        if advancing:
+            assert all(model.published_file(k).transferred_size == 60 for k in keys)
+            for listener in listeners:
+                assert listener.records and all(value == 60 for _, value in listener.records)
+        if change == "zero":
+            assert model.published_file(keys[0]).transferred_size == 0

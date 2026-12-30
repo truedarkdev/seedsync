@@ -195,6 +195,22 @@ class ProgressPublication:
         raw = {row.file_id: counters.raw[row.file_id] for row in selected}
         return CounterPoll(True, selected, raw, len(selected), counters.malformed)
 
+    def _ahead_of_base(self, builder: ModelBuilder, row: TransferStatus, previous: TransferStatus,
+                       shown: ModelFile, job: JobIdentity | None, continues) -> bool:
+        """A read-only preview advanced the display, not the structural receipt."""
+        key = row.file_id
+        overlay = self._model.active_progress_overlay(key)
+        amount = row.total_transfer_state.size_local
+        if (job != (row.id, row.type.value) or overlay is None or not shown.is_stoppable
+                or type(amount) is not int or type(shown.transferred_size) is not int
+                or not overlay.transferred_size == shown.transferred_size < amount
+                or not self._model.matching_active_progress_overlays({key: (overlay, job)}, self._authority.root_epoch)
+                or not continues(row, True)):
+            return False
+        base = self._model.get_file(key)
+        return (type(base.transferred_size) is int and base.transferred_size < shown.transferred_size
+                and builder.continuing_regular_counter(row, previous, base))
+
     def publish_rebuilding_files(self, builder: ModelBuilder, rows: Sequence[TransferStatus],
                                  continues: Callable[[TransferStatus, bool], bool]) -> None:
         """Publish the new counters only. The already selected full render still runs."""
@@ -222,7 +238,8 @@ class ProgressPublication:
                 continue
             prior, job = self._model.published_file_with_job_identity(key)
             if (prior is not None and (job is None or job == (row.id, row.type.value))
-                    and builder.continuing_regular_counter(row, previous[key][0], prior)):
+                    and (builder.continuing_regular_counter(row, previous[key][0], prior)
+                         or self._ahead_of_base(builder, row, previous[key][0], prior, job, continues))):
                 if prior.is_stoppable:
                     selected.append(row)
                 elif job is None and builder.can_publish_during_rebuild(key):
