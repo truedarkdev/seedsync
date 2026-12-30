@@ -5,16 +5,26 @@ from __future__ import annotations
 import os
 from collections.abc import Collection
 from contextlib import suppress
+from typing import TYPE_CHECKING
 
 from .scanner_process import ScannerProcess, bind_force_scan, force_scan_with_caller
 
 
-def prefer_moved_root(local: object, pair: str, root: str) -> None:
-    """Visit this root first without changing the coverage or timing of the next scan."""
+if TYPE_CHECKING:
+    from .progressive import _ProgressiveScanAccumulator
+
+
+def prefer_moved_root(local: object, pair: str, root: str,
+                      scans: _ProgressiveScanAccumulator, root_token: int | None) -> None:
+    """Prioritize the next visit and flag a committed move for the current placement scan."""
     if type(local) is ScannerProcess:
         # A scheduling hint must never invalidate a successful publication.
         with suppress(Exception):
             local.prefer_roots(pair, frozenset((root,)))
+            if root_token is not None and scans.session_token:
+                move = scans.committed_root_move(pair, root, root_token)
+                if move is not None:
+                    local.committed_move(pair, root, scans.session_token, move[0])
 
 
 def scan_retired_roots(local: object, retired: Collection[tuple[str, str | None, str | None]]) -> None:

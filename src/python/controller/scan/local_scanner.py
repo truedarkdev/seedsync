@@ -613,6 +613,11 @@ class LocalScanner(IScanner):
                 regular_witness = None
                 if root_name in staging_names and root_name not in root_names and \
                         self.__staging_scanner is not None and self.__staging_path is not None:
+                    # Leave the old Stage-only entry to the queued replacement
+                    # before starting its read. Preserve gaps already observed.
+                    if (selected is None and self.__schedule is not None and self.__path_pair_id
+                            and not self.__scanner.scan_had_errors and not self.__staging_scanner.scan_had_errors):
+                        self.__schedule.check_staging_visit(self.__path_pair_id, root_name)
                     try:
                         witness = os.lstat(os.path.join(self.__staging_path, root_name))
                         reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)

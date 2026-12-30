@@ -32,7 +32,7 @@ from system import SystemFile
 from .contract import IScanner, ScannerError as ScannerError, ScannerResult, ScanProgressCallback as ScanProgressCallback
 from .execution import execute_scan
 from .directory_readers import DirectoryReaders
-from .schedule import SCAN_CALLERS, ScanSchedule, StartupOrder
+from .schedule import SCAN_CALLERS, ScanSchedule, StartupOrder, SupersededPlacement
 from .producer_trace import (
     BreadcrumbEmitter as _BreadcrumbEmitter, build_root_shape_details, record_root_shape_breadcrumb,
     record_scan_breadcrumb as _record_scan_breadcrumb, scanner_side as _scanner_side,
@@ -828,11 +828,15 @@ class ScannerProcess:
             self.__published_probes = (generation, proofs)
 
         publish = self.__publish_result
+        placement_schedule = None
         if (self.source in (None, "local") and scan_target_path_pair_ids and len(scan_target_path_pair_ids) == 1
                 and self.__scan_target_queue is not None):
             pair, = scan_target_path_pair_ids
             schedule = self.__scan_target_queue
             caller = schedule.admitted_caller(pair)
+            if caller == "final_move":
+                placement_schedule = schedule
+                schedule.track_placement_scan((pair, generation))
             if caller in ("transfer_retirement", "failed_completion_move", "manual_move_retry", "final_move"):
                 def publish_progress(result: ScannerResult) -> None:
                     # A selected retirement can overtake an already running
@@ -855,7 +859,7 @@ class ScannerProcess:
                 generation=generation, session_token=self.__session_token, breadcrumb_trace=self.__breadcrumb_trace,
                 flow_id=flow_id,
             )
-        except _SupersededRetirementScan:
+        except (_SupersededRetirementScan, SupersededPlacement):
             # Aggregation normally drains these even on failure. The inline
             # scanner is reused and its next scan may cover a different pair.
             self.__scanner.pop_managed_extract_file_ids()
@@ -866,6 +870,8 @@ class ScannerProcess:
         finally:
             if isinstance(self.__scanner, _ActiveProbes):
                 self.__scanner.probe_ready = None
+            if placement_schedule is not None:
+                placement_schedule.track_placement_scan(None)
             self.__inline_scan_active.clear()
             self.__inline_scan_target_path_pair_ids = None
         if result is None:
@@ -1343,6 +1349,10 @@ class ScannerProcess:
         """Set visit order without scheduling a targeted scan or waking the coordinator."""
         assert self.__scan_target_queue is not None
         self.__scan_target_queue.prefer_roots(pair, names)
+
+    def committed_move(self, pair: str, root: str, session: str, generation: int) -> None:
+        if self.__scan_target_queue is not None and session == self.__session_token:
+            self.__scan_target_queue.committed_move(pair, generation, root)
 
     def prefer_pending_folder(self, pair: str, name: str) -> None:
         schedule = self.__scan_target_queue

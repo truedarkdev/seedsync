@@ -659,7 +659,8 @@ class ModelUpdater:
         accumulator = _ensure_progressive_scan_state(self._controller, "local")
         accumulator.finish_root_invalidation(path_pair_id, root_name, token, mutated, completed_at, child_path=child_path)
         if mutated and completed_at is not None and path_pair_id:
-            prefer_moved_root(getattr(self._controller, "_Controller__local_scan_process", None), path_pair_id, root_name)
+            prefer_moved_root(getattr(self._controller, "_Controller__local_scan_process", None), path_pair_id,
+                              root_name, accumulator, token if child_path is None else None)
         # A private copy can settle directly in dispatch without a native
         # rename worker. Its exact epoch and published receipt own the same
         # scan handoff, but an uncertain mutation must never supply one.
