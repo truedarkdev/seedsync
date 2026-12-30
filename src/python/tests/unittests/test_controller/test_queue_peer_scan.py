@@ -1,0 +1,166 @@
+"""Queue must keep an unrelated, already published temporary writer's reading."""
+
+import os
+from threading import Event
+from unittest.mock import patch
+
+import pytest
+
+from common import Constants
+from controller import Controller
+from controller.render_progress import RenderProgress
+from controller.scan.contract import Traversal
+from controller.scan.coverage import TraversalGaps
+from controller.scan.progressive import _ProgressiveScanAccumulator
+from model import ModelFile
+from tests.unittests.test_controller.test_independent_download_updates import _downloads, _drive, _submit
+from tests.unittests.test_controller.test_render_progress import _blocked, _stage_backed_jobs, _Subscriber
+from tests.unittests.test_controller.test_scan.test_inventory import root, sample
+from tests.unittests.test_controller.test_scan.test_partial_coverage import _denied, _during_local_scan
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX traversal")
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("change", ["steady", "restart", "replacement", "reset"])
+def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
+    final = tmp_path / "one" / "final"
+    with _downloads(tmp_path) as controller, _denied(final / "unrelated"):
+        local = controller._Controller__local_scan_process
+        for scanner in local._ScannerProcess__scanner._MultiPathLocalScanner__scanners:
+            scanner._LocalScanner__use_temp_file = True
+            for source in (scanner._LocalScanner__scanner, scanner._LocalScanner__staging_scanner):
+                source.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+        (final / "a-hold").mkdir()
+        local.run_loop()
+        controller.runtime_turn.run()
+        keys, command = _stage_backed_jobs(controller, tmp_path, pair, waiting=0)
+        state = controller._lftp_status
+        model = controller._Controller__model
+        owner = controller._Controller__lftp_owner
+        frame = command.return_value
+
+        def count(n):
+            return frame.replace("got 60 of 100 (60%)", f"got {n} of 100 ({n}%)")
+
+        command.return_value = count(30)
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        prior = owner.status_future.result(timeout=2)
+        consume = state.consume
+
+        def settle(*args, **kwargs):
+            result = consume(*args, **kwargs)
+            if result.fresh_healthy:
+                state.refresh_at(state.expires_at)
+            return result
+
+        with patch.object(state, "consume", settle):
+            controller.runtime_turn.run()
+        assert state.adopted.statuses is prior.statuses and command.call_count == 1
+        assert model.get_file(keys[0]).transferred_size == 30
+        scans = controller.scans
+        survey = scans.evidence().progressive.partial_inventory("one")
+        assert survey is not None
+        assert survey.observe("other.bin").state == "absent"
+
+        sent, release, ingress = Event(), Event(), Event()
+        listener = _Subscriber(model, keys[0])
+        model.add_listener(listener)
+        target = ModelFile.build_file_id("next.bin", pair)
+        observe = RenderProgress.observe
+
+        def observed(lane, poll):
+            result = observe(lane, poll)
+            state.refresh_at(state.expires_at)
+            assert ingress.wait(4)
+            return result
+
+        # Queue can supersede an in-flight read before its journal settles.
+        # Distinguish each response and require intake of the current future.
+        readings = []
+
+        def delayed(*args, **kwargs):
+            if sent.is_set() and kwargs.get("status_poll"):
+                assert release.wait(5)
+                readings.append(0 if change == "reset" else 70 + len(readings))
+                lines = count(readings[-1]).splitlines(keepends=True)
+                lines.insert(4, "\tCommands queued:\n"
+                             f"\t1. pget -c {tmp_path / pair / 'remote' / 'next.bin'} "
+                             f"-o {tmp_path / pair / 'stage'}/\n")
+                return "".join(lines)
+            return count(50)
+
+        command.side_effect = delayed
+        engine = controller._Controller__lftp
+        with _during_local_scan(local, "a-hold"), \
+                patch.object(engine, "queue", side_effect=lambda *a, **k: sent.set() or True) as terminal:
+            try:
+                with patch.object(RenderProgress, "observe", observed), _blocked(controller):
+                    assert scans.resume_blocked("one", "other.bin")
+                    assert listener.ready.wait(2)
+                    assert model.published_file(keys[0]).transferred_size == 50
+                    reason = scans.evidence().progressive.queue_peer_refresh_denial
+                    assert reason("one", "other.bin", local.session_token) is None
+                    assert reason("one", "unrelated", local.session_token) == "local_gap_overlap"
+                    assert reason("two", "other.bin", local.session_token) == "access_denied"
+                    if change == "restart":
+                        local._ScannerProcess__session_token = "replacement"
+                    elif change == "replacement":
+                        stage = tmp_path / "one" / "stage" / "other.bin.lftp"
+                        other = stage.with_suffix(".new")
+                        other.write_bytes(stage.read_bytes())
+                        other.replace(stage)
+                        controller._Controller__active_scan_process.run_loop()
+                    answer = _submit(controller, Controller.Command.Action.QUEUE, target)
+                    ingress.set()
+                    assert sent.wait(1)
+                    assert command.call_count == 2
+                terminal.assert_called_once()
+                _drive(controller, lambda: answer and owner.status_future is not None)
+                assert answer == ["ok"]
+                pending = owner.status_future
+                assert not pending.done() and state.adopted is None
+                expected = 30 if change in ("restart", "replacement") else 50
+                assert model.published_file(keys[0]).transferred_size == expected, listener.records
+                if expected == 50:
+                    assert listener.records and all(n == 50 for _, n in listener.records)
+            finally:
+                ingress.set()
+                release.set()
+            if change in ("steady", "reset"):
+                receipt = pending.result(timeout=2)
+                assert receipt.healthy and receipt.complete and len(receipt.statuses) == 3
+                peer, = [row for row in receipt.statuses if row.file_id == keys[0]]
+                assert peer.total_transfer_state.size_local == readings[-1]
+                assert command.call_count == 2 + len(readings) and len(readings) in (1, 2)
+
+                with patch.object(state, "consume", settle):
+                    controller.runtime_turn.run()
+
+                assert state.adopted.statuses is receipt.statuses and owner.status_future is None
+                assert model.published_file(keys[0]).transferred_size == readings[-1]
+
+
+@pytest.mark.parametrize("suffix", ["", ".lftp", ".lftp-pget-status", ".lftp.lftp-pget-status"])
+def test_queue_peer_denial_tracks_only_the_first_refresh_and_checks_aliases(suffix):
+    progress = _ProgressiveScanAccumulator(retain_remote_fingerprints=False)
+    denial = progress.queue_peer_refresh_denial
+    event = sample("one", 1, [], failed=True)
+    name = "blocked" + suffix
+    event.failed_local_namespace_by_pair = {"one": frozenset({name})}
+    event.recoverable_failure_path_pair_ids = event.local_access_denied_pairs = {"one"}
+    gaps = TraversalGaps(staging=frozenset({(name,)}))
+    event.partial = {"one": Traversal(gaps, [], frozenset({name}))}
+    progress.apply([event], {"one"})
+    assert progress.partial_inventory("one") is not None
+    assert denial("one", "peer", "run") == "access_denied"
+    progress.apply([sample("one", 2, [], complete=False)], {"one"})
+    assert denial("one", "blocked", "run") == "local_gap_overlap"
+    assert denial("one", "peer", "run") is None
+    assert denial("one", "peer", "old") == "access_denied"
+    assert progress.access_denied("one", "peer")
+    progress.apply([sample("one", 2, [root("one", 12, "peer")], complete=False)], {"one"})
+    assert denial("one", "peer", "run") == "access_denied"
+    assert denial("one", "other", "run") is None
+    progress.apply([sample("one", 3, [], complete=False)], {"one"})
+    assert denial("one", "other", "run") == "access_denied"

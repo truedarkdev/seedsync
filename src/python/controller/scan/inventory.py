@@ -11,7 +11,7 @@ from system import SystemFile
 
 from .authority import PairId, ScanSide, bounded_generation
 from .contract import ScannerResult
-from .coverage import PartialInventory
+from .coverage import PartialInventory, _Gaps
 
 
 RootKey = tuple[PairId, str]
@@ -33,6 +33,7 @@ class Generation:
     partial: PartialInventory | None = None
     refreshes: dict[str, DirectoryRefresh] = field(default_factory=dict)
     vanished_stage: str | None = None
+    previous_gaps: _Gaps | None = None
 
 
 @dataclass(slots=True)
@@ -55,7 +56,10 @@ class SourceFacts:
         self.regular.clear()
         self.authority.clear()
         # Working roots are an overlay. A new generation need not copy every standing root.
-        self.scan = Generation(generation, {})
+        previous = self.scan.partial if self.scan is not None else None
+        # Carry only the localized exclusion index through one Local refresh.
+        gaps = previous.gaps if previous is not None and previous.side == "local" else None
+        self.scan = Generation(generation, {}, previous_gaps=gaps)
         return self.scan
 
     def fail(self) -> None:

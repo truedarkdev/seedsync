@@ -2017,6 +2017,21 @@ class _ProgressiveScanAccumulator:
     def access_denied(self, pair_id: PairId, path: str) -> bool:
         return pair_id in self.__local_denial_generations or self._incomplete_root(pair_id, path)
 
+    def queue_peer_refresh_denial(self, pair: PairId, name: str, session: str) -> str | None:
+        """Only classify an existing counter. Never supply coverage or authorize a resume."""
+        source = self._source(pair)
+        scan = source.scan
+        if (self.side != "local" or not session or session != self.__session_token
+                or scan is None or scan.failed or source.coverage != "partial"
+                or self.__local_denial_generations.get(pair) != scan.generation - 1
+                or scan.previous_gaps is None or source.last_partial is None):
+            return "access_denied"
+        if scan.previous_gaps.overlaps((name,)) or self._incomplete_root(pair, name):
+            return "local_gap_overlap"
+        if name in source.last_partial or name in source.authority or name in scan.files:
+            return "access_denied"
+        return None
+
     def failure_pending(self, pair_id: PairId, path: str) -> bool:
         return self._source(pair_id).failure_pending or self._incomplete_root(pair_id, path)
 

@@ -257,7 +257,13 @@ class CheckpointOwnership:
         if not controller.scans.remote_covered(peer):
             return "remote_unknown"
         if controller.scans.resume_blocked(peer.path_pair_id, peer.full_path):
-            return "access_denied"
+            evidence = controller.scans.evidence()
+            if evidence.local_scan is None or evidence.progressive is None:
+                return "access_denied"
+            denial = evidence.progressive.queue_peer_refresh_denial(
+                peer.path_pair_id, peer.full_path, evidence.local_scan.session_token)
+            if denial is not None:
+                return denial
         if controller.scans.awaiting_local_scan(peer):
             return "move_invalidation"
         stage = builder.get_active_source_root(key)
