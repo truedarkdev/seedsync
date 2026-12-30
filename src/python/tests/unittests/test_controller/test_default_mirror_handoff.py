@@ -6,7 +6,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import Event
 from unittest.mock import MagicMock, patch
 
@@ -102,8 +102,10 @@ def _default_mirror_controller(tmp_path, trace=None, *, diagnostics=None):
             assert "callback_ns" in timing
         # A long render must not submit another read of this scripted response.
         # Keep the actual worker, receipt expiry and adoption checks in effect.
+        # The private render can pass this interval to a native timed wait.
         assert runtime.status_future is future
-        with patch("controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.max):
+        with patch("controller.lftp_status_intake.accepted_status_poll_deadline",
+                   return_value=datetime.now() + timedelta(minutes=1)):
             owner.process()
         assert runtime.status_future is None and census.call_count == requests + 1
         assert owner._lftp_status.adopted.statuses is result.statuses
@@ -180,7 +182,8 @@ def test_overdue_render_submits_and_adopts_one_distinct_peer_poll(tmp_path):
         successor = runtime.status_future
         assert successor is not original
         fresh = _completed_poll(successor, second)
-        with patch("controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.max):
+        with patch("controller.lftp_status_intake.accepted_status_poll_deadline",
+                   return_value=datetime.now() + timedelta(minutes=1)):
             owner.process()
         assert state.adopted.statuses is fresh.statuses
         assert runtime.status_future is None and census.call_count == requests + 2

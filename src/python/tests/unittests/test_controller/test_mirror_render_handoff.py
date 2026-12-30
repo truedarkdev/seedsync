@@ -6,7 +6,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from threading import Event
+from threading import Event, TIMEOUT_MAX
 from unittest.mock import patch
 
 import pytest
@@ -153,7 +153,28 @@ def _exercise(tmp_path, event):
             with patch.object(local, "run_loop", local._ScannerProcess__run_inline_scan), \
                     _during_local_scan(local, "z-held"), patch.object(CandidateDiff, "_mirror_preview", observe):
                 builder.request_rebuild()
-                poll([regular(2, 60), regular(3, 8)])
+                if event == "late_active_newer":
+                    # Exercise the actual timed wait even when a private
+                    # render would normally finish before the owner yields.
+                    release = Event()
+                    build, wait = ModelBuilder.build_model, owner.wait_for_process_wake
+                    waits = []
+
+                    def held(private, **kwargs):
+                        assert private is not builder and release.wait(2)
+                        return build(private, **kwargs)
+
+                    def wake(observed, timeout):
+                        waits.append(timeout)
+                        release.set()
+                        return wait(observed, timeout)
+
+                    with patch.object(ModelBuilder, "build_model", held), \
+                            patch.object(owner, "wait_for_process_wake", wake):
+                        poll([regular(2, 60), regular(3, 8)])
+                    assert waits and all(0 < timeout <= TIMEOUT_MAX for timeout in waits)
+                else:
+                    poll([regular(2, 60), regular(3, 8)])
                 row = _record(owner, key)
                 assert observations == [(True, True, True, True)]
                 assert _record(owner, peer.file_id)["transferred_size"] == 60
