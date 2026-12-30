@@ -65,7 +65,7 @@ from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .transfer_progress_publication import (
     ProgressAuthority, ProgressPoll, ProgressPublication, healthy_mirror_sources,
 )
-from .peer_observation import observe_cached_build, observe_deferred_rebuild, observe_native_poll
+from .peer_observation import observe_cached_build, observe_deferred_rebuild, observe_native_poll, observe_stage_display
 from . import render_costs
 from .transfer_poll import PollMembership, PollScope, QueueProjection, RunningOwners, idle_completions
 from .extract.observations import ExtractionBatch, trace_results
@@ -145,7 +145,7 @@ from .transfer_update import AuxiliaryResults, PollObservations, PollTraceInputs
 from .scan_observation import record_scan_result_attribution
 from .source_update import adopt_sources
 from .render_choice import RebuildEvidence, select_render
-from .render_progress import RenderProgress, RenderSuperseded
+from .render_progress import RenderProgress, RenderSuperseded, measured_handoff_peer
 from .queue_render import QueuePollReady
 
 from .render_choice import RenderChoice
@@ -2333,6 +2333,19 @@ class ModelUpdater:
                 lock.release()
         return self._checkpoint_ownership.continues(scope, row, require_current_scan, initial=initial)
 
+    def _handoff_counter(self, row, receipt) -> bool:
+        controller = self._controller
+        if not measured_handoff_peer(controller, receipt, row):
+            return False
+        confirmed = self._checkpoint_ownership.corroborated_counter(
+            _checkpoint_scope(controller, read_generation=False), row,
+            controller._Controller__model_builder, controller._Controller__active_scan_process,
+        )
+        if confirmed is None:
+            with suppress(Exception):
+                observe_stage_display(controller, receipt, "peer_active_pending", receipt.staged_display[0].writer.key)
+        return confirmed is True
+
     def _update_once_impl(self, stage_timer: StageTimer, child_trace: ChildTrace, *, resumed=None) -> bool:
         controller = self._controller
         model_builder = controller._Controller__model_builder
@@ -2388,7 +2401,7 @@ class ModelUpdater:
                     and getattr(getattr(controller, "_path_pair_refresh", None), "requested", None) is False):
                 transfer.progress.publish_rebuilding_files(
                     model_builder, transfer.rows.consumed,
-                    self._continues_regular_counter, controller,
+                    self._continues_regular_counter, controller, self._handoff_counter,
                 )
             timing = None
             with suppress(Exception):

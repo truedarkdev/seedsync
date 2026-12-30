@@ -263,7 +263,7 @@ class ProgressPublication:
         return CounterPoll(True, selected, raw, len(selected), counters.malformed)
 
     def _ahead_of_base(self, builder: ModelBuilder, row: TransferStatus, previous: TransferStatus,
-                       shown: ModelFile, job: JobIdentity | None, continues) -> bool:
+                       shown: ModelFile, job: JobIdentity | None, current) -> bool:
         """A read-only preview advanced the display, not the structural receipt."""
         key = row.file_id
         overlay = self._model.active_progress_overlay(key)
@@ -272,14 +272,14 @@ class ProgressPublication:
                 or type(amount) is not int or type(shown.transferred_size) is not int
                 or not overlay.transferred_size == shown.transferred_size < amount
                 or not self._model.matching_active_progress_overlays({key: (overlay, job)}, self._authority.root_epoch)
-                or not continues(row, True)):
+                or not current(row)):
             return False
         base = self._model.get_file(key)
         return (type(base.transferred_size) is int and base.transferred_size < shown.transferred_size
                 and builder.continuing_regular_counter(row, previous, base))
 
     def publish_rebuilding_files(self, builder: ModelBuilder, rows: Sequence[TransferStatus],
-                                 continues: Callable[[TransferStatus, bool], bool], controller) -> None:
+                                 continues: Callable[[TransferStatus, bool], bool], controller, handoff_counter) -> None:
         """Publish the new counters only. The already selected full render still runs."""
         poll = self._poll
         if (self.direct.outcome != "poll_gate" or not poll.intake.fresh_healthy or not rows
@@ -309,6 +309,16 @@ class ProgressPublication:
         selected = []
         initial = []
         scanned = set()
+        corroborated = set()
+
+        def current(row):
+            if continues(row, True):
+                return True
+            if waiting is None and receipt.staged_display and handoff_counter(row, receipt):
+                corroborated.add(row.file_id)
+                return True
+            return False
+
         for row in rows:
             key = row.file_id
             if (row.type is not TransferKind.SEGMENTED or self.statuses.get(key) is not row
@@ -322,7 +332,7 @@ class ProgressPublication:
                 continue
             if (prior is not None and (job is None or job == (row.id, row.type.value))
                     and (builder.continuing_regular_counter(row, previous[key][0], prior)
-                         or self._ahead_of_base(builder, row, previous[key][0], prior, job, continues))):
+                         or self._ahead_of_base(builder, row, previous[key][0], prior, job, current))):
                 if prior.is_stoppable:
                     selected.append(row)
                     if from_scan:
@@ -333,13 +343,15 @@ class ProgressPublication:
             raw = {row.file_id: poll.raw[row.file_id] for row in selected}
 
             def confirm(key):
+                if key in corroborated:
+                    return key not in self._pending and handoff_counter(self.statuses[key], receipt)
                 return key not in self._pending and continues(self.statuses[key], waiting is not None or key in scanned)
 
             self.direct.publish(self._model, builder, CounterPoll(True, selected, raw, len(selected), set()),
                                 known=self._contains, stopped=self._authority.stopped,
                                 current=lambda: self._current() and (waiting is None or waiting.current()),
                                 lifecycle=self._authority.root_epoch, before_rebuild=True,
-                                confirm_peer=confirm if waiting is not None or scanned else None)
+                                confirm_peer=confirm if waiting is not None or scanned or corroborated else None)
         if not self.direct.accepted or not self.direct.published:
             return
         # A non-stoppable file cannot own an active overlay. Render just

@@ -220,6 +220,27 @@ class CheckpointOwnership:
         return (previous is not None and previous.active_identity != ()
                 and previous.active_identity == self._active_identity(builder, key))
 
+    def corroborated_counter(self, scope: CheckpointScope, row: TransferStatus, builder, scanner) -> bool | None:
+        """Confirm the measurement without increasing it. None means Active has not returned yet."""
+        key, raw = row.file_id, row.total_transfer_state
+        if (self._session != scope.session or self._generation <= 0 or key not in scope.accepted()
+                or not self.same_queue_stage(builder, key) or not self.continues(scope, row)
+                or builder.get_local_source_root(key) is not None):
+            return False
+        prior = builder.get_active_source_root(key)
+        if active_counter(prior) is None:
+            return False
+        current, pending = scanner.unread_active_leaf(row.path_pair_id, row.name, self._session, self._generation + 1)
+        if pending:
+            return None
+        # Active marks staging at adoption. Only inspect the queued input.
+        return (current is not None and current.active_stat_witness == prior.active_stat_witness
+                and not (current.name_lossy or current.scan_incomplete or current.has_staging_collision)
+                and current.status_sidecar_ready and type(current.size) is int
+                and current.status_sidecar_coverage == (current.size, raw.size_remote)
+                and type(raw.size_local) is int and type(raw.size_remote) is int
+                and prior.size <= raw.size_local <= current.size < raw.size_remote)
+
     def queue_peer_denial(self, scope: CheckpointScope, peer: ModelFile, controller, builder) -> str | None:
         """A newer scan admission alone cannot contradict an existing measurement."""
         key = peer.file_id

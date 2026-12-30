@@ -1056,6 +1056,32 @@ class ScannerProcess:
         finally:
             results.mutex.release()
 
+    def unread_active_leaf(
+            self, pair: str, name: str, session: str, generation: int,
+    ) -> tuple[SystemFile | None, bool]:
+        """Return a leaf and whether the expected generation still lacks a result."""
+        if not self.__scan_admission_lock.acquire(blocking=False):
+            return None, False
+        try:
+            if (self.__session_token != session or self.__scan_generation != generation
+                    or self.__terminate_event.is_set()):
+                return None, False
+            events = self._unread_results()
+        finally:
+            self.__scan_admission_lock.release()
+        if not events or len(events) != 1:
+            return None, events == ()
+        result = events[0]
+        if (not isinstance(result, ScannerResult) or result.producer != "active"
+                or result.failed or not result.is_scan_final or result.unknown_path_pair_ids
+                or result.generation != generation or result.session_token != session
+                or result.malformed_status_only_file_ids or len(result.files) > 128):
+            return None, False
+        matches = [f for f in result.files if f.path_pair_id == pair and f.name == name]
+        if len(matches) != 1 or matches[0].is_dir or generation != self.__scan_generation:
+            return None, False
+        return matches[0], False
+
     def published_active_directory(
             self, pair: str, name: str, retired_at: datetime, local: "ScannerProcess",
     ) -> SystemFile | None:

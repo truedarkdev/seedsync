@@ -21,7 +21,7 @@ from .automatic_placement import regular_authority
 from .lftp_operation_owner import LftpOperationOwner
 from .lftp_status_intake import _ACTIVE_POLL_INTERVAL, positive_running_mirror_identity
 from .model_builder import ModelBuilder
-from .omitted_stage import confirm_peer, has_unpublished_stage, recheck_peer
+from .omitted_stage import _Stage, _session, confirm_peer, has_unpublished_stage, recheck_peer
 from .pending_completion import PendingCompletionSnapshot
 from .pending_completion_floor import regular_job_identity
 from .pending_folder import MirrorRetirement
@@ -131,6 +131,38 @@ def _disjoint_placements(controller, rows):
                 or any(configured_transfers_overlap(route, peer) for peer in retiring)):
             return None
     return _Placements(snapshot, tuple(records), tuple(mirrors))
+
+
+def measured_handoff_peer(controller, receipt, row) -> bool:
+    """Only a continuing writer beside one independently verified retirement."""
+    state = controller._lftp_status
+    if (len(receipt.statuses) != 1 or receipt.statuses[0] is not row
+            or len(receipt.staged_display) != 1 or receipt.stage_recheck is not None
+            or state.latest is not receipt or state.origin(controller._Controller__progress_publication_epoch) is not receipt
+            or state.retry_active or state.healthy_lease != (state.expires_at, receipt.epoch)
+            or controller._Controller__pending_queues or controller._path_pair_refresh.requested
+            or controller._transfer_settings.pending() or queue_busy(controller._Controller__command_queue)):
+        return False
+    stage, = receipt.staged_display
+    if not isinstance(stage, _Stage):
+        return False
+    writer = stage.writer
+    try:
+        if writer.session != _session(controller._Controller__lftp):
+            return False
+    except Exception:
+        return False
+    if (writer.job == row.id or writer.pair != row.path_pair_id
+            or stage.slots != {(row.id, row.name, True)}
+            or writer.scan_session != controller._Controller__active_scan_process.session_token):
+        return False
+    pending = controller._pending_completions
+    record = pending.regular.record(writer.key)
+    if (record is None or record.job != (writer.job, TransferKind.SEGMENTED.value)
+            or regular_authority(controller, pending).binding(writer.key, writer.pair) != writer.binding):
+        return False
+    placements = _disjoint_placements(controller, receipt.statuses)
+    return placements is not None and placements.current(controller)
 
 
 class RenderProgress:
