@@ -21,7 +21,7 @@ from .automatic_placement import regular_authority
 from .lftp_operation_owner import LftpOperationOwner
 from .lftp_status_intake import _ACTIVE_POLL_INTERVAL, positive_running_mirror_identity
 from .model_builder import ModelBuilder
-from .omitted_stage import has_unpublished_stage
+from .omitted_stage import confirm_peer, has_unpublished_stage, recheck_peer
 from .pending_completion import PendingCompletionSnapshot
 from .pending_completion_floor import regular_job_identity
 from .pending_folder import MirrorRetirement
@@ -397,7 +397,7 @@ class RenderProgress:
         # The controller still owns the original deadline after publication.
         source = transfer.rows.intake.source
         handing_off = source == "fresh_healthy" and (
-            has_unpublished_stage(receipt, self.model)
+            has_unpublished_stage(receipt, self.model) or receipt.stage_recheck is not None
             or controller._pending_completions.folders.awaiting_preview(
                 transfer.evictions, controller._Controller__pending_completion_progress,
             )
@@ -548,7 +548,7 @@ class RenderProgress:
         if result.exits or not result.positive:
             self.trace.record("observe", "owner_exit" if result.exits else "not_positive")
             return False
-        if result.staged_display:
+        if result.staged_display or result.stage_recheck is not None:
             self.trace.record("observe", "stage_observation")
             return False
         if (len(result.statuses) != len(result.rows)
@@ -776,18 +776,21 @@ class RenderProgress:
     def build(self, timing, kwargs):
         controller = self.controller
         private = self.builder.fork_render()
+        check = self.receipt.stage_recheck if self.transfer.rows.intake.fresh_healthy else None
+        backend = controller._Controller__lftp
 
         def run():
             with render_observations(delivery=controller.runtime_turn.render_delivery,
                                      diagnostics=controller._Controller__context.performance_diagnostics), \
                     render_costs.measure(timing):
-                return private.build_model(**kwargs)
+                candidate = private.build_model(**kwargs)
+                return candidate, check is not None and recheck_peer(backend, check)
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="SeedSyncRender") as pool:
             future = pool.submit(run)
             future.add_done_callback(lambda _: controller.wake_process())
             superseded = self.serve(future)
-            model = future.result()
+            model, verified = future.result()
         if (superseded or controller._Controller__lftp_owner is not self.owner
                 or controller._Controller__model_builder is not self.builder
                 or controller._Controller__model is not self.model
@@ -795,4 +798,6 @@ class RenderProgress:
                 or self.builder.pending_invalidation_token_ids() != self.tokens):
             raise RenderSuperseded()
         self.builder.adopt_render(private)
+        if check is not None and self.current() and self.owner.status.latest is self.receipt:
+            confirm_peer(controller, self.receipt, verified)
         return model

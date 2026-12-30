@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from concurrent.futures import Future
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import os
 from os import scandir
@@ -40,6 +41,7 @@ class _Writer:
     session: tuple[int, int, int]
     scan_session: str
     named: tuple | None = None
+    queued: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -48,6 +50,15 @@ class _Stage:
     leaf: SystemFile
     observed_ns: int
     slots: frozenset[tuple[int, str, bool]]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _PeerCheck:
+    """Closed Stage, but not a display proof until the new writer is verified."""
+    stage: _Stage
+    expected: tuple[int, int] | None
+    reason: str
+    confirmed: Future = field(default_factory=Future)
 
 
 def _session(backend):
@@ -62,7 +73,7 @@ def _temporary_inode(path: str) -> tuple[int, int]:
     return leaf.st_dev, leaf.st_ino
 
 
-def _writer_refusal(process, inode: tuple, required: tuple[str, ...] = ()) -> str | None:
+def _writer_refusal(process, inode: tuple, required: tuple[str, ...] = (), *, observed=None) -> str | None:
     """Inspect only this child. A partial descriptor pass cannot prove closure."""
     if not sys.platform.startswith("linux") or process.isalive() is not True:
         return "descriptors_unknown"
@@ -85,6 +96,8 @@ def _writer_refusal(process, inode: tuple, required: tuple[str, ...] = ()) -> st
         expected = {path: _temporary_inode(path) for path in required}
     except FileNotFoundError:
         return "peer_missing"
+    if observed is not None:
+        observed.update(expected)
     writable = set()
     before = descriptors()
     if not before:
@@ -125,8 +138,15 @@ def _running_slots(writer: _Writer, rows, *, complete: bool) -> frozenset[tuple[
         targets.add(row.file_id)
         if row.state is TransferStatus.State.RUNNING:
             if (row.type is not TransferKind.SEGMENTED or type(row.id) is not int or row.id <= 0
-                    or row.id in jobs or row.id == writer.job):
+                    or row.id in jobs):
                 return None
+            # LFTP can recycle a numeric job ID as a queued file starts.
+            # Only a complete census can distinguish that from an omission.
+            if row.id == writer.job:
+                root = writer.binding.staging_root
+                if (not complete or row.file_id not in writer.queued or not root or not row.local_path
+                        or row.local_path.rstrip("/") not in (root.rstrip("/"), os.path.join(root, row.name))):
+                    return None
             size = row.total_transfer_state.size_local
             if size is not None and (type(size) is not int or size < 0):
                 return None
@@ -150,10 +170,14 @@ def _matches_stage(backend: Lftp, source: SourceVersion, leaf: SystemFile) -> bo
     return staged == source._replace(modified=second)
 
 
-def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | str | None:
+def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | _PeerCheck | str | None:
     slots = _running_slots(writer, rows, complete=complete)
     if slots is None:
         return None if any(row.file_id == writer.key for row in rows) else "slots_unverified"
+    return _check_stage(backend, writer, slots)
+
+
+def _check_stage(backend, writer, slots, *, retry=None):
     if _session(backend) != writer.session:
         return "session_changed"
     epoch, generation, final, stage = writer.binding
@@ -165,18 +189,57 @@ def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | str | N
         return "stage_unverified"
     leaf = proof["root"]
     required = tuple(os.path.join(stage, name + Constants.LFTP_TEMP_FILE_SUFFIX)
-                     for _, name, measured in slots if not measured)
+                     for job, name, measured in slots if not measured or job == writer.job)
     if not _matches_stage(backend, writer.source, leaf):
         return "source_changed"
-    refusal = _writer_refusal(backend.writer_session()[0], writer.inode, required)
-    if refusal is not None:
+    observed = {}
+    process = backend.writer_session()[0]
+    refusal = _writer_refusal(process, writer.inode, required, observed=observed)
+    if (refusal in ("peer_missing", "peer_not_writable") and retry is None and len(required) == 1
+            and any(job == writer.job for job, _, _ in slots)):
+        # A missing peer short-circuits the initial descriptor walk. Still
+        # require closure of the exact retiring writer on this first pass.
+        if refusal == "peer_missing" and (blocked := _writer_refusal(process, writer.inode)):
+            return blocked
+    elif refusal is not None:
         return refusal
+    if retry is not None and retry.expected is not None and observed.get(required[0]) != retry.expected:
+        return "peer_changed"
     end = os.lstat(os.path.join(stage, writer.name))
     identity = (end.st_dev, end.st_ino, end.st_mode, end.st_size, end.st_mtime_ns, end.st_ctime_ns)
     if (end.st_nlink != 1 or identity != proof["source_identity"] or _session(backend) != writer.session
             or writer.named is not None and writer.named != identity):
         return "stage_changed"
-    return _Stage(replace(writer, named=identity), leaf, observed_ns, slots)
+    checked = _Stage(replace(writer, named=identity), leaf, observed_ns, slots)
+    if refusal:
+        return _PeerCheck(checked, observed.get(required[0]), refusal)
+    return checked
+
+
+def recheck_peer(backend, check):
+    """One read-only pass from the private render worker. No PTY commands."""
+    try:
+        stage = check.stage
+        return isinstance(_check_stage(backend, stage.writer, stage.slots, retry=check), _Stage)
+    except Exception:
+        return False
+
+
+def confirm_peer(controller, receipt, verified):
+    """Only the controller can release the original closed-file observation."""
+    check = receipt.stage_recheck
+    if isinstance(check, _PeerCheck) and not check.confirmed.done():
+        check.confirmed.set_result(verified)
+        with suppress(Exception):
+            observe_stage_display(controller, receipt, "peer_verified" if verified else "peer_unverified",
+                                  check.stage.writer.key)
+
+
+def _confirmed(receipt):
+    check = receipt.stage_recheck
+    if isinstance(check, _PeerCheck) and check.confirmed.done() and check.confirmed.result():
+        return (*receipt.staged_display, check.stage)
+    return receipt.staged_display
 
 
 def _published_probe_matches(controller, writer: _Writer, state, epoch: int) -> bool:
@@ -260,8 +323,11 @@ def _capture(controller, epoch, event):
         return skip("invalid_slots")
     pending = controller._pending_completions
     builder = controller._Controller__model_builder
+    queued = frozenset(row.file_id for row in receipt.statuses
+                       if row.state is TransferStatus.State.QUEUED and row.type is TransferKind.SEGMENTED
+                       and row.path_pair_id) if receipt.complete else frozenset()
     prior = {}
-    for item in receipt.staged_display:
+    for item in _confirmed(receipt):
         writer = item.writer
         if writer.session != session:
             note(writer.key, "session_changed")
@@ -337,7 +403,8 @@ def _capture(controller, epoch, event):
             note(key, "default_mismatch")
             continue
         prior[key] = _Writer(key, pair, status.name, status.id, binding, SourceVersion.of(remote),
-                             custody[0][1], session, controller._Controller__active_scan_process.session_token)
+                             custody[0][1], session, controller._Controller__active_scan_process.session_token,
+                             queued=queued)
         note(key, "captured")
     if not prior:
         return skip("no_candidate")
@@ -373,6 +440,7 @@ def bind_stage_observation(controller, poll, epoch):
                     event["stage_worker"] = "unhealthy" if not result.healthy else "incomplete_empty"
             return result
         checked = []
+        recheck = None
         attempted = False
         for writer in writers:
             try:
@@ -381,6 +449,10 @@ def bind_stage_observation(controller, poll, epoch):
                 observation = "probe_unavailable"
             if isinstance(observation, _Stage):
                 checked.append(observation)
+            elif isinstance(observation, _PeerCheck):
+                if recheck is None:
+                    recheck = observation
+                observation = observation.reason
             if event is not None and observation is not None:
                 attempted = True
                 with suppress(Exception):
@@ -395,7 +467,9 @@ def bind_stage_observation(controller, poll, epoch):
                 event["stage_worker"] = "verified" if checked else (
                     "no_proof" if attempted else "still_listed"
                 )
-        return result._replace(staged_display=tuple(checked)) if checked else result
+        if checked or recheck is not None:
+            return result._replace(staged_display=tuple(checked), stage_recheck=recheck)
+        return result
 
     return run
 
@@ -459,11 +533,22 @@ def needs_stage_display(state, intake, epoch, model) -> bool:
     return bool(current and current.unobserved and has_unpublished_stage(current, model))
 
 
+def _cached_zero_checkpoint(builder, writer, old, new) -> bool:
+    """An old parsed zero can precede the verified rename of that same temporary inode."""
+    if not new.resume_checkpoint_present or not (
+            old.final_move_pending or (old.resume_checkpoint_present and old.local_size == 0)):
+        return False
+    root = builder.get_active_source_root(writer.key)
+    return (root is not None and root.active_stat_witness == writer.inode and root.size == 0
+            and root.status_sidecar_ready and root.status_sidecar_coverage == (0, new.remote_size)
+            and not root.scan_incomplete and not root.has_staging_collision)
+
+
 def display_rows(update):
     """Offer detached rows only. Never change the placement candidate or its owners."""
     rows, controller = update.transfer.rows, update.folders.controller
     state = getattr(controller, "_lftp_status", None)
-    if not isinstance(state, LftpStatusState) or state.adopted is None or not state.adopted.staged_display:
+    if not isinstance(state, LftpStatusState) or state.adopted is None or not _confirmed(state.adopted):
         return
     adopted = state.adopted
 
@@ -472,7 +557,7 @@ def display_rows(update):
             if key is not None:
                 observe_stage_display(controller, adopted, outcome, key)
             else:
-                for checked in adopted.staged_display:
+                for checked in _confirmed(adopted):
                     observe_stage_display(controller, adopted, outcome, checked.writer.key)
 
     receipt = state.origin(rows.epoch)
@@ -492,7 +577,8 @@ def display_rows(update):
     partial_cache = False
     if fresh:
         if (receipt.statuses is not rows.intake.rows or state.latest is None
-                or state.latest.statuses is not receipt.statuses or state.latest.staged_display is not receipt.staged_display):
+                or state.latest.statuses is not receipt.statuses or state.latest.staged_display is not receipt.staged_display
+                or state.latest.stage_recheck is not receipt.stage_recheck):
             note("fresh_binding_changed")
             return
     else:
@@ -511,7 +597,7 @@ def display_rows(update):
             note("cached_binding_changed")
             return
     builder = update.model_builder
-    for stage in receipt.staged_display:
+    for stage in _confirmed(receipt):
         writer = stage.writer
         key = writer.key
         if (stage.observed_ns > receipt.accepted_ns
@@ -564,12 +650,14 @@ def display_rows(update):
                 continue
         remote, local = update.source_roots(new)
         active = update.scan_wave.drain.active
-        # A temporary file without a sidecar is rendered as zero. Only
-        # a later verified rename of that same inode supersedes this read.
+        # A missing or still-zero checkpoint can leave the candidate at
+        # zero. Only a verified rename of that same inode supersedes it.
         unmeasured_temp = (
             receipt.complete and new.state is ModelFile.State.DEFAULT and new.local_size == 0
-            and local is None and (active is not None or old.final_move_pending)
-            and not new.resume_checkpoint_present
+            and local is None and (
+                ((active is not None or old.final_move_pending) and not new.resume_checkpoint_present)
+                or (active is None and _cached_zero_checkpoint(builder, writer, old, new))
+            )
         )
         if not fresh and not old.final_move_pending:
             note("cached_start", key)

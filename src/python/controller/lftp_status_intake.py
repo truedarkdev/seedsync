@@ -136,6 +136,7 @@ class StatusReceipt:
     complete: bool = True
     unobserved: tuple[TransferStatus, ...] = ()
     staged_display: tuple[object, ...] = field(default=(), compare=False, repr=False)
+    stage_recheck: object | None = field(default=None, compare=False, repr=False)
 
     def membership_states(self, statuses: list[TransferStatus] | None, epoch: int) -> Iterator[TransferStatus.State | None] | None:
         census = self.census
@@ -232,6 +233,7 @@ class LftpStatusState:
                          if result.healthy is True and result.positive is True else None)
         self.latest = StatusReceipt(result.statuses, epoch, poll, census, complete=result.complete,
                                     staged_display=result.staged_display if result.healthy else (),
+                                    stage_recheck=result.stage_recheck if result.complete and result.healthy else None,
                                     exits=result.exits if result.complete and result.healthy else ())
         return census
 

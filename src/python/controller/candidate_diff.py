@@ -598,7 +598,9 @@ class CandidateDiff:
                 if file is not None and file.is_dir and file.file_id in retiring:
                     return pending_completions.folders.mirror(file.file_id) is not None
                 return (file is not None and file.file_id in retiring and not file.is_dir
-                        and file.state == ModelFile.State.DOWNLOADING and file.resume_checkpoint_present
+                        and file.resume_checkpoint_present and (
+                            file.state == ModelFile.State.DOWNLOADING
+                            or (file.state == ModelFile.State.DEFAULT and file.local_size == 0))
                         and pending_completions.regular.record(file.file_id) is not None)
 
             model_diff = sorted(model_diff, key=retiring_checkpoint, reverse=True)
