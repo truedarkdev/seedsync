@@ -308,32 +308,38 @@ class ProgressPublication:
         previous = status_rows_by_file_id(poll.prior)
         selected = []
         initial = []
+        scanned = set()
         for row in rows:
             key = row.file_id
             if (row.type is not TransferKind.SEGMENTED or self.statuses.get(key) is not row
                     or key in self._pending or len(previous.get(key, ())) != 1 or not continues(row, False)):
                 continue
             prior, job = self._model.published_file_with_job_identity(key)
-            if waiting is not None and (not waiting.disjoint(prior, row) or not prior.is_stoppable
-                                        or not continues(row, True)):
+            from_scan = previous[key][0].total_transfer_state.size_local is None
+            if waiting is not None and (not waiting.disjoint(prior, row) or not prior.is_stoppable):
+                continue
+            if (waiting is not None or from_scan) and not continues(row, True):
                 continue
             if (prior is not None and (job is None or job == (row.id, row.type.value))
                     and (builder.continuing_regular_counter(row, previous[key][0], prior)
                          or self._ahead_of_base(builder, row, previous[key][0], prior, job, continues))):
                 if prior.is_stoppable:
                     selected.append(row)
+                    if from_scan:
+                        scanned.add(key)
                 elif job is None and builder.can_publish_during_rebuild(key):
                     initial.append((row, prior))
         if selected:
             raw = {row.file_id: poll.raw[row.file_id] for row in selected}
+
             def confirm(key):
-                return key not in self._pending and continues(self.statuses[key], True)
+                return key not in self._pending and continues(self.statuses[key], waiting is not None or key in scanned)
 
             self.direct.publish(self._model, builder, CounterPoll(True, selected, raw, len(selected), set()),
                                 known=self._contains, stopped=self._authority.stopped,
                                 current=lambda: self._current() and (waiting is None or waiting.current()),
                                 lifecycle=self._authority.root_epoch, before_rebuild=True,
-                                confirm_peer=confirm if waiting is not None else None)
+                                confirm_peer=confirm if waiting is not None or scanned else None)
         if not self.direct.accepted or not self.direct.published:
             return
         # A non-stoppable file cannot own an active overlay. Render just

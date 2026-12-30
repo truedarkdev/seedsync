@@ -37,6 +37,19 @@ class LiveProgressProjection(NamedTuple):
     receipts: list[LiveProgressReceipt]
 
 
+def active_counter(stage: SystemFile | None) -> tuple[int, int] | None:
+    """Return parsed coverage of an unambiguous active PGET temporary file."""
+    if (stage is None or not stage.status_sidecar_ready or not stage.status_sidecar_coverage
+            or not stage.active_stat_witness or stage.active_stat_witness[3:] != (1, "temporary_ctime")
+            or not stage.is_staging or stage.is_dir or stage.name_lossy or stage.scan_incomplete
+            or stage.has_staging_collision):
+        return None
+    covered, total = stage.status_sidecar_coverage
+    if type(covered) is int and type(total) is int and stage.size == covered and 0 < covered < total:
+        return covered, total
+    return None
+
+
 class LiveProgressSources:
     def __init__(self, statuses: Mapping[str, TransferStatus], remote: SourceLookup, local: SourceLookup,
                  is_stopped: StopSource) -> None:
@@ -104,15 +117,26 @@ class LiveProgressSources:
                     or shown.transferred_size * 100 >= remote.size):
                 return False
             total = remote.size
+        baseline = prior.total_transfer_state.size_local
+        denominator = prior.total_transfer_state.size_remote
+        if baseline is None:
+            # A published checkpoint can be the first measurement. It
+            # confirms only the baseline, never the incoming byte count.
+            scanned = active_counter(stage)
+            if (preview or not shown.is_stoppable or local is not None or not shown.resume_checkpoint_present
+                    or not shown.local_present or scanned is None or scanned[0] != shown.local_size
+                    or prior.total_transfer_state.percent_local not in (None, 0) or denominator not in (None, total)):
+                return False
+            baseline, denominator = scanned
         return (shown.file_id == key and not shown.is_dir and shown.state == ModelFile.State.DOWNLOADING
                 and not shown.explicitly_stopped and shown.remote_present
                 and not shown.complete_local_coverage and not shown.final_move_pending
                 and not shown.final_move_active and not shown.final_move_succeeded
                 and shown.remote_modified_timestamp == remote.timestamp_modified
                 and type(total) is int
-                and total == remote.size == shown.remote_size == raw.size_remote == prior.total_transfer_state.size_remote
+                and total == remote.size == shown.remote_size == raw.size_remote == denominator
                 and type(raw.size_local) is int and type(shown.transferred_size) is int
-                and recent.size_local == shown.transferred_size == prior.total_transfer_state.size_local
+                and recent.size_local == shown.transferred_size == baseline
                 and 0 < shown.transferred_size <= raw.size_local < total
                 and (preview or shown.transferred_size < raw.size_local)
                 and type(raw.percent_local) is int and 0 < raw.percent_local < 100

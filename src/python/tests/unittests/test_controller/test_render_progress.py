@@ -53,7 +53,8 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         command.return_value = "".join(lines[:3] + lines[4:7])
     if counterless:
         measured = command.return_value
-        command.return_value = measured.rsplit("\n", 2)[0] + "\n"
+        command.return_value = ("".join(line for line in measured.splitlines(keepends=True) if "got " not in line)
+                                if counterless == "both" else measured.rsplit("\n", 2)[0] + "\n")
     if queued:
         lines = command.return_value.splitlines(keepends=True)
         lines.insert(3 if single else 4, "\tCommands queued:\n" + "".join(
@@ -2602,3 +2603,140 @@ def test_fresh_mixed_render_reuses_a_verified_base(tmp_path, pair, change):
         if advancing:
             values = [size for _, size in listener.records]
             assert values == sorted(values)
+
+
+def _stage_backed_jobs(controller, tmp_path, pair, *, initial=False, waiting=2):
+    from common import Constants
+
+    active = controller._Controller__active_scanner
+    controller._Controller__context.config.lftp.use_temp_file = True
+    active._MultiPathActiveScanner__use_temp_file = True
+    for scanner in active._MultiPathActiveScanner__scanners.values():
+        scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+
+    def checkpoint(rows):
+        active.set_active_files([(n, p, p) for p, n in rows])
+        for p, n in rows:
+            path = tmp_path / p / "stage" / (n + ".lftp")
+            path.write_bytes(b"x" * 75)
+            path.with_name(path.name + ".lftp-pget-status").write_text("size=100\n0.pos=20\n")
+        controller._Controller__active_scan_process.run_loop()
+
+    keys, command = _seed(controller, tmp_path, pair, counterless="both", temporary=not initial,
+                          initial=checkpoint if initial else None)
+    state = controller._lftp_status
+    model = controller._Controller__model
+    assert all(r.total_transfer_state.size_local is None for r in state.rows)
+    if not initial:
+        checkpoint([("one", "other.bin"), (pair, "second.bin")])
+        state.refresh_at(state.expires_at)
+        controller._Controller__model_builder.request_rebuild()
+        with patch.object(controller, "_get_lftp_status_snapshot", return_value=None):
+            controller.runtime_turn.run()
+    assert [model.published_file(k).transferred_size for k in keys] == [20, 20]
+    assert all(model.published_file(k).is_stoppable for k in keys)
+    lines = command.return_value.splitlines(keepends=True)
+    jobs = [("one", "waiting.bin"), (pair, "next.bin")][:waiting]
+    with patch.object(controller._Controller__lftp, "queue", return_value=True) as terminal:
+        for p, n in jobs:
+            reply = _submit(controller, Controller.Command.Action.QUEUE, ModelFile.build_file_id(n, p))
+            with patch.object(controller, "_get_lftp_status_snapshot", return_value=None):
+                _drive(controller, lambda: reply)
+            assert reply == ["ok"]
+    assert terminal.call_count == waiting
+    if jobs:
+        lines.insert(4, "\tCommands queued:\n" + "".join(
+            f"\t{i}. pget -c {tmp_path / p / 'remote' / n} -o {tmp_path / p / 'stage'}/\n"
+            for i, (p, n) in enumerate(jobs, 1)))
+    command.return_value = _frame_with_count("".join(lines), 60)
+    return keys, command
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("change", [
+    "steady", "initial", "no_queue", "one_queue", "inode", "changed_checkpoint", "missing", "zero",
+    "reset", "lower", "new_job", "epoch", "session", "expired", "late_scan", "pending", "stop", "changed_queue",
+])
+def test_stage_backed_writer_during_disjoint_turnover(tmp_path, pair, change):
+    from dataclasses import replace
+
+    with _downloads(tmp_path) as controller:
+        waiting = {"no_queue": 0, "one_queue": 1}.get(change, 2)
+        keys, command = _stage_backed_jobs(controller, tmp_path, pair, initial=change == "initial", waiting=waiting)
+        state = controller._lftp_status
+        owner = controller._Controller__lftp_owner
+        model = controller._Controller__model
+        active = controller._Controller__active_scan_process
+        builder = controller._Controller__model_builder
+        if change == "new_job":
+            command.return_value = command.return_value.replace("[3]", "[7]")
+        if change in ("reset", "lower"):
+            count = 0 if change == "reset" else 10
+            command.return_value = command.return_value.replace(
+                "got 60 of 100 (60%)", f"got {count} of 100 ({count}%)", 1)
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        reading = owner.status_future.result(timeout=2)
+        assert reading.complete and reading.healthy and len(reading.statuses) == 2 + waiting
+        if change in ("inode", "changed_checkpoint", "missing", "zero"):
+            stage = tmp_path / "one" / "stage" / "other.bin.lftp"
+            sidecar = stage.with_name(stage.name + ".lftp-pget-status")
+            if change == "inode":
+                replacement = stage.with_suffix(".new")
+                replacement.write_bytes(stage.read_bytes())
+                replacement.replace(stage)
+            elif change == "missing":
+                sidecar.unlink()
+            else:
+                amount = 0 if change == "zero" else 30
+                sidecar.write_text(f"size=100\n0.pos={amount}\n")
+            active.run_loop()
+        elif change == "session":
+            active._ScannerProcess__session_token = "new"
+        elif change == "expired":
+            committed = controller._Controller__updater._checkpoint_ownership._committed
+            committed[keys[0]] = replace(committed[keys[0]], expiry=datetime.min)
+        elif change == "epoch":
+            controller.transfer_lifecycle.epochs[keys[0]] += 1
+        elif change == "pending":
+            controller._pending_completions.add(("other.bin", "one", None))
+        elif change == "stop":
+            controller._Controller__persist.stopped_file_names.add(keys[0])
+        elif change == "changed_queue":
+            controller._Controller__pending_queues.next_sequence(ModelFile.build_file_id("waiting.bin", "one"))
+        elif change == "late_scan":
+            project = builder.build_read_only_lftp_root_counter_overlays
+
+            def late(*args, **kwargs):
+                projections = project(*args, **kwargs)
+                active.run_loop()
+                return projections
+
+            builder.build_read_only_lftp_root_counter_overlays = late
+        stream = _stream(controller, pair)
+        listener = _Subscriber(model, keys[1])
+        model.add_listener(listener)
+        consume = state.consume
+
+        def settle(*args, **kwargs):
+            result = consume(*args, **kwargs)
+            if result.fresh_healthy:
+                state.refresh_at(state.expires_at)
+            return result
+
+        accepted = change in ("steady", "initial", "no_queue", "one_queue")
+        peer = change not in ("stop", "late_scan", "changed_queue", "session")
+        with patch.object(state, "consume", settle), _blocked(controller) as turn:
+            assert not turn.done() and state.adopted.statuses is reading.statuses
+            assert state.latest is state.adopted and owner.status_future is None and command.call_count == 1
+            assert model.published_file(keys[0]).transferred_size == (60 if accepted else 20)
+            assert model.published_file(keys[1]).transferred_size == (60 if peer else 20)
+            if peer:
+                event = json.loads(next(stream).split("data: ", 1)[1])
+                assert next(r for r in event["records"] if r["file_id"] == keys[1])["transferred_size"] == 60
+                assert controller.get_model_root_updates(pair, [keys[1]])["records"][0]["transferred_size"] == 60
+        stream.close()
+        if peer:
+            assert listener.records and all(value == 60 for _, value in listener.records)
+        if change == "reset":
+            assert model.published_file(keys[0]).transferred_size == 0

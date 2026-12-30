@@ -9,6 +9,7 @@ from model.transfer import TransferKind, TransferStatus
 from model import Model, ModelFile
 from system import SystemFile
 
+from .live_progress_projection import active_counter
 from .scan import ScannerResult
 from .placement_paths import PlacementPaths
 from .stop_display_progress import queue_transfer_paths
@@ -120,6 +121,28 @@ class CheckpointOwnership:
                     self._pending[key] = self._measured(scope, self._pending[key], row, builder)
         elif source in _UNHEALTHY:
             self._pending = {}
+        elif source in _CACHED and builder is not None and self._committed:
+            # The Active scanner may deliver the first measurement between
+            # native polls. Bind that leaf on successful adoption only,
+            # retaining the original session, job and expiration.
+            for row in rows:
+                key = row.file_id
+                owner = self._committed.get(key)
+                if (owner is None or owner.measured or owner.active_identity is not None
+                        or row.type is not TransferKind.SEGMENTED or row.total_transfer_state.size_local is not None
+                        or counts.get(key) != 1 or scope.epoch != epoch or not self.continues(scope, row)):
+                    continue
+                candidate = self._from_active(builder, key, owner)
+                if candidate is not owner:
+                    if self._pending is None:
+                        self._pending = self._committed.copy()
+                    self._pending[key] = candidate
+
+    def _from_active(self, builder, key, owner):
+        stage = builder.get_active_source_root(key)
+        if active_counter(stage) is None or builder.get_local_source_root(key) is not None:
+            return owner
+        return replace(owner, active_identity=self._active_identity(builder, key))
 
     def _measured(self, scope, owner, row, builder):
         """Bind the first positive reading to its already scanned temporary leaf once."""
@@ -139,7 +162,7 @@ class CheckpointOwnership:
                 initial = None
             return replace(owner, measured=True, initial=initial)
         if not positive:
-            return owner
+            return self._from_active(builder, key, owner) if raw.size_local is None else owner
         initial = None
         stage = builder.get_active_source_root(key)
         if (partial and row.local_path and row.remote_path and self._session == scope.session
