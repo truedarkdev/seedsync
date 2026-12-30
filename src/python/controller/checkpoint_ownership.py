@@ -198,6 +198,50 @@ class CheckpointOwnership:
         return (previous is not None and previous.active_identity != ()
                 and previous.active_identity == self._active_identity(builder, key))
 
+    def queue_peer_denial(self, scope: CheckpointScope, peer: ModelFile, controller, builder) -> str | None:
+        """A newer scan admission alone cannot contradict an existing measurement."""
+        key = peer.file_id
+        state = controller._lftp_status
+        receipt = state.origin(scope.epoch)
+        if receipt is None or not receipt.complete or receipt.unobserved or receipt.exits:
+            return "receipt"
+        if state.healthy_lease != (scope.expiry, scope.epoch):
+            return "lease"
+        if key in controller._pending_completions:
+            return "completion"
+        if builder.get_local_source_root(key) is not None:
+            return "local_present"
+        if not controller.scans.remote_covered(peer):
+            return "remote_unknown"
+        if controller.scans.resume_blocked(peer.path_pair_id, peer.full_path):
+            return "access_denied"
+        if controller.scans.awaiting_local_scan(peer):
+            return "move_invalidation"
+        stage = builder.get_active_source_root(key)
+        if stage is None or not stage.active_stat_witness or stage.active_stat_witness[3:] != (1, "temporary_ctime"):
+            return "stage"
+        row = builder.get_lftp_status(key)
+        rows = [item for item in receipt.statuses if item.file_id == key]
+        if row is None or row.type is not TransferKind.SEGMENTED or len(rows) != 1 or rows[0] is not row:
+            return "row"
+        # Retention is scoped to the already adopted leaf. New credit still
+        # requires the scanner's current generation at the preview boundary.
+        if self._session != scope.session or self._generation <= 0 or key not in scope.accepted():
+            return "scan_owner"
+        if not self.same_queue_stage(builder, key) or not self.continues(scope, row):
+            return "checkpoint"
+        model = controller._Controller__model
+        overlay = model.active_progress_overlay(key)
+        count = row.total_transfer_state.size_local
+        if (overlay is None or type(count) is not int or type(overlay.transferred_size) is not int
+                or not count < overlay.transferred_size == peer.transferred_size):
+            return "counter"
+        if model.published_file_job_identity(key) != (row.id, row.type.value):
+            return "job"
+        if not builder.preview_regular(row, row, model.get_file(key), retained=overlay):
+            return "projection"
+        return None
+
     def finish(self, success: bool) -> None:
         if not success:
             self._committed.clear()

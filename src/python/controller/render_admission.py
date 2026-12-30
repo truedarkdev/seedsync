@@ -15,6 +15,7 @@ class RenderAdmission:
 
     def __init__(self, controller, transfer):
         self.generation = None
+        self.skips = {}
         try:
             diagnostics = controller._Controller__context.performance_diagnostics
             generation = diagnostics.observation_generation()
@@ -22,9 +23,8 @@ class RenderAdmission:
                 return
             self.controller = controller
             self.render_ns = str(monotonic_ns())
-            self.source = transfer.rows.intake.source
-            self.epoch = transfer.rows.epoch
-            self.skips = {}
+            self.source = transfer.rows.intake.source if transfer is not None else "unknown"
+            self.epoch = transfer.rows.epoch if transfer is not None else controller._Controller__progress_publication_epoch
             self.generation = generation
         except Exception:
             pass

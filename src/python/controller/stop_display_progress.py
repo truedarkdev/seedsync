@@ -374,6 +374,7 @@ def queue_progress_peers(
         file: ModelFile, model: Model, roots: PlacementPaths, ready: Callable[[ModelFile], bool],
         epoch: Callable[[str], int],
         witnessed: Callable[[str, tuple[int, str], ActiveProgressOverlay], bool] | None = None,
+        denial: Callable[[ModelFile], str | None] | None = None, trace=None,
 ) -> set[str]:
     overlays = model.active_progress_overlays_snapshot()
     if not isinstance(overlays, dict) or not overlays:
@@ -381,18 +382,32 @@ def queue_progress_peers(
 
     target = queue_transfer_paths(file, roots)
     if target is None:
+        if trace is not None:
+            trace.skip("target_path")
         return set()
     jobs = model.active_progress_overlay_job_identities_snapshot()
     snapshots: dict[str, tuple[ActiveProgressOverlay, tuple[int, str]]] = {}
     for file_id, overlay in overlays.items():
         peer = model.published_file(file_id)
-        if peer is None or file_id not in jobs or not ready(peer):
+        if peer is None or file_id not in jobs:
+            if trace is not None:
+                trace.skip("missing_owner")
+            continue
+        if not ready(peer) and (reason := denial(peer) if denial is not None else "not_ready") is not None:
+            if trace is not None:
+                trace.skip(reason)
             continue
         source = queue_transfer_paths(peer, roots)
         if source is not None and not configured_transfers_overlap(target, source):
             snapshots[file_id] = (overlay, jobs[file_id])
+        elif trace is not None:
+            trace.skip("peer_path" if source is None else "overlap")
     continuing = {key for key, (overlay, job) in snapshots.items()
                   if witnessed is not None and witnessed(key, job, overlay) is True}
-    return model.matching_active_progress_overlays(
+    retained = model.matching_active_progress_overlays(
         snapshots, epoch, counterless_base_file_ids=snapshots.keys(), continuing_mirror_file_ids=continuing,
     )
+    if trace is not None:
+        for key in snapshots.keys() - retained:
+            trace.skip("model_binding")
+    return retained

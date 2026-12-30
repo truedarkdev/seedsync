@@ -3011,3 +3011,201 @@ def test_repeated_progress_during_partial_intake(tmp_path, pair, change):
                 controller.runtime_turn.run()
             assert state.adopted.statuses is result.statuses and command.call_count == 3
             assert model.published_file(keys[0]).transferred_size == 0
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+@pytest.mark.parametrize("case", [
+    "ready", "waiting", "refresh", "growth", "inode", "unknown", "session", "expired", "stop", "reset",
+    "disabled", "broken", "scan_busy",
+])
+def test_cached_preview_queue_order(tmp_path, pair, case):
+    from dataclasses import replace
+    from common import PerformanceDiagnosticsCollector
+    from controller.peer_observation import PeerObservations
+    from controller.render_progress import RenderProgress
+    from web.auth_store import ApiKeyStore
+    from web.handler.performance_diagnostics import PerformanceDiagnosticsHandler
+    from web.web_app import WebApp
+    from webtest import TestApp
+
+    with _downloads(tmp_path) as controller:
+        keys, command = _stage_backed_jobs(controller, tmp_path, pair, waiting=1)
+        owner = controller._Controller__lftp_owner
+        engine = controller._Controller__lftp
+        state = owner.status
+        model = controller._Controller__model
+        active = controller._Controller__active_scan_process
+        checks = controller._Controller__updater._checkpoint_ownership
+
+        frame = command.return_value
+
+        def count(n):
+            return frame.replace("got 60 of 100 (60%)", f"got {n} of 100 ({n}%)")
+
+        command.return_value = count(30)
+        state.refresh_at()
+        assert controller._get_lftp_status_snapshot() is None
+        prior = owner.status_future.result(timeout=2)
+        consume = state.consume
+
+        def settle(*args, **kwargs):
+            result = consume(*args, **kwargs)
+            if result.fresh_healthy:
+                state.refresh_at(state.expires_at)
+            return result
+
+        with patch.object(state, "consume", settle):
+            controller.runtime_turn.run()
+        assert state.adopted.statuses is prior.statuses and command.call_count == 1
+        assert [model.get_file(k).transferred_size for k in keys] == [30, 30]
+        controller._Controller__context.performance_diagnostics = metrics = PerformanceDiagnosticsCollector(
+            lambda: case != "disabled")
+        metrics.duration_generation()
+        context = controller._Controller__context
+        context.args.html_path = str(tmp_path)
+        auth = ApiKeyStore()
+        token = auth.create_api_key("test", ["admin"])["secret"]
+        app = WebApp(context, controller, auth_store=auth)
+        PerformanceDiagnosticsHandler(context, controller).add_routes(app)
+        client = TestApp(app, extra_environ={"HTTP_AUTHORIZATION": "Bearer " + token})
+        controller.peer_observations = records = PeerObservations()
+        if case == "broken":
+            records.append_admission = Mock(side_effect=RuntimeError("observation failed"))
+        prior_epoch = state.adopted.epoch
+        accepted = str(state.adopted.accepted_ns)
+        command.reset_mock()
+        sent, release = Event(), Event()
+        gates = [Event(), Event()]
+        target = ModelFile.build_file_id("next.bin", pair)
+
+        def delayed(*args, **kwargs):
+            if sent.is_set():
+                assert release.wait(5)
+                lines = count(0 if case == "reset" else 70).splitlines(keepends=True)
+                lines.insert(6, f"\t2. pget -c {tmp_path / pair / 'remote' / 'next.bin'} "
+                                f"-o {tmp_path / pair / 'stage'}/\n")
+                return "".join(lines)
+            index = command.call_count - 1
+            assert gates[index].wait(4)
+            return count((40, 50)[index])
+
+        command.side_effect = delayed
+        listeners = [_Subscriber(model, k) for k in keys]
+        for listener in listeners:
+            model.add_listener(listener)
+        ready = controller.scans.ready
+        covered = controller.scans.remote_covered
+
+        held, unlock = Event(), Event()
+        workers = []
+        match = model.matching_active_progress_overlays
+
+        def hold_scan():
+            with active.root_scan_admission_lock:
+                held.set()
+                assert unlock.wait(3)
+
+        def matching(*args, **kwargs):
+            if held.is_set():
+                unlock.set()
+            return match(*args, **kwargs)
+
+        def available(peer):
+            if case == "scan_busy" and peer.file_id in keys and not workers:
+                workers.append(pool.submit(hold_scan))
+                assert held.wait(1)
+            return False if case != "ready" and peer.file_id in keys else ready(peer)
+
+        def remote(peer):
+            return False if case == "unknown" and peer.file_id == keys[0] else covered(peer)
+
+        # Pause after publication so even a delayed scanner cannot race a
+        # third scripted read. The real scheduler still issues the second.
+        observe = RenderProgress.observe
+        ingress, previews = Event(), []
+
+        def observed(lane, poll):
+            result = observe(lane, poll)
+            previews.append(poll.future)
+            if len(previews) == 2:
+                assert ingress.wait(4)
+            return result
+
+        stream = _stream(controller, "one")
+        with ThreadPoolExecutor(1) as pool, patch.object(model, "matching_active_progress_overlays", matching), \
+                patch.object(engine, "queue", side_effect=lambda *a, **k: sent.set() or True) as terminal, \
+                patch.object(controller.scans, "ready", available), patch.object(controller.scans, "remote_covered", remote):
+            try:
+                with patch.object(RenderProgress, "observe", observed), _blocked(controller):
+                    for gate, amount in zip(gates, (40, 50)):
+                        for listener in listeners:
+                            listener.ready.clear()
+                        gate.set()
+                        assert all(listener.ready.wait(1) for listener in listeners)
+                        assert [model.published_file(k).transferred_size for k in keys] == [amount, amount]
+                        event = json.loads(next(stream).split("data: ", 1)[1])
+                        assert next(r for r in event["records"] if r["file_id"] == keys[0])["transferred_size"] == amount
+                    if case in ("inode", "growth"):
+                        stage = tmp_path / "one" / "stage" / "other.bin.lftp"
+                        if case == "inode":
+                            other = stage.with_suffix(".new")
+                            other.write_bytes(stage.read_bytes())
+                            other.replace(stage)
+                        stage.with_name(stage.name + ".lftp-pget-status").write_text("size=100\n0.pos=56\n")
+                    if case not in ("waiting", "scan_busy"):
+                        active.run_loop()
+                        assert active.generation > checks._generation
+                    if case == "session":
+                        active._ScannerProcess__session_token = "new"
+                    elif case == "expired":
+                        checks._committed[keys[0]] = replace(checks._committed[keys[0]], expiry=datetime.min)
+                    elif case == "stop":
+                        controller._Controller__persist.stopped_file_names.add(keys[0])
+                    answer = _submit(controller, Controller.Command.Action.QUEUE, target)
+                    ingress.set()
+                    assert sent.wait(1)
+                    assert command.call_count == len(previews) == 2 and previews[0] is not previews[1]
+                terminal.assert_called_once()
+                _drive(controller, lambda: answer and owner.status_future is not None)
+                assert answer == ["ok"]
+                pending = owner.status_future
+                assert not pending.done() and state.adopted is None
+                expected = [30 if case in ("unknown", "expired", "stop", "inode", "session") else 50,
+                            30 if case == "session" else 50]
+                assert [model.published_file(k).transferred_size for k in keys] == expected
+                for listener, amount in zip(listeners, expected):
+                    values = [value for _, value in listener.records]
+                    assert values[:2] == [40, 50]
+                    if amount == 50:
+                        assert all(value == 50 for value in values[1:])
+            finally:
+                ingress.set()
+                unlock.set()
+                for gate in gates:
+                    gate.set()
+                release.set()
+                stream.close()
+        if case == "scan_busy":
+            worker, = workers
+            worker.result(timeout=1)
+        data = client.get("/server/admin/performance-diagnostics/v1").json
+        if case == "disabled":
+            assert "peer_placement" not in data
+        elif case == "broken":
+            assert records.append_admission.called
+        else:
+            report, = [e for e in data["peer_placement"]["render_admissions"] if e["phase"] == "queue"]
+            assert report["reason"] == "retain_peers" and report["epoch"] == prior_epoch
+            assert report["owner_accepted_ns"] == accepted
+            assert report["eligible"] == {"unknown": 1, "stop": 1, "expired": 1, "session": 0}.get(case, 2)
+            assert report["evidence"] == {"custody_veto": 0}
+            if case == "unknown":
+                assert report["skipped"] == {"remote_unknown": 1}
+            assert ".bin" not in json.dumps(report)
+        if case in ("refresh", "reset", "growth", "waiting"):
+            receipt = pending.result(timeout=2)
+            assert receipt.healthy and receipt.complete and len(receipt.statuses) == 4
+            with patch.object(state, "consume", settle):
+                controller.runtime_turn.run()
+            assert state.adopted.statuses is receipt.statuses and command.call_count == 3
+            assert [model.published_file(k).transferred_size for k in keys] == [0 if case == "reset" else 70] * 2

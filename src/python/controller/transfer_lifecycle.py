@@ -8,6 +8,7 @@ import json
 from typing import TYPE_CHECKING
 
 from model import Model, ModelFile
+from .render_admission import RenderAdmission
 
 if TYPE_CHECKING:
     from .stop_display_progress import StopDisplayProgress
@@ -49,10 +50,11 @@ class TransferProgressFence:
     floors: Callable[[], MutableMapping]
     evict: Callable[[set[str]], None]
     stop_display: Callable[[], StopDisplayProgress | None]
-    queue_peers: Callable[[ModelFile, Callable[[str], int], bool], set[str]]
+    queue_peers: Callable[[ModelFile, Callable[[str], int], bool, RenderAdmission | None], set[str]]
     retire_status: Callable[[set[str]], None]
     transition: Callable[[str, bool], None] | None = None
     evict_queued: Callable[[str, int], None] | None = None
+    observe_queue: Callable[[], RenderAdmission] | None = None
 
 
 class TransferLifecycle:
@@ -91,12 +93,19 @@ class TransferLifecycle:
         peers: set[str] = set()
         model = progress.model()
         target = model.published_file(file_id) if explicit_stop else queued_file
+        trace = None
         if isinstance(target, ModelFile):
             # Stop and Queue revoke only overlapping ownership. Each
             # disjoint peer must match its own published job and epoch.
-            peers.update(progress.queue_peers(target, self.epoch, not explicit_stop and queue_sequence is not None))
+            queued = not explicit_stop and queue_sequence is not None
+            if queued and progress.observe_queue is not None:
+                trace = progress.observe_queue()
+            peers.update(progress.queue_peers(target, self.epoch, queued, trace))
+        selected = len(peers)
         if display is not None:
             peers = display.prepare(file_id, explicit_stop=explicit_stop, peers=peers)
+        if trace is not None and (selected or trace.skips):
+            trace.record("queue", "retain_peers", eligible=len(peers), evidence={"custody_veto": selected - len(peers)})
         if explicit_stop:
             model.withdraw_folder_progress_for_stop(file_id, self.epoch(file_id))
         if peers:

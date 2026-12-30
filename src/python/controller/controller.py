@@ -144,6 +144,7 @@ from .validate import ValidateProcess
 from .automatic_transfer_authority import AutomaticTransferAuthority
 from .transfer_lifecycle import TransferLifecycle, TransferProgressFence, read_lifecycle_epochs
 from .stop_display_progress import StopDisplayProgress, StopPeerFences, queue_progress_peers
+from .render_admission import RenderAdmission
 from .model_updater import ModelUpdater
 from . import stop_trace
 from .auxiliary_runtime import AuxiliaryRuntime
@@ -1222,14 +1223,13 @@ class Controller:
             TransferProgressFence(
                 lambda: self.__model, lambda: self.__persist.display_progress_floors, evict,
                 lambda: self.__dict__.get("stop_display"),
-                lambda file, epoch, queued: queue_progress_peers(
-                    file, self.__model, self._placement_paths,
-                    lambda peer: self.scans.ready(peer) or (
-                        queued and type(self.__updater) is ModelUpdater and self.__updater.witnessed_queue_peer(peer)
-                    ), epoch,
+                lambda file, epoch, queued, trace: queue_progress_peers(
+                    file, self.__model, self._placement_paths, lambda peer: self.scans.ready(peer), epoch,
                     getattr(getattr(self, "_Controller__model_builder", None), "owns_folder_progress", None),
+                    self.__updater.queue_peer_denial if queued and type(getattr(self, "_Controller__updater", None))
+                    is ModelUpdater else None, trace,
                 ),
-                self.__invalidate_transfer_status_locked, transition, evict_queued,
+                self.__invalidate_transfer_status_locked, transition, evict_queued, lambda: RenderAdmission(self, None),
             ),
             discard_root_evidence=(discard_copy, revoke_child_merge,
                                    lambda file_id: self._pending_completions.regular.discard(file_id), discard_final),

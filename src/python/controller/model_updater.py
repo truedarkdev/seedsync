@@ -1391,37 +1391,15 @@ class ModelUpdater:
         )
         return AuxiliaryResults(extraction, latest_validation_statuses)
 
-    def witnessed_queue_peer(self, peer: ModelFile) -> bool:
+    def queue_peer_denial(self, peer: ModelFile) -> str | None:
         """Only preserve a measured temporary peer; grant no Local scan or action authority."""
         controller = self._controller
         builder = controller._Controller__model_builder
-        state = controller._lftp_status
-        key = peer.file_id
-        epoch = controller._Controller__progress_publication_epoch
-        receipt = state.origin(epoch)
-        if (type(builder) is not ModelBuilder or peer.is_dir or not peer.is_stoppable
-                or receipt is None or not receipt.complete or receipt.unobserved or receipt.exits
-                or state.healthy_lease != (state.expires_at, epoch) or key in controller._pending_completions
-                or builder.get_local_source_root(key) is not None or not controller.scans.remote_covered(peer)
-                or controller.scans.resume_blocked(peer.path_pair_id, peer.full_path)
-                or controller.scans.awaiting_local_scan(peer)):
-            return False
-        stage = builder.get_active_source_root(key)
-        if stage is None or not stage.active_stat_witness or stage.active_stat_witness[3:] != (1, "temporary_ctime"):
-            return False
-        row = builder.get_lftp_status(key)
-        rows = [item for item in receipt.statuses if item.file_id == key]
-        if (row is None or row.type is not TransferKind.SEGMENTED
-                or len(rows) != 1 or rows[0] is not row
-                or not self._continues_regular_counter(row, True)):
-            return False
-        model = controller._Controller__model
-        overlay = model.active_progress_overlay(key)
-        count = row.total_transfer_state.size_local
-        return (overlay is not None and type(count) is int and type(overlay.transferred_size) is int
-                and count < overlay.transferred_size == peer.transferred_size
-                and model.published_file_job_identity(key) == (row.id, row.type.value)
-                and builder.preview_regular(row, row, model.get_file(key), retained=overlay))
+        if type(builder) is not ModelBuilder or peer.is_dir or not peer.is_stoppable:
+            return "not_stoppable"
+        return self._checkpoint_ownership.queue_peer_denial(
+            _checkpoint_scope(controller, read_generation=False), peer, controller, builder,
+        )
 
     def carry_queue_checkpoints(self, target: ModelFile, previous_epoch: int) -> None:
         controller = self._controller
