@@ -27,7 +27,8 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _den
 @pytest.mark.parametrize("change", ["renewed", "renewed_ready", "renewed_reset", "renewed_expired", "renewed_replaced",
                                      "steady", "restart", "replacement", "reset", "consecutive", "consecutive_replaced",
                                      "consecutive_restart", "consecutive_cancel", "consecutive_reset",
-                                     "consecutive_expired", "consecutive_stopped"])
+                                     "consecutive_expired", "consecutive_stopped",
+                                     "consecutive_late_session", "consecutive_late_lifecycle"])
 def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
     final = tmp_path / "one" / "final"
     with _downloads(tmp_path) as controller, _denied(final / "unrelated"):
@@ -242,13 +243,33 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
                 assert controller._Controller__progress_publication_epoch == epoch + 2
                 assert owner.status_future is None and state.adopted is state.latest is None
                 assert owner.discarded_queue_preview(keys[0], epoch + 1) is None
-                if change in ("consecutive", "consecutive_reset"):
+                if change in ("consecutive", "consecutive_reset") or change.startswith("consecutive_late_"):
                     assert model.published_file(keys[0]).transferred_size == amount, listener.records
                     assert [n for _, n in listener.records] == [50, amount]
                     assert not controller._completion_custody().census_current()
-                    state.refresh_at()
-                    assert controller._get_lftp_status_snapshot() is None
-                    pending = owner.status_future
+                    source = controller._Controller__model_builder.get_lftp_status(keys[0])
+                    overlay = model.active_progress_overlay(keys[0])
+                    assert state.queued_preview_base(source, overlay, epoch + 2) is source
+                    assert state.queued_preview_base(source, replace(overlay), epoch + 2) is None
+                    assert state.queued_preview_base(source, overlay, epoch + 3) is None
+                    if change == "consecutive_late_session":
+                        controller._Controller__active_scan_process._ScannerProcess__session_token = "replacement"
+                    elif change == "consecutive_late_lifecycle":
+                        controller.transfer_lifecycle.epochs[keys[0]] = controller.transfer_lifecycle.epoch(keys[0]) + 1
+                    # A second disjoint Queue can force a cached rebuild
+                    # before its native response is available.
+                    release.clear()
+                    try:
+                        with _blocked(controller):
+                            pending = owner.status_future
+                            assert pending is not None and not pending.done()
+                        if change.startswith("consecutive_late_"):
+                            assert model.published_file(keys[0]).transferred_size != amount
+                            return
+                        assert model.published_file(keys[0]).transferred_size == amount, listener.records
+                        assert all(n == amount for _, n in listener.records[1:])
+                    finally:
+                        release.set()
                 else:
                     assert model.published_file(keys[0]).transferred_size == 30
             if change in ("steady", "reset", "renewed", "renewed_ready", "renewed_reset", "consecutive", "consecutive_reset"):
@@ -264,6 +285,8 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
 
                 assert state.adopted.statuses is receipt.statuses and owner.status_future is None
                 assert model.published_file(keys[0]).transferred_size == readings[-1]
+                if consecutive:
+                    assert not state._preview_bases
 
 
 @pytest.mark.parametrize("suffix", ["", ".lftp", ".lftp-pget-status", ".lftp.lftp-pget-status"])

@@ -549,7 +549,7 @@ class ProgressPublication:
         state = poll.state
         if (poll.intake.source not in ("cached_inflight", "cached_retry")
                 or state.adopted is not None or state.latest is not None or state.retry_active
-                or state.expires_at is None or state.healthy_lease != (state.expires_at, poll.epoch - 1)
+                or state.expires_at is None or state.healthy_lease is None
                 or datetime.now() >= state.expires_at or not self._current()):
             return
         for row in rows:
@@ -565,8 +565,8 @@ class ProgressPublication:
             if (overlay is not None and shown is not None and job == (row.id, row.type.value)
                     and type(count) is int and type(overlay.transferred_size) is int
                     and count < overlay.transferred_size == shown.transferred_size
-                    and builder.preview_regular(row, state.preview_base(row, overlay),
-                                                self._model.get_file(key), retained=overlay)):
+                    and (base := state.queued_preview_base(row, overlay, poll.epoch)) is not None
+                    and builder.preview_regular(row, base, self._model.get_file(key), retained=overlay)):
                 self.render_peers[key] = overlay, job
 
     def _protected(self) -> tuple[ProtectedOverlays, frozenset[str]]:

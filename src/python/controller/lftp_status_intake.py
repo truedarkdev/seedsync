@@ -165,6 +165,8 @@ class _PreviewBase(NamedTuple):
     prior: TransferStatus
     active: TransferStatus
     overlay: ActiveProgressOverlay
+    epoch: int
+    expiry: datetime
 
 
 @dataclass
@@ -190,15 +192,31 @@ class LftpStatusState:
     native_observation: dict | None = field(default=None, repr=False, compare=False)
     _preview_bases: dict[str, _PreviewBase] = field(default_factory=dict, repr=False, compare=False)
 
-    def remember_preview_base(self, prior: TransferStatus, active: TransferStatus, overlay: ActiveProgressOverlay) -> None:
-        """A re-adopted preview can still be ahead of the committed model."""
-        self._preview_bases[active.file_id] = _PreviewBase(prior, active, overlay)
+    def remember_preview_base(self, prior: TransferStatus, active: TransferStatus, overlay: ActiveProgressOverlay,
+                              epoch: int) -> None:
+        """Bind the displayed measurement to its structural input and original deadline."""
+        origin = epoch if self.adopted is not None else epoch - 1
+        if self.expires_at is not None and self.healthy_lease == (self.expires_at, origin):
+            self._preview_bases[active.file_id] = _PreviewBase(prior, active, overlay, epoch, self.expires_at)
 
     def preview_base(self, active: TransferStatus, overlay: ActiveProgressOverlay) -> TransferStatus:
         witness = self._preview_bases.get(active.file_id)
         if witness is not None and witness.active is active and witness.overlay is overlay:
             return witness.prior
         return active
+
+    def queued_preview_base(self, active: TransferStatus, overlay: ActiveProgressOverlay,
+                            epoch: int) -> TransferStatus | None:
+        # A second Queue can arrive before the first poll is adopted. Only
+        # its exact surviving overlay can cross that cached rebuild.
+        if self.healthy_lease == (self.expires_at, epoch - 1):
+            return self.preview_base(active, overlay)
+        witness = self._preview_bases.get(active.file_id)
+        if (witness is not None and witness.epoch == epoch - 1 and witness.expiry == self.expires_at
+                and self.healthy_lease == (witness.expiry, witness.epoch - 1)
+                and witness.active is active and witness.overlay is overlay):
+            return witness.prior
+        return None
 
     @property
     def census(self) -> tuple | None:
@@ -244,7 +262,7 @@ class LftpStatusState:
         self.peers = self._carry(peers or set(), epoch - 1, epoch)
         if self._preview_bases:
             self._preview_bases = {key: base for key, base in self._preview_bases.items()
-                                   if peers and key in peers and self.healthy_lease == (self.expires_at, epoch - 1)}
+                                   if peers and key in peers and base.epoch == epoch - 1 and base.expiry == self.expires_at}
         self.latest = self.positive = self.adopted = None
 
     def accept_native(self, result: LftpStatusResult, epoch: int, poll: str | None) -> tuple[tuple[tuple[object, ...], ...], bool, bool, int, str | None]:
