@@ -2417,9 +2417,9 @@ class ModelUpdater:
                                               continuation=discarded)
             if isinstance(lane, RenderProgress):
                 lane.bind_render(renders, discarded)
-            elif discarded is not None:
-                discarded.abandoned.result()
             try:
+                if discarded is not None and lane is None:
+                    RenderProgress.join_abandoned(controller, discarded)
                 with render_costs.measure(timing if lane is None else None):
                     candidate = CandidatePublication.render(
                         folders, model_builder, choice, transfer, scan_wave, evidence, self.__publication_retry,

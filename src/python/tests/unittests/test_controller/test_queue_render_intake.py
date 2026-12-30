@@ -1,9 +1,9 @@
 """One Queue census can interrupt a private render without creating another poll owner."""
 
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
-from threading import Event, get_ident
+from threading import Event, current_thread
 from unittest.mock import patch
 
 import pytest
@@ -18,7 +18,84 @@ from tests.unittests.test_controller.test_independent_download_updates import _d
 from tests.unittests.test_controller.test_render_progress import _stage_backed_jobs, _blocked, _Subscriber, _stream
 
 
+@contextmanager
+def _replacement_ingress(controller, pair, key, case):
+    """Stop just after the resumed intake, before choosing its counter lane."""
+    owner, engine = controller._Controller__lftp_owner, controller._Controller__lftp
+    entered, resume, classified = Event(), Event(), Event()
+    queued, stopped = Event(), Event()
+    selected, calls = [], []
+    extra = ModelFile.build_file_id("extra.bin", pair)
+    capture = RenderProgress.capture
+
+    def intercept(*args, **kwargs):
+        if kwargs.get("continuation") is None:
+            return capture(*args, **kwargs)
+        entered.set()
+        assert resume.wait(3)
+        if case == "late_expiry":
+            owner.status.expires_at = datetime.min
+        elif case == "late_session":
+            controller._Controller__active_scan_process._ScannerProcess__session_token = "new"
+        elif case == "late_close":
+            owner.begin_closing()
+        lane = capture(*args, **kwargs)
+        # This case scripts only the adopted response. Keep a delayed
+        # command producer from accidentally triggering another read.
+        if lane is not None:
+            owner.status.refresh_at(owner.status.expires_at)
+        selected.append(lane is not None)
+        classified.set()
+        return lane
+
+    def queue(*args, **kwargs):
+        calls.append("queue")
+        queued.set()
+        return True
+
+    def kill(*args, **kwargs):
+        calls.append("stop")
+        stopped.set()
+        return True
+
+    def check(turn):
+        assert entered.wait(1)
+        if case == "before_queue":
+            _submit(controller, Controller.Command.Action.QUEUE, extra)
+        elif case == "before_stop":
+            _submit(controller, Controller.Command.Action.STOP, key)
+        resume.set()
+        assert classified.wait(1)
+        assert selected == [case == "repeat"]
+        if case in ("late_expiry", "late_session", "repeat", "late_close"):
+            _submit(controller, Controller.Command.Action.QUEUE, extra)
+        if case == "late_close":
+            assert not queued.wait(.2) and not calls
+        elif case == "before_stop":
+            assert stopped.wait(1) and calls == ["stop"]
+        else:
+            assert queued.wait(1) and calls == ["queue"]
+            if case in ("repeat", "late_expiry"):
+                # This same-target request must not launch a second job.
+                _submit(controller, Controller.Command.Action.QUEUE, extra)
+                _submit(controller, Controller.Command.Action.STOP, key)
+                assert stopped.wait(1) and calls == ["queue", "stop"]
+        assert not turn.done()
+
+    with patch.object(RenderProgress, "capture", side_effect=intercept), \
+            patch.object(engine, "queue", side_effect=queue) as send, \
+            patch.object(engine, "kill", side_effect=kill) as stop:
+        try:
+            yield check
+        finally:
+            resume.set()
+    assert send.call_count == int(case not in ("late_close", "before_stop"))
+    assert stop.call_count == int(case in ("repeat", "before_stop", "late_expiry"))
+
+
 @pytest.mark.parametrize("pair,event", [
+    ("one", "before_queue"), ("two", "before_stop"), ("one", "late_expiry"),
+    ("two", "late_session"), ("two", "late_close"), ("one", "repeat"),
     ("one", "advance"), ("two", "advance"), ("one", "journal"), ("two", "journal"),
     ("one", "queue"), ("two", "stop"), ("one", "disabled"), ("two", "broken"),
     ("one", "scan"), ("two", "session"), ("one", "retired"), ("one", "sequence"),
@@ -154,7 +231,7 @@ def test_queue_render_serves_another_read_before_release(tmp_path, pair, event):
         build, adopt = ModelBuilder.build_model, ModelBuilder.adopt_render
 
         def private(builder, **kwargs):
-            workers.append((get_ident(), builder))
+            workers.append((current_thread(), builder))
             return build(builder, **kwargs)
 
         def publish(builder, source):
@@ -163,6 +240,9 @@ def test_queue_render_serves_another_read_before_release(tmp_path, pair, event):
 
         stack.enter_context(patch.object(ModelBuilder, "build_model", private))
         stack.enter_context(patch.object(ModelBuilder, "adopt_render", publish))
+        race = event in ("before_queue", "before_stop", "late_expiry", "late_session", "late_close", "repeat")
+        if race:
+            exercise = stack.enter_context(_replacement_ingress(controller, pair, keys[0], event))
         try:
             with patch.object(state, "consume", observe), _blocked(controller) as turn:
                 pending = owner.status_future
@@ -173,6 +253,11 @@ def test_queue_render_serves_another_read_before_release(tmp_path, pair, event):
                 assert [model.published_file(k).transferred_size for k in keys] == [40, 40]
                 for r in readers:
                     r.ready.clear()
+                if race:
+                    exercise(turn)
+                    assert not committed and command.call_count == len(adopted) == 1
+                    assert adopted[0] is first.statuses and owner.status_future is None
+                    return
                 if refused:
                     assert not requested.wait(.23)
                     assert command.call_count == 1 and not adopted and visits == [pending]
@@ -227,3 +312,5 @@ def test_queue_render_serves_another_read_before_release(tmp_path, pair, event):
             for gate in gates:
                 gate.set()
             stream.close()
+            if race:
+                assert not committed and not workers[0][0].is_alive()

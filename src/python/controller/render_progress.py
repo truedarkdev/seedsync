@@ -809,6 +809,25 @@ class RenderProgress:
         if self.discard.is_set():
             raise _DiscardedQueueBuild()
 
+    @classmethod
+    def join_abandoned(cls, controller, continuation):
+        """A refused preview cannot poll, but the owner can still dispatch commands."""
+        future = continuation.abandoned
+        superseded = False
+        owner = controller._Controller__lftp_owner
+        while True:
+            observed = controller.process_wake_generation()
+            controller.decisions.serve_pre_send()
+            if not owner.closing and cls.commands_waiting(controller._Controller__command_queue):
+                superseded = True
+                controller._Controller__process_commands()
+            if future.done():
+                break
+            controller.wait_for_process_wake(observed, 1.)
+        future.result()
+        if superseded or owner.closing:
+            raise RenderSuperseded()
+
     def serve(self, future):
         controller, owner = self.controller, self.owner
         poll = owner.pending_read(self.epoch)
@@ -819,7 +838,10 @@ class RenderProgress:
         while not future.done():
             observed = controller.process_wake_generation()
             controller.decisions.serve_pre_send()
-            if not superseded and self.commands_waiting(controller._Controller__command_queue):
+            # Supersession cancels previews. It does not release a replacement
+            # queued behind a held predecessor, so keep serving later commands.
+            if ((not superseded or self.discarded is not None) and not owner.closing
+                    and self.commands_waiting(controller._Controller__command_queue)):
                 self.trace.record("serve", "command")
                 superseded = True
                 poll = None
