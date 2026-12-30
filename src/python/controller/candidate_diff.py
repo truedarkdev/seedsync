@@ -237,8 +237,9 @@ class CandidateDiff:
         if published is None:
             return None
         proof = controller.scans.proof(new, allow_reconciled=True)
-        verified = (terminal and proof is not None and proof[0] is local and proof[1] == retired.baseline[0]
+        accepted = (terminal and proof is not None and proof[0] is local and proof[1] == retired.baseline[0]
                     and proof[2] > retired.baseline[1] and verified_complete_transfer_tree(remote, local) is not None)
+        verified = accepted
         decision = "accepted_local" if verified else "retained_unverified"
         covered = True if verified else None
         if not verified:
@@ -278,6 +279,8 @@ class CandidateDiff:
             item.is_stoppable = False
             pending.extend(item.iter_children())
         if verified:
+            if accepted and old.local_size and old.local_size < new.remote_size:
+                self._adopt_mirror_children(row, new)
             if (initial and not active_zero and retired.custody
                     and retired.matches_source(remote, controller.scans.evidence().remote_progressive,
                                                controller._Controller__remote_scan_process)):
@@ -288,6 +291,33 @@ class CandidateDiff:
             row.display_size_total = row.display_transferred_size = new.remote_size
         self._trace_mirror(old, retired, decision, covered)
         return row
+
+    def _adopt_mirror_children(self, row: ModelFile, new: ModelFile) -> None:
+        """A verified root can still carry children from the last running poll."""
+        if (row.child_count >= 64 or new.child_count != row.child_count
+                or any(c.is_dir or c.explicitly_stopped or c.current_child_active or c.final_move_succeeded
+                       or c.state not in (ModelFile.State.QUEUED, ModelFile.State.DOWNLOADING)
+                       for c in row.iter_children())
+                or any(c.is_dir or c.current_child_active or c.state != ModelFile.State.DOWNLOADING
+                       for c in new.iter_children())):
+            return
+        # Check the candidate independently. Root verification alone cannot
+        # prove that these are the original, fully staged child transfers.
+        current = new.detached_snapshot()
+        if not self.candidate.folders.retired_children(current, recovery=True):
+            return
+        verified = {c.file_id: c for c in current.iter_children() if c.state == ModelFile.State.DEFAULT}
+        if any((leaf := verified.get(c.file_id)) is None or leaf.remote_size != c.remote_size
+               or leaf.remote_modified_timestamp != c.remote_modified_timestamp for c in row.iter_children()):
+            return
+        for child in row.iter_children():
+            leaf = verified[child.file_id]
+            child.local_present, child.local_size = leaf.local_present, leaf.local_size
+            child.local_created_timestamp = leaf.local_created_timestamp
+            child.local_modified_timestamp = leaf.local_modified_timestamp
+            child.complete_local_coverage = leaf.complete_local_coverage
+            child.state = leaf.state
+            child.transferred_size = child.download_progress = None
 
     def _file_handoff(self, old: ModelFile, new: ModelFile) -> bool:
         key = new.file_id

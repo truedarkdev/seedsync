@@ -261,6 +261,118 @@ def _exercise_retirement(tmp_path, event, trace=None):
         _remote(owner, stale["file_id"], True)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native Stage identity")
+@pytest.mark.parametrize("event", ["same", "replacement", "expired"])
+def test_retired_partial_mirror_adopts_only_independently_verified_children(tmp_path, event):
+    with _default_mirror_controller(tmp_path) as (owner, remote, stage, final, active, local, sources, poll, _):
+        owner._Controller__context.performance_diagnostics = None
+        name = "folder"
+        peer = _running(2, 60)
+        (remote / peer.name).write_bytes(b"y" * 100)
+        (remote / name).mkdir()
+        for child in "abc":
+            path = remote / name / child
+            path.write_bytes(b"x" * 1000)
+            os.utime(path, (1_700_000_000,) * 2)
+
+        def mirror(names, amount):
+            job = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, name, "")
+            job.path_pair_id = "one"
+            total = amount + 1974
+            job.total_transfer_state = LftpJobStatus.TransferState(total, 3000, total // 30, 8, 1)
+            for child in names:
+                n = {"a": amount, "b": 985, "c": 989}[child]
+                job.add_active_file_transfer_state(child, LftpJobStatus.TransferState(n, 1000, n // 10, 8, 1))
+            return job
+
+        key = mirror("", 0).file_id
+
+        def children():
+            return owner.get_model_page("one", 10, parent_file_id=key)["records"]
+
+        def finish(child):
+            (stage / name / (child + ".lftp.lftp-pget-status")).unlink()
+            (stage / name / (child + ".lftp")).rename(stage / name / child)
+
+        for process in active, local, sources:
+            process._ScannerProcess__run_inline_scan()
+        poll([])
+        poll([mirror("abc", 600), peer])
+        (stage / name).mkdir()
+        for child in "abc":
+            shutil.copy2(remote / name / child, stage / name / (child + ".lftp"))
+            (stage / name / (child + ".lftp.lftp-pget-status")).write_text("size=1000\n0.pos=138\n")
+        (stage / (peer.name + ".lftp")).write_bytes(b"y" * 60)
+        (stage / (peer.name + ".lftp.lftp-pget-status")).write_text("size=100\n0.pos=60\n")
+        active._ScannerProcess__run_inline_scan()
+        builder = owner._Controller__model_builder
+        builder.request_rebuild()
+        poll([mirror("abc", 780), peer])
+        assert all(row["state"] == "downloading" for row in children())
+        for child in "bc":
+            finish(child)
+        builder.request_rebuild()
+        poll([mirror("a", 840), peer])
+        running = children()
+        assert [row["state"] for row in running] == ["downloading", "queued", "queued"]
+        assert [row["view"]["percent"] for row in running[1:]] == [99, 99]
+        assert all(row["view"]["actions"] == ["stop"] for row in running)
+        target = running[1]["file_id"]
+        poll([mirror("a", 995), peer])
+        finish("a")
+        defer = Controller.MoveFromStagingResult.DEFERRED
+        with ExitStack() as stack, patch.object(owner, "_finalize_staging_child", return_value=defer), \
+                patch.object(owner, "_Controller__move_from_staging", return_value=defer):
+            poll([peer])
+            old = children()
+            assert [row["transferred_size"] for row in old] == [995, 985, 989]
+            assert all(not row["view"]["actions"] and row["local_size"] == 138 for row in old)
+            assert key in owner._pending_completions
+            for row in old:
+                _refuse_pending(owner, row["file_id"])
+            if event == "replacement":
+                (stage / name / "b").rename(tmp_path / "displaced")
+                shutil.copy2(remote / name / "b", stage / name / "b")
+            if event == "expired":
+                stack.enter_context(patch("controller.pending_folder.monotonic", return_value=float("inf")))
+            for process in active, local:
+                process._ScannerProcess__run_inline_scan()
+            seen = False
+            for count in range(61, 65):
+                peer = _running(2, count)
+                poll([peer])
+                assert _record(owner, peer.file_id)["transferred_size"] == count
+                root = _record(owner, key)
+                if root["view"]["status"] != "moving":
+                    assert not seen
+                    continue
+                seen = True
+                assert not root["view"]["actions"] and root["transferred_size"] == 2969
+                rows = children()
+                for row in rows:
+                    _refuse_pending(owner, row["file_id"])
+                _remote(owner, key, False)
+                if event == "same":
+                    for row in rows:
+                        assert row["view"]["status"] == "downloaded" and row["view"]["percent"] == 100
+                        assert row["complete_local_coverage"] and row["local_size"] == 1000
+                        assert not row["final_move_succeeded"] and row["downloaded_timestamp"] is None
+                        assert row["view"]["actions"] == ["extract", "delete_local", "delete_remote", "validate"]
+                else:
+                    assert rows[1]["view"]["percent"] == 99 and not rows[1]["view"]["actions"]
+            assert seen and not (final / name).exists()
+        if event == "same":
+            (stage / name).rename(final / name)
+            for process in active, local:
+                process._ScannerProcess__run_inline_scan()
+            for _ in range(3):
+                poll([peer])
+            assert _record(owner, key)["view"]["status"] == "downloaded"
+            assert all(row["view"]["status"] == "downloaded" and "delete_remote" in row["view"]["actions"]
+                       for row in children())
+            _remote(owner, target, True)
+
+
 _MESSAGE = "completion_mirror_children"
 
 
