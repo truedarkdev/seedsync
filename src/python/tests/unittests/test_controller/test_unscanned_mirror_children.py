@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from controller import Controller
-from lftp import LftpJobStatus
+from lftp import LftpJobStatus, LftpJobStatusParser
 from tests.unittests.test_controller.test_default_mirror_handoff import _default_mirror_controller
 from tests.unittests.test_controller.test_deferred_regular_handoff import _record
 from tests.unittests.test_controller.test_retired_mirror_children import _refuse_pending
@@ -20,6 +20,7 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _dur
 @pytest.mark.parametrize("event", [
     "complete", "fresh", "refreshing", "new_job", "source", "missing", "restart", "stopped", "expired",
     "reset", "early_scan", "changed_owner", "unknown", "zero", "replaced",
+    "rate_only", "rate_without_speed", "rate_changed_total", "rate_reset", "rate_replaced",
 ])
 def test_mirror_child_precedes_first_scan(tmp_path, event):
     with _default_mirror_controller(tmp_path) as (owner, remote, stage, final, active, local, sources, poll, _):
@@ -40,10 +41,26 @@ def test_mirror_child_precedes_first_scan(tmp_path, event):
         def children():
             return {r["name"]: r for r in owner.get_model_page("one", 10, parent_file_id=key)["records"]}
 
+        rate = event.startswith("rate_")
+        if rate:
+            header = f"[1] mirror -c {remote / 'folder'} {stage}/ -- 2997/3000 (99%) 8.0 KiB/s"
+            frame = ("jobs -v\n[0] queue (sftp://user:@host)\nsftp://user:@host/remote\n"
+                     f"Now executing: {header}\n{header}\n\\transfer `a'\n`a'")
+            parser = LftpJobStatusParser()
+            first, = parser.parse(frame + ", got 976 of 1000 (97%) 7.0K/s eta:1s\n")
+            first.path_pair_id = "one"
+            poll([first])
+            assert children()["a"]["transferred_size"] == 976
+            job, = parser.parse(frame + " at 999 (99%) 8.0K/s eta:0s [Receiving data]\n")
+            job.path_pair_id = "one"
+            sample = dict(job.get_active_file_transfer_states())["a"]
+            assert sample.size_local is sample.size_remote is sample.percent_local is None
+            assert sample.speed
         poll([job])
         previous = children()
-        assert previous["a"]["transferred_size"] == 995
-        assert previous["a"]["view"]["percent"] == 99
+        amount, percent = (976, 98) if rate else (995, 99)
+        assert previous["a"]["transferred_size"] == amount
+        assert previous["a"]["view"]["percent"] == percent
         assert previous["b"]["state"] == "queued"
         shutil.copytree(remote / job.name, stage / job.name)
         builder = owner._Controller__model_builder
@@ -55,6 +72,13 @@ def test_mirror_child_precedes_first_scan(tmp_path, event):
         elif event in ("unknown", "zero"):
             value = None if event == "unknown" else 0
             job.add_active_file_transfer_state("a", LftpJobStatus.TransferState(value, 1000, value, None, None))
+        elif event in ("rate_without_speed", "rate_changed_total", "rate_reset"):
+            counters = {
+                "rate_without_speed": (None, None, None, None, None),
+                "rate_changed_total": (None, 2000, None, 100, None),
+                "rate_reset": (0, 1000, 0, 100, None),
+            }[event]
+            job.add_active_file_transfer_state("a", LftpJobStatus.TransferState(*counters))
         elif event == "early_scan":
             active._ScannerProcess__run_inline_scan()
         defer = Controller.MoveFromStagingResult.DEFERRED
@@ -70,8 +94,9 @@ def test_mirror_child_precedes_first_scan(tmp_path, event):
                     state = owner.scans.evidence()
                     assert "one" not in state.remote_pairs and state.remote_progressive.refreshing("one")
                 row = _record(owner, key)
-            if event in ("changed_owner", "unknown", "zero", "early_scan"):
-                assert children()["a"]["transferred_size"] != 995
+            if event in ("changed_owner", "unknown", "zero", "early_scan",
+                         "rate_without_speed", "rate_changed_total", "rate_reset"):
+                assert children()["a"]["transferred_size"] != amount
                 return
             assert row["state"] == "downloading" and row["transferred_size"] == 2997
             handoff = children()
@@ -81,8 +106,8 @@ def test_mirror_child_precedes_first_scan(tmp_path, event):
             assert handoff["a"]["downloading_speed"] is handoff["a"]["eta"] is None
             _refuse_pending(owner, previous["a"]["file_id"])
             assert not move_child.called and not move_root.called
-            assert handoff["a"]["transferred_size"] == 995
-            assert handoff["a"]["view"]["percent"] == 99
+            assert handoff["a"]["transferred_size"] == amount
+            assert handoff["a"]["view"]["percent"] == percent
             assert not handoff["a"]["view"]["actions"]
             assert not handoff["a"]["is_stoppable"] and not handoff["a"]["current_child_active"]
             assert key in owner._pending_completions.folders
@@ -97,7 +122,7 @@ def test_mirror_child_precedes_first_scan(tmp_path, event):
                 poll([replacement])
                 assert children()["a"]["transferred_size"] == 10
                 return
-            if event == "replaced":
+            if event in ("replaced", "rate_replaced"):
                 (stage / job.name).rename(tmp_path / "displaced")
                 shutil.copytree(remote / job.name, stage / job.name)
             elif event == "missing":
@@ -120,8 +145,8 @@ def test_mirror_child_precedes_first_scan(tmp_path, event):
                 poll([])
             else:
                 owner.process()
-            if event not in ("complete", "fresh"):
-                assert children()["a"]["transferred_size"] != 995
+            if event not in ("complete", "fresh", "rate_only"):
+                assert children()["a"]["transferred_size"] != amount
                 return
             assert children()["a"]["view"] == handoff["a"]["view"]
             assert not move_child.called and not move_root.called

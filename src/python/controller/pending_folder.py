@@ -17,6 +17,7 @@ from .final_leaf_inventory import children_by_identity, exact_scan_name, matches
 from .pending_completion_floor import completion_job_identity
 from .placement_completion import MoveBinding
 from .scan.authority import ScanToken, read_scan_token
+from .split_root_progress import percent_of_root
 from .staging_leaf_proof import matches_staging_leaf_metadata, verified_complete_transfer_tree
 
 
@@ -283,8 +284,20 @@ def staged_partial_folders(candidate, pending_ids, allowed, resolve) -> set[str]
     return staged
 
 
+def _matches_child_reading(previous: ModelFile, raw: TransferCounters) -> bool:
+    size, total = previous.transferred_size, previous.remote_size
+    if type(size) is not int or type(total) is not int or not 0 < size < total:
+        return False
+    if raw.size_local is not None:
+        return type(raw.size_local) is int and raw.size_local == size and raw.size_remote == total
+    # A speed-only line can follow the last measured count before the
+    # first scan. Keep only the same job's published byte projection.
+    return (raw.size_remote is None and raw.percent_local is None and type(raw.speed) is int and raw.speed > 0
+            and previous.download_progress == percent_of_root(size, total))
+
+
 def unscanned_mirror_children(old: ModelFile, new: ModelFile, measured: dict[str, TransferCounters]) -> ModelFile | None:
-    """Keep only measurements shared by the last running poll and its published children."""
+    """Keep matching partial readings from the last running mirror."""
     if (not 0 < old.child_count < 64 or old.child_count != new.child_count
             or any(c.is_dir for c in old.iter_children()) or any(c.is_dir for c in new.iter_children())):
         return None
@@ -301,8 +314,7 @@ def unscanned_mirror_children(old: ModelFile, new: ModelFile, measured: dict[str
                 or child.current_child_active or child.complete_local_coverage or child.final_move_succeeded
                 or child.remote_modified_timestamp != previous.remote_modified_timestamp
                 or child.remote_modified_timestamp is None or child.remote_size != previous.remote_size
-                or type(child.remote_size) is not int or raw.size_remote != child.remote_size or type(raw.size_local) is not int
-                or raw.size_local != previous.transferred_size or not 0 < raw.size_local < child.remote_size
+                or not _matches_child_reading(previous, raw)
                 or type(previous.download_progress) is not int or not 0 < previous.download_progress < 100):
             continue
         child.state = previous.state
