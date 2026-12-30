@@ -7,6 +7,11 @@ from typing import Callable, Iterable
 from model import Model, ModelError, ModelFile
 
 
+# LFTP saves PGET checkpoints every 250 ms. Back off to the normal
+# stoppability cadence when a connection has yet to deliver any payload.
+_FIRST_RETRIES = tuple(timedelta(milliseconds=ms) for ms in (250, 500, 1000, 1000))
+
+
 @dataclass
 class ActiveScanDemand:
     ready: set[str] = field(default_factory=set)
@@ -14,6 +19,21 @@ class ActiveScanDemand:
     next_check: datetime | None = None
     awaiting: set[str] = field(default_factory=set)
     seen: set[str] = field(default_factory=set)
+    first_checks: dict[str, int] = field(default_factory=dict)
+    first_due: datetime | None = None
+
+    @staticmethod
+    def _unmeasured(model: Model | None, key: str) -> bool:
+        if model is None:
+            return False
+        try:
+            file = model.get_file(key)
+        except (AttributeError, ModelError):
+            return False
+        return (isinstance(file, ModelFile) and file.file_id == key and not file.is_dir
+                and file.state == ModelFile.State.DOWNLOADING and not file.explicitly_stopped
+                and file.remote_present and file.remote_size is not None and file.remote_size > 0
+                and not file.final_move_pending and file.transferred_size is None)
 
     def await_status(self, roots: Iterable[str] = ()) -> None:
         self.awaiting = set(roots)
@@ -67,9 +87,36 @@ class ActiveScanDemand:
         pending = active - ready
         newly_pending = not pending.issubset(self.pending)
         self.pending = pending
+        for key in self.first_checks.keys() - pending:
+            del self.first_checks[key]
         if not pending:
-            self.next_check = None
-        elif newly_pending or self.next_check is None or now >= self.next_check:
-            force()
-            # LFTP persists pget status snapshots every two seconds.
-            self.next_check = now + timedelta(seconds=2)
+            self.next_check = self.first_due = None
+            return
+
+        # A completed Active pass can arm one earlier check. All active
+        # roots share that wake. Do not retry an unanswered or failed read.
+        if scan is not None:
+            self.first_due = None
+            if getattr(scan, "failed", None) is False:
+                for key in pending:
+                    if self._unmeasured(model, key):
+                        step = self.first_checks.setdefault(key, 0)
+                        if step < len(_FIRST_RETRIES):
+                            due = now + _FIRST_RETRIES[step]
+                            if self.first_due is None or due < self.first_due:
+                                self.first_due = due
+
+        if newly_pending or self.next_check is None or now >= self.next_check:
+            self.first_due = None
+        elif self.first_due is not None and now >= self.first_due:
+            self.first_due = None
+            waiting = [key for key, step in self.first_checks.items()
+                       if step < len(_FIRST_RETRIES) and self._unmeasured(model, key)]
+            if not waiting:
+                return
+            for key in waiting:
+                self.first_checks[key] += 1
+        else:
+            return
+        force()
+        self.next_check = now + timedelta(seconds=2)
