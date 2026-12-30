@@ -1986,12 +1986,12 @@ class ModelBuilder:
         recent = self.__transfer_retention.recent
         recent[row.file_id] = replace(recent[row.file_id], measurement=row.total_transfer_state)
 
-    def continuing_regular_counter(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile) -> bool:
+    def continuing_regular_counter(self, row: TransferStatus, prior: TransferStatus, shown: ModelFile, *,
+                                   retiring_peer: bool = False) -> bool:
         key = row.file_id
-        return (self.__lftp_statuses.get(key) is row and self.__invalidations.regular_rebuild(key)
-                and self.__active_transfer_delta_global_state_is_safe({key})
-                and self.__live_progress_sources().continues(row, prior, shown, self.__pget_local_source(key, key),
-                                                             self.__transfer_retention.recent.get(key)))
+        return (self.__lftp_statuses.get(key) is row and self.__invalidations.regular_rebuild(key, retiring_peer=retiring_peer)
+                and self.__active_transfer_delta_global_state_is_safe({key}) and self.__live_progress_sources().continues(
+                    row, prior, shown, self.__pget_local_source(key, key), self.__transfer_retention.recent.get(key)))
 
     @property
     def __pending_invalidation_tokens(self) -> dict[int, tuple[str, frozenset[str] | None]]:

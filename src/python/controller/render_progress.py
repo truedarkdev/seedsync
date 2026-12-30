@@ -134,6 +134,22 @@ def _disjoint_placements(controller, rows):
     return _Placements(snapshot, tuple(records), tuple(mirrors))
 
 
+def disjoint_regular_retirement(controller, previous, rows):
+    """Bind the removed job, without granting any completion or move authority."""
+    if len(rows) != 1 or len(previous) != 2:
+        return None
+    placements = _disjoint_placements(controller, rows)
+    if placements is None or len(placements.records) != 1 or placements.mirrors:
+        return None
+    record, = placements.records
+    prior = previous.get(record.file_id, ())
+    if (len(prior) != 1 or prior[0].state != TransferStatus.State.RUNNING
+            or prior[0].type is not TransferKind.SEGMENTED or prior[0].id == rows[0].id
+            or record.job != (prior[0].id, prior[0].type.value)):
+        return None
+    return placements
+
+
 def measured_handoff_peer(controller, receipt, row) -> bool:
     """Only a continuing writer beside one independently verified retirement."""
     state = controller._lftp_status

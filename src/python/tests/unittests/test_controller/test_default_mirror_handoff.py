@@ -50,13 +50,13 @@ def test_default_mirror_retirement_publishes_only_verified_stage_coverage(tmp_pa
 
 
 @contextmanager
-def _default_mirror_controller(tmp_path, trace=None, *, diagnostics=None):
+def _default_mirror_controller(tmp_path, trace=None, *, diagnostics=None, additional=()):
     final, remote = tmp_path / "final", tmp_path / "remote"
     final.mkdir()
     remote.mkdir()
     pair = PathPair(str(remote), str(final), name="one", id="one")
     manager = MagicMock()
-    manager.get_enabled_pairs.return_value = [pair]
+    manager.get_enabled_pairs.return_value = [pair, *additional]
     context = startup.TestController()._make_startup_context(
         local_path=None, remote_path=None, path_pair_manager=manager, use_local_path_as_extract_path=True,
     )
@@ -70,7 +70,9 @@ def _default_mirror_controller(tmp_path, trace=None, *, diagnostics=None):
     assert context.config.lftp.staging_path is None
     backend = MagicMock(spec=Lftp)
     backend.last_status_poll_healthy = True
-    scanner = MultiPathLocalScanner([LocalScanner(str(remote), False, path_pair_id="one")])
+    scanner = MultiPathLocalScanner([
+        LocalScanner(item.remote_path, False, path_pair_id=item.id) for item in (pair, *additional)
+    ])
     with patch("controller.controller.create_transfer_backend", return_value=backend), \
             patch("controller.path_pair_runtime.build_remote_scanner", return_value=scanner):
         owner = Controller(context, ControllerPersist())

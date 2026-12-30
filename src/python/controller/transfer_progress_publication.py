@@ -26,6 +26,7 @@ from .pending_completion_floor import (
 )
 from .process_wake import queue_busy
 from .queue_dispatch_registry import QueueDispatchRegistry
+from .render_progress import disjoint_regular_retirement
 from .root_publication import StructuralRootInstall
 from .stop_display_progress import queue_transfer_paths
 from .storage_geometry import configured_transfers_overlap
@@ -310,6 +311,17 @@ class ProgressPublication:
         initial = []
         scanned = set()
         corroborated = set()
+        # A retirement requires the full pass even if the only invalidation
+        # was the census. Publish just the unchanged, disjoint writer first.
+        retiring = None
+        if waiting is None and self._pending and builder.has_only_pending_active_transfer_delta():
+            retiring = disjoint_regular_retirement(controller, previous, rows)
+
+        def retirement_current(row):
+            return (retiring.current(controller) and poll.state.latest is receipt
+                    and poll.state.origin(poll.epoch) is receipt and not poll.state.retry_active
+                    and not controller._Controller__pending_queues and not controller._transfer_settings.pending()
+                    and not queue_busy(controller._Controller__command_queue) and continues(row, True))
 
         def current(row):
             if continues(row, True):
@@ -326,13 +338,18 @@ class ProgressPublication:
                 continue
             prior, job = self._model.published_file_with_job_identity(key)
             from_scan = previous[key][0].total_transfer_state.size_local is None
+            if retiring is not None and (
+                    from_scan or prior is None or not prior.is_stoppable or not retirement_current(row)):
+                continue
             if waiting is not None and (not waiting.disjoint(prior, row) or not prior.is_stoppable):
                 continue
             if (waiting is not None or from_scan) and not continues(row, True):
                 continue
-            if (prior is not None and (job is None or job == (row.id, row.type.value))
-                    and (builder.continuing_regular_counter(row, previous[key][0], prior)
-                         or self._ahead_of_base(builder, row, previous[key][0], prior, job, current))):
+            if prior is None or (job is not None and job != (row.id, row.type.value)):
+                continue
+            previous_row, = previous[key]
+            if (builder.continuing_regular_counter(row, previous_row, prior, retiring_peer=retiring is not None)
+                    or self._ahead_of_base(builder, row, previous_row, prior, job, current)):
                 if prior.is_stoppable:
                     selected.append(row)
                     if from_scan:
@@ -343,6 +360,8 @@ class ProgressPublication:
             raw = {row.file_id: poll.raw[row.file_id] for row in selected}
 
             def confirm(key):
+                if retiring is not None:
+                    return key not in self._pending and retirement_current(self.statuses[key])
                 if key in corroborated:
                     return key not in self._pending and handoff_counter(self.statuses[key], receipt)
                 return key not in self._pending and continues(self.statuses[key], waiting is not None or key in scanned)
@@ -351,7 +370,7 @@ class ProgressPublication:
                                 known=self._contains, stopped=self._authority.stopped,
                                 current=lambda: self._current() and (waiting is None or waiting.current()),
                                 lifecycle=self._authority.root_epoch, before_rebuild=True,
-                                confirm_peer=confirm if waiting is not None or scanned or corroborated else None)
+                                confirm_peer=confirm if waiting is not None or scanned or corroborated or retiring else None)
         if not self.direct.accepted or not self.direct.published:
             return
         # A non-stoppable file cannot own an active overlay. Render just
