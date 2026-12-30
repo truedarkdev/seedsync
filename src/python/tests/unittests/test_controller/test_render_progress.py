@@ -123,6 +123,25 @@ def _blocked(controller, *, deadline=None):
             turn.result(timeout=3)
 
 
+@contextmanager
+def _blocked_across_poll(controller):
+    # A poll due at turn entry can take the guarded worker handoff
+    # instead of rendering. Arm the overlap after real cached intake,
+    # without extending the receipt's lifetime or bypassing scheduling.
+    state = controller._lftp_status
+    consume = state.consume
+
+    def arm(*args, **kwargs):
+        result = consume(*args, **kwargs)
+        assert result.source == "cached_retry" and result.observation.kind == "not_due"
+        state.refresh_at(datetime.now() + timedelta(milliseconds=80))
+        return result
+
+    assert state.expires_at is not None
+    with patch.object(state, "consume", arm), _blocked(controller, deadline=state.expires_at) as turn:
+        yield turn
+
+
 class _Subscriber(VersionOnlyModelListener):
     def __init__(self, model, key):
         self.model = model
@@ -1810,7 +1829,7 @@ def test_advancing_peer_after_partial_harvest(tmp_path, pair, case):
         frame = command.return_value
         stream = _stream(controller, pair)
         command.return_value = _frame_with_count(frame, 40)
-        with _blocked(controller, deadline=datetime.now() + timedelta(milliseconds=80)):
+        with _blocked_across_poll(controller):
             assert listener.ready.wait(1)
             pending = owner.status_future
             assert pending is not None
@@ -2085,7 +2104,7 @@ def test_placement_turn_does_not_hold_continuing_regular_progress(tmp_path, pair
         stage.with_name("second.bin.lftp-pget-status").write_bytes(b"size=100\n0.pos=20\n")
         controller._Controller__local_scan_process.run_loop()
         command.return_value = _frame_with_count(frame, 40)
-        with _blocked(controller, deadline=datetime.now() + timedelta(milliseconds=80)):
+        with _blocked_across_poll(controller):
             assert listener.ready.wait(1), records.snapshot(generation)["render_admissions"]
             pending = owner.status_future
             first = pending.result(timeout=2)
@@ -2243,10 +2262,12 @@ def test_adopt_a_returning_regular_counter_before_placement(tmp_path, pair, chan
 
         command.side_effect = delayed
         try:
-            with _blocked(controller, deadline=datetime.now() + timedelta(milliseconds=80)):
+            with _blocked_across_poll(controller):
                 assert entered.wait(1)
-                pending = owner.status_future
                 assert [model.published_file(k).transferred_size for k in keys] == [40] * len(keys)
+            # The worker may signal entry before submit() binds its future.
+            pending = owner.status_future
+            assert pending is not None and not pending.done()
         finally:
             release.set()
         second = pending.result(timeout=2)
