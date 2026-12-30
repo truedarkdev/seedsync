@@ -245,6 +245,7 @@ class CandidatePublication:
 
     def retired_publication(
             self, file: ModelFile, identity: tuple[int, str], *, renew_preview: bool = False,
+            renew_children: bool = False,
     ) -> ModelFile | None:
         """Only an intact, current poll can detach a previously published writer."""
         key, rows = file.file_id, self.transfer.rows
@@ -259,10 +260,14 @@ class CandidatePublication:
         census = state.origin(rows.epoch)
         # A healthy cached census can maintain an existing verified preview,
         # but cannot establish a retirement or start a preview.
-        standing = renew_preview and rows.intake.source in ("cached_retry", "cached_idle")
+        standing = (renew_preview or renew_children) and rows.intake.source in ("cached_retry", "cached_idle")
+        # Idle intake supplies a new empty list. Only an existing child
+        # measurement may survive this alias of the same authoritative census.
+        idle_children = (renew_children and rows.intake.source == "cached_idle" and state.idle_authoritative
+                         and rows.intake.rows == [] and state.rows == [])
         if (not (rows.intake.accepted_snapshot or standing)
                 or census is None or not census.complete or census is not state.latest
-                or census.statuses is not rows.intake.rows or census.unobserved
+                or (not idle_children and census.statuses is not rows.intake.rows) or census.unobserved
                 or not custody().census_current()
                 or key in rows.raw_index or key in self.evidence.poll.active
                 or file.name in self.evidence.poll.unscoped

@@ -10,7 +10,7 @@ from time import monotonic
 from typing import Callable, NamedTuple, Protocol
 
 from model import ModelError, ModelFile
-from model.transfer import FOLDER_KINDS, TransferKind
+from model.transfer import FOLDER_KINDS, TransferCounters, TransferKind
 from system import SystemFile
 
 from .final_leaf_inventory import children_by_identity, exact_scan_name, matches_portable_final_identity
@@ -54,12 +54,29 @@ class MirrorRetirement(NamedTuple):
         return visible.get(key) is remote and observed.get(key, remote) is remote
 
 
+class UnscannedChildren(NamedTuple):
+    row: ModelFile
+    directory: tuple[int, int, int]
+    measured: dict[str, TransferCounters]
+
+
 class FolderHandoffs:
     """Bridge the last running poll to Local verification, never to placement."""
 
     def __init__(self) -> None:
         self._waiting: dict[str, tuple[str, str | None, ScanToken, float]] = {}
         self._mirrors: dict[str, MirrorRetirement] = {}
+        self._unscanned: dict[str, UnscannedChildren] = {}
+
+    def unscanned(self, row: ModelFile) -> UnscannedChildren | None:
+        entry = self._unscanned.get(row.file_id)
+        return entry if entry is not None and entry.row is row else None
+
+    def remember_unscanned(self, row: ModelFile, directory: tuple[int, int, int],
+                           measurements: dict[str, TransferCounters]) -> None:
+        # A stale candidate cannot renew the wait. Only a published object
+        # can become the exact input of the next replacement.
+        self._unscanned[row.file_id] = UnscannedChildren(row, directory, measurements)
 
     def mirror(self, file_id: str) -> MirrorRetirement | None:
         return self._mirrors.get(file_id)
@@ -82,6 +99,7 @@ class FolderHandoffs:
         return file_id in self._waiting
 
     def discard(self, file_id: str) -> None:
+        self._unscanned.pop(file_id, None)
         self._waiting.pop(file_id, None)
         self._mirrors.pop(file_id, None)
 
@@ -109,6 +127,7 @@ class FolderHandoffs:
 
     def retire(self, file_id: str, name: str, pair: str | None, job: object, scanner: object,
                binding: MoveBinding | None = None, *, remote_scans=None, builder=None) -> None:
+        self._unscanned.pop(file_id, None)
         self._mirrors.pop(file_id, None)
         identity = completion_job_identity(job)
         if identity is None or identity[1] not in {kind.value for kind in FOLDER_KINDS}:
@@ -156,6 +175,7 @@ class FolderHandoffs:
             # The wake is consumed once. Keep the original scanner floor
             # until retirement is revoked, replaced or settled.
             self._waiting.pop(key)
+            self._unscanned.pop(key, None)
             changed = True
         return changed
 
@@ -167,27 +187,33 @@ class FolderEvidence(Enum):
 
     @classmethod
     def read(cls, file, resolve):
+        return cls.inspect(file, resolve)[0]
+
+    @classmethod
+    def inspect(cls, file, resolve) -> tuple[FolderEvidence, tuple[int, int, int] | None]:
         """Only positive absence of both paths permits forgetting a missing folder."""
         if not callable(resolve):
-            return cls.UNKNOWN
+            return cls.UNKNOWN, None
         paths = resolve(file.full_path, file.path_pair_id)
         if not isinstance(paths, tuple) or len(paths) != 4:
-            return cls.UNKNOWN
+            return cls.UNKNOWN, None
         try:
             staged = os.lstat(paths[2])
         except FileNotFoundError:
             pass
         except OSError:
-            return cls.UNKNOWN
+            return cls.UNKNOWN, None
         else:
-            return cls.STAGED if stat.S_ISDIR(staged.st_mode) else cls.UNKNOWN
+            if stat.S_ISDIR(staged.st_mode):
+                return cls.STAGED, (staged.st_dev, staged.st_ino, staged.st_ctime_ns)
+            return cls.UNKNOWN, None
         try:
             os.lstat(paths[3])
         except FileNotFoundError:
-            return cls.ABSENT
+            return cls.ABSENT, None
         except OSError:
             pass
-        return cls.UNKNOWN
+        return cls.UNKNOWN, None
 
 
 def waiting_folder(file: ModelFile) -> bool:
@@ -255,6 +281,35 @@ def staged_partial_folders(candidate, pending_ids, allowed, resolve) -> set[str]
         if waiting_folder(file) and FolderEvidence.read(file, resolve) is FolderEvidence.STAGED:
             staged.add(file_id)
     return staged
+
+
+def unscanned_mirror_children(old: ModelFile, new: ModelFile, measured: dict[str, TransferCounters]) -> ModelFile | None:
+    """Keep only measurements shared by the last running poll and its published children."""
+    if (not 0 < old.child_count < 64 or old.child_count != new.child_count
+            or any(c.is_dir for c in old.iter_children()) or any(c.is_dir for c in new.iter_children())):
+        return None
+    before = {child.file_id: child for child in old.iter_children()}
+    row = new.detached_snapshot()
+    retained = False
+    for child in row.iter_children():
+        previous = before.get(child.file_id)
+        raw = measured.get(child.name)
+        if (previous is None or raw is None or previous.state != ModelFile.State.DOWNLOADING
+                or child.state != ModelFile.State.DEFAULT or child.transferred_size is not None
+                or child.download_progress is not None or not child.remote_present or not previous.remote_present
+                or previous.local_present or child.local_present or child.explicitly_stopped or previous.explicitly_stopped
+                or child.current_child_active or child.complete_local_coverage or child.final_move_succeeded
+                or child.remote_modified_timestamp != previous.remote_modified_timestamp
+                or child.remote_modified_timestamp is None or child.remote_size != previous.remote_size
+                or type(child.remote_size) is not int or raw.size_remote != child.remote_size or type(raw.size_local) is not int
+                or raw.size_local != previous.transferred_size or not 0 < raw.size_local < child.remote_size
+                or type(previous.download_progress) is not int or not 0 < previous.download_progress < 100):
+            continue
+        child.state = previous.state
+        child.transferred_size = previous.transferred_size
+        child.download_progress = previous.download_progress
+        retained = True
+    return row if retained else None
 
 
 def retain_queued_measurement(old: ModelFile, row: ModelFile, custody: tuple) -> None:

@@ -1,0 +1,135 @@
+"""A mirror can finish before the first scanner visit to its staging directory."""
+
+import os
+import shutil
+import sys
+from contextlib import ExitStack
+from unittest.mock import patch
+
+import pytest
+
+from controller import Controller
+from lftp import LftpJobStatus
+from tests.unittests.test_controller.test_default_mirror_handoff import _default_mirror_controller
+from tests.unittests.test_controller.test_deferred_regular_handoff import _record
+from tests.unittests.test_controller.test_retired_mirror_children import _refuse_pending
+from tests.unittests.test_controller.test_scan.test_partial_coverage import _during_local_scan
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native staging")
+@pytest.mark.parametrize("event", [
+    "complete", "fresh", "refreshing", "new_job", "source", "missing", "restart", "stopped", "expired",
+    "reset", "early_scan", "changed_owner", "unknown", "zero", "replaced",
+])
+def test_mirror_child_precedes_first_scan(tmp_path, event):
+    with _default_mirror_controller(tmp_path) as (owner, remote, stage, final, active, local, sources, poll, _):
+        job = LftpJobStatus(1, LftpJobStatus.Type.MIRROR, LftpJobStatus.State.RUNNING, "folder", "")
+        job.path_pair_id = "one"
+        job.total_transfer_state = LftpJobStatus.TransferState(2997, 3000, 100, 8, 1)
+        job.add_active_file_transfer_state("a", LftpJobStatus.TransferState(995, 1000, 99, 8, 1))
+        key = job.file_id
+        (remote / job.name).mkdir()
+        for name in "abc":
+            path = remote / job.name / name
+            path.write_bytes(b"x" * 1000)
+            os.utime(path, (1700000000,) * 2)
+        for process in active, local, sources:
+            process._ScannerProcess__run_inline_scan()
+        poll([])
+
+        def children():
+            return {r["name"]: r for r in owner.get_model_page("one", 10, parent_file_id=key)["records"]}
+
+        poll([job])
+        previous = children()
+        assert previous["a"]["transferred_size"] == 995
+        assert previous["a"]["view"]["percent"] == 99
+        assert previous["b"]["state"] == "queued"
+        shutil.copytree(remote / job.name, stage / job.name)
+        builder = owner._Controller__model_builder
+        assert builder.get_local_source_root(key) is builder.get_active_source_root(key) is None
+        model = owner._Controller__model
+        assert model.published_file_job_identity(key) == (1, "mirror")
+        if event == "changed_owner":
+            job.id = 7
+        elif event in ("unknown", "zero"):
+            value = None if event == "unknown" else 0
+            job.add_active_file_transfer_state("a", LftpJobStatus.TransferState(value, 1000, value, None, None))
+        elif event == "early_scan":
+            active._ScannerProcess__run_inline_scan()
+        defer = Controller.MoveFromStagingResult.DEFERRED
+        with patch.object(owner, "_finalize_staging_child", return_value=defer) as move_child, \
+                patch.object(owner, "_Controller__move_from_staging", return_value=defer) as move_root:
+            with ExitStack() as scans:
+                if event == "refreshing":
+                    (remote / "a-remote").write_bytes(b"other")
+                    scans.enter_context(patch.object(sources, "run_loop", sources._ScannerProcess__run_inline_scan))
+                    scans.enter_context(_during_local_scan(sources, "a-remote"))
+                poll([])
+                if event == "refreshing":
+                    state = owner.scans.evidence()
+                    assert "one" not in state.remote_pairs and state.remote_progressive.refreshing("one")
+                row = _record(owner, key)
+            if event in ("changed_owner", "unknown", "zero", "early_scan"):
+                assert children()["a"]["transferred_size"] != 995
+                return
+            assert row["state"] == "downloading" and row["transferred_size"] == 2997
+            handoff = children()
+            assert handoff["b"]["transferred_size"] is handoff["c"]["transferred_size"] is None
+            assert handoff["a"]["file_id"] == previous["a"]["file_id"]
+            assert not handoff["a"]["local_present"] and not handoff["a"]["complete_local_coverage"]
+            assert handoff["a"]["downloading_speed"] is handoff["a"]["eta"] is None
+            _refuse_pending(owner, previous["a"]["file_id"])
+            assert not move_child.called and not move_root.called
+            assert handoff["a"]["transferred_size"] == 995
+            assert handoff["a"]["view"]["percent"] == 99
+            assert not handoff["a"]["view"]["actions"]
+            assert not handoff["a"]["is_stoppable"] and not handoff["a"]["current_child_active"]
+            assert key in owner._pending_completions.folders
+            if event == "refreshing":
+                return
+            builder.request_rebuild()
+            if event == "new_job":
+                replacement = LftpJobStatus(7, job.type, job.state, job.name, "")
+                replacement.path_pair_id = "one"
+                replacement.total_transfer_state = LftpJobStatus.TransferState(10, 3000, 0, 8, 1)
+                replacement.add_active_file_transfer_state("a", LftpJobStatus.TransferState(10, 1000, 1, 8, 1))
+                poll([replacement])
+                assert children()["a"]["transferred_size"] == 10
+                return
+            if event == "replaced":
+                (stage / job.name).rename(tmp_path / "displaced")
+                shutil.copytree(remote / job.name, stage / job.name)
+            elif event == "missing":
+                (stage / job.name).rename(tmp_path / "displaced")
+            elif event == "restart":
+                local._ScannerProcess__session_token = "new-session"
+            elif event == "source":
+                os.utime(remote / job.name / "a", (1600000000,) * 2)
+                sources._ScannerProcess__run_inline_scan()
+            elif event == "reset":
+                (stage / job.name / "a").rename(stage / job.name / "a.lftp")
+                (stage / job.name / "a.lftp.lftp-pget-status").write_text("size=1000\n0.pos=0\n")
+                active._ScannerProcess__run_inline_scan()
+            elif event == "stopped":
+                owner._Controller__persist.stopped_file_names.add(key)
+            if event == "expired":
+                with patch("controller.pending_folder.monotonic", return_value=float("inf")):
+                    owner.process()
+            elif event == "fresh":
+                poll([])
+            else:
+                owner.process()
+            if event not in ("complete", "fresh"):
+                assert children()["a"]["transferred_size"] != 995
+                return
+            assert children()["a"]["view"] == handoff["a"]["view"]
+            assert not move_child.called and not move_root.called
+            _refuse_pending(owner, previous["a"]["file_id"])
+            assert not (final / job.name).exists()
+            assert (stage / job.name / "a").read_bytes() == b"x" * 1000
+            local._ScannerProcess__run_inline_scan()
+            poll([])
+            assert children()["a"]["view"]["visible_status"] == "downloaded"
+            assert children()["a"]["view"]["percent"] == 100
+            assert (final / job.name / "a").read_bytes() == b"x" * 1000

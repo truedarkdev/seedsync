@@ -32,7 +32,7 @@ from .model_diff_publication import (
 from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
 from .pending_folder import FolderEvidence, MirrorRetirement, credit_moving_checkpoint, retains_activity, verified_active_mirror
-from .pending_folder import retain_queued_measurement
+from .pending_folder import retain_queued_measurement, unscanned_mirror_children
 from .regular_handoff import deferred_regular_row, project_regular_handoff, retains_unread_preview, unchanged_stage
 from .pending_completion_proof import (
     CompletionRoute,
@@ -228,6 +228,46 @@ class CandidateDiff:
             return None
         return self.candidate.retired_publication(new, retired.identity)
 
+    def _unscanned_mirror(self, old: ModelFile, new: ModelFile, directory: tuple[int, int, int]) -> ModelFile | None:
+        """A staged directory kept the root visible before its first Local or Active visit."""
+        key, pair = new.file_id, new.path_pair_id
+        previous = self.pending.folders.unscanned(old)
+        retired = self.pending.folders.mirror(key)
+        controller, candidate = self.moves.controller, self.candidate
+        if (pair is None or retired is None or key not in self.pending.folders
+                or old.local_present or old.local_size is not None or new.local_present
+                or old.explicitly_stopped or new.explicitly_stopped or new.current_child_active
+                or old.remote_modified_timestamp != new.remote_modified_timestamp
+                or retired.custody is not None or retired.stage_adopted or candidate.choice.pair.build is not None
+                or controller._path_pair_refresh.requested or self.moves.attempts.pre_admitted(key)
+                or retired.binding != move_publication_binding(controller, key, pair)
+                or retired.baseline[0] != controller._Controller__local_scan_process.session_token
+                or candidate.model_builder.get_active_source_root(key) is not None
+                or (previous is not None and previous.directory != directory)
+                or candidate.retired_publication(new, retired.identity, renew_children=previous is not None) is None):
+            return None
+        remote, local = candidate.source_roots(new)
+        if local is not None or not retired.matches_source(
+                remote, controller.scans.evidence().remote_progressive, controller._Controller__remote_scan_process):
+            return None
+        if previous is not None:
+            measured = previous.measured
+        else:
+            if (candidate.transfer.retired.identities.get(key) != retired.identity
+                    or candidate.folders.model.published_file_job_identity(key) != retired.identity):
+                return None
+            prior = [r for r in candidate.transfer.progress.prior if r.file_id == key]
+            if (len(prior) != 1 or prior[0].state != TransferStatus.State.RUNNING
+                    or (prior[0].id, prior[0].type.value) != retired.identity):
+                return None
+            measured = dict(prior[0].get_active_file_transfer_states())
+            if len(measured) >= 64:
+                return None
+        row = unscanned_mirror_children(old, new, measured)
+        if row is not None:
+            self.pending.folders.remember_unscanned(row, directory, measured)
+        return row
+
     def _accepted_mirror_scan(self, new: ModelFile, retired: MirrorRetirement,
                               remote: SystemFile | None, local: SystemFile | None) -> bool:
         proof = self.moves.controller.scans.proof(new, allow_reconciled=True)
@@ -389,8 +429,9 @@ class CandidateDiff:
             and pending.contains_scope(new_file.full_path, new_file.path_pair_id)
             and new_file.file_id not in self.moves.recovering
         )
-        folder_evidence = (
-            FolderEvidence.read(new_file, self.moves.resolve_folder) if folder_missing_from_scan else FolderEvidence.UNKNOWN
+        folder_evidence, directory = (
+            FolderEvidence.inspect(new_file, self.moves.resolve_folder) if folder_missing_from_scan
+            else (FolderEvidence.UNKNOWN, None)
         )
         staged_partial = (
             new_file is not None and new_file.file_id in self.moves.staged_partial
@@ -426,9 +467,14 @@ class CandidateDiff:
         )
         if (reason is None and change == ModelDiff.Change.UPDATED and old_file is not None
                 and new_file is not None and new_file.state == ModelFile.State.DOWNLOADING
-                and self.candidate.transfer.evictions is not None
-                and new_file.file_id in self.candidate.transfer.evictions.file_ids
+                and ((self.candidate.transfer.evictions is not None
+                      and new_file.file_id in self.candidate.transfer.evictions.file_ids)
+                     or (folder_evidence is FolderEvidence.STAGED and pending.folders.unscanned(old_file) is not None))
                 and new_file.file_id not in self.moves.parked and new_file.file_id not in self.moves.recovering):
+            if directory is not None:
+                row = self._unscanned_mirror(old_file, new_file, directory)
+                if row is not None:
+                    return PreparedDiff(floor_disposition, floor_reset, True, presentation_only=row)
             row = self._deferred_mirror(old_file, new_file) if new_file.is_dir else deferred_regular_row(
                 old_file, new_file, self.candidate, regular_authority(self.moves.controller, pending),
             )
