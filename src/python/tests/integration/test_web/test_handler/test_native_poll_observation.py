@@ -239,6 +239,7 @@ def test_implicit_stage_handoff(tmp_path, event):
     import shutil
     import sys
     from contextlib import ExitStack
+    from datetime import datetime, timedelta
     from unittest.mock import patch
 
     import pexpect
@@ -354,6 +355,10 @@ def test_implicit_stage_handoff(tmp_path, event):
         active, local, sources = owner.path_runtime.capture()._processes()
 
         def poll(rows, complete=True):
+            runtime = owner._Controller__lftp_owner
+            assert runtime.status_future is None
+            read = backend._Lftp__run_command if native else backend._status_with_private_census
+            requests = read.call_count
             if native:
                 header = [f"[{row.id}] pget -c {remote / row.name} -o {stage}/" for row in rows]
                 lead = "Now executing: " + "\n-".join(h + " -- 2.5 MiB/s" for h in header) + "\n"
@@ -370,7 +375,11 @@ def test_implicit_stage_handoff(tmp_path, event):
                 backend._status_with_private_census.return_value = (rows, True, complete)
             owner._lftp_status.refresh_at()
             assert owner._get_lftp_status_snapshot() is None
-            result = owner._Controller__lftp_owner.status_future.result(timeout=3)
+            future = runtime.status_future
+            assert future is not None
+            result = future.result(timeout=3)
+            assert result.healthy and read.call_count == requests + 1
+            assert [(r.id, r.file_id) for r in result.statuses] == [(r.id, r.file_id) for r in rows]
             if event == "precision_new_read" and result.staged_display:
                 os.utime(target, ns=(second + 1, second + 1))
                 active._ScannerProcess__run_inline_scan()
@@ -382,7 +391,13 @@ def test_implicit_stage_handoff(tmp_path, event):
                 target.rename(temp)
                 sidecar.write_text("size=100\n0.pos=20\n")
                 active._ScannerProcess__run_inline_scan()
-            owner.process()
+            # Each response belongs to one explicit request. A slow handoff
+            # must not submit another read of this same scripted frame.
+            assert runtime.status_future is future
+            with patch("controller.lftp_status_intake.accepted_status_poll_deadline",
+                       return_value=datetime.now() + timedelta(minutes=1)):
+                owner.process()
+            assert runtime.status_future is None and read.call_count == requests + 1
             assert owner._lftp_status.adopted.statuses is result.statuses and result.complete == complete
             return result
 
