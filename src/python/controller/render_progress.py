@@ -46,6 +46,23 @@ class _Root:
     epoch: int
     active: TransferStatus
     initial: SystemFile | None = None
+    adopted_preview: bool = False
+
+
+def _disjoint_preview(model, paths, prior, statuses):
+    """Validate path separation against the entire adopted membership."""
+    if len(statuses) > 64:
+        return False
+    routes = {}
+    for row in statuses:
+        file = model.published_file(row.file_id)
+        route = queue_transfer_paths(file, paths) if file is not None else None
+        if (route is None or row.remote_path != route[0]
+                or row.local_path != posixpath.dirname(route[1]).rstrip("/") + "/"):
+            return False
+        routes[row.file_id] = route
+    own = routes.pop(prior.file_id)
+    return not any(configured_transfers_overlap(own, other) for other in routes.values())
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -259,6 +276,21 @@ class RenderProgress:
                     trace.skip("behind_overlay")
                     continue
                 prior, shown = previous[key][0], model.get_file(key)
+            elif fresh and not resumed and jobs.get(key) == (prior.id, prior.type.value):
+                # A cached partial preview may be the very poll now adopted.
+                # Its published counters lead the builder's retained receipt.
+                base = model.get_file(key)
+                overlay = model.active_progress_overlay(key)
+                if (type(base.transferred_size) is int and base.transferred_size < shown.transferred_size
+                        and overlay is not None and overlay.transferred_size == shown.transferred_size
+                        and len(previous.get(key, ())) == 1
+                        and model.matching_active_progress_overlays(
+                            {key: (overlay, jobs[key])}, controller.transfer_lifecycle.epoch)
+                        and builder.preview_regular(prior, previous[key][0], base, initial=initial)
+                        and _disjoint_preview(model, controller._placement_paths, prior, receipt.statuses)):
+                    roots[key] = _Root(previous[key][0], base, controller.transfer_lifecycle.epoch(key),
+                                       active, initial, adopted_preview=True)
+                    continue
             roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), active, initial)
         consumed = {row.file_id for row in transfer.rows.consumed}
         if placements is not None and len(roots) != len(seen):
@@ -454,7 +486,7 @@ class RenderProgress:
 
     def _owns(self, root, row):
         if root.initial is None:
-            return self.continues(row, self.receipt is None)
+            return self.continues(row, self.receipt is None or root.adopted_preview)
         return (self.builder.get_active_source_root(row.file_id) is root.initial
                 and self.builder.get_local_source_root(row.file_id) is None
                 and self.continues(row, True, initial=root.initial))

@@ -29,6 +29,8 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
     keys = [ModelFile.build_file_id(n, p) for p, n in rows]
     model = controller._Controller__model
     waiting = [("one", "waiting.bin"), (pair, "next.bin")]
+    if single and queued:
+        waiting.pop()
     for p, n in [*rows, *waiting]:
         (root / p / "remote" / n).write_bytes(b"x" * 100)
     controller._Controller__remote_scan_process.run_loop()
@@ -54,14 +56,14 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         command.return_value = measured.rsplit("\n", 2)[0] + "\n"
     if queued:
         lines = command.return_value.splitlines(keepends=True)
-        lines.insert(4, "\tCommands queued:\n" + "".join(
+        lines.insert(3 if single else 4, "\tCommands queued:\n" + "".join(
             f"\t{i}. pget -c {root / p / 'remote' / n} -o {root / p / 'stage'}/\n"
             for i, (p, n) in enumerate(waiting, 1)))
         command.return_value = "".join(lines)
     if mirror:
         lines = command.return_value.splitlines(keepends=True)
         job = f"[5] mirror -c {root / 'one' / 'remote' / 'peer'} {root / 'one' / 'stage'}/"
-        lines.insert(4, f"\t-{job} -- 40/100 (40%)\n")
+        lines.insert(3 if single else 4, f"\t-{job} -- 40/100 (40%)\n")
         lines.append(f" {job}  -- 40/100 (40%)\n")
         lines.append("\\transfer `payload.bin'\n`payload.bin', got 40 of 100 (40%)\n")
         command.return_value = "".join(lines)
@@ -71,7 +73,7 @@ def _seed(controller, root, pair, *, queued=False, mirror=False, counterless=Fal
         result = backend.poll_transfers()
         assert result.complete and result.healthy
         assert [row.file_id for row in result.statuses if row.file_id in keys] == keys
-        assert len(result.statuses) == len(keys) + 2 * queued + mirror
+        assert len(result.statuses) == len(keys) + len(waiting) * queued + mirror
         state.accept_native(result, controller._Controller__progress_publication_epoch, "initial")
         return result.statuses, True
 
@@ -2467,3 +2469,136 @@ def test_fresh_regular_progress_during_queued_peer_rebuild(tmp_path, pair, chang
         assert state.adopted.statuses is fresh.statuses and command.call_count == 1
         if change == "steady":
             assert [model.published_file(k).transferred_size for k in keys] == [40, 40]
+
+
+@pytest.mark.parametrize("pair,change", [
+    (pair, change) for pair in ("one", "two") for change in (
+        "steady", "initial_zero", "overlap", "stop", "changed_queue", "replacement", "changed_mirror",
+        "zero", "late_epoch", "session", "expired", "scan", "source", "disabled",
+    )
+] + [("one", "two_slots")])
+def test_fresh_mixed_render_reuses_a_verified_base(tmp_path, pair, change):
+    from common import Constants, PerformanceDiagnosticsCollector
+    from controller import render_progress
+    from controller.peer_observation import PeerObservations
+
+    with _downloads(tmp_path) as controller:
+        def initial(rows):
+            active = controller._Controller__active_scanner
+            controller._Controller__context.config.lftp.use_temp_file = True
+            active._MultiPathActiveScanner__use_temp_file = True
+            for scanner in active._MultiPathActiveScanner__scanners.values():
+                scanner.set_lftp_temp_suffix(Constants.LFTP_TEMP_FILE_SUFFIX)
+            active.set_active_files([(n, p, p) for p, n in rows])
+            for p, name in rows:
+                root = tmp_path / p / "stage" / (name + ".lftp")
+                root.write_bytes(b"x" * 50)
+                root.with_name(root.name + ".lftp-pget-status").write_text(
+                    "size=100\n0.pos=0\n0.limit=50\n1.pos=50\n1.limit=100\n")
+            controller._Controller__active_scan_process.run_loop()
+
+        startup = change in ("initial_zero", "two_slots")
+        keys, command = _seed(controller, tmp_path, pair, queued=True, mirror=True, single=change == "two_slots",
+                              initial=initial if startup else None)
+        controller._Controller__context.performance_diagnostics = metrics = PerformanceDiagnosticsCollector(
+            lambda: change != "disabled")
+        generation = metrics.duration_generation()
+        controller.peer_observations = records = PeerObservations()
+        model = controller._Controller__model
+        owner = controller._Controller__lftp_owner
+        state = owner.status
+        queued = controller._Controller__pending_queues
+        for key, dispatch in queued.items():
+            queued.acknowledge_queue(key, dispatch, LftpCompletion("accepted"))
+        frame = command.return_value
+        command.return_value = _frame_with_count(frame, 40)
+        listener = _Subscriber(model, keys[-1])
+        model.add_listener(listener)
+        with _blocked(controller):
+            assert listener.ready.wait(1)
+            pending = owner.status_future
+            first = pending.result(timeout=2)
+            assert first.healthy and first.complete and len(first.statuses) == (3 if change == "two_slots" else 5)
+        assert command.call_count == 1 and owner.status_future is pending and not owner.placement_turn_due
+        assert model.get_file(keys[-1]).transferred_size == 20
+        assert model.published_file(keys[-1]).transferred_size == 40
+        if startup:
+            assert model.published_file(keys[-1]).local_size == 0
+        response = _frame_with_count(frame, 0 if change == "zero" else 60)
+        if change == "replacement":
+            response = response.replace("[4]", "[8]")
+        if change == "changed_mirror":
+            response = response.replace("[5]", "[9]")
+        entered, release = Event(), Event()
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            assert release.wait(4)
+            return response
+
+        def paths(file, roots):
+            route = configured(file, roots)
+            if change == "overlap" and file.file_id == mirror:
+                return route[:2] + (configured(model.get_file(keys[0]), roots)[1],)
+            return route
+
+        mirror = ModelFile.build_file_id("peer", "one")
+        configured = render_progress.queue_transfer_paths
+        command.side_effect = delayed
+        stream = _stream(controller, pair)
+        listener.ready.clear()
+        advancing = change in ("steady", "initial_zero", "overlap", "disabled", "two_slots")
+        try:
+            with patch.object(render_progress, "queue_transfer_paths", paths), _blocked(controller) as turn:
+                assert state.adopted.statuses is first.statuses
+                assert entered.wait(1), records.snapshot(generation)["render_admissions"]
+                if change == "stop":
+                    controller._Controller__persist.stopped_file_names.add(keys[-1])
+                elif change == "changed_queue":
+                    queued.next_sequence(next(iter(queued)))
+                elif change == "session":
+                    controller._Controller__active_scan_process._ScannerProcess__session_token = "new"
+                elif change == "late_epoch":
+                    controller.transfer_lifecycle.epochs[keys[-1]] += 1
+                elif change == "expired":
+                    state.expires_at = datetime.min
+                elif change == "scan":
+                    controller._Controller__active_scan_process.run_loop()
+                elif change == "source":
+                    controller._Controller__model_builder.get_local_source_root(keys[-1]).status_sidecar_ready = False
+                release.set()
+                assert listener.ready.wait(.55 if advancing else .09) is advancing, records.snapshot(generation)
+                assert not turn.done() and command.call_count == 2
+                followup = owner.status_future
+                assert followup is not None and followup is not pending
+                second = followup.result(timeout=2)
+                assert second.complete and second.healthy
+                assert state.adopted.statuses is first.statuses and state.latest is None
+                assert not controller._completion_custody().census_current()
+                assert model.published_file(keys[-1]).transferred_size == (60 if advancing else 40)
+                if change == "overlap":
+                    assert model.published_file(keys[0]).transferred_size == 40
+                if advancing:
+                    event = json.loads(next(stream).split("data: ", 1)[1])
+                    assert any(row["file_id"] == keys[-1] and row["transferred_size"] == 60 for row in event["records"])
+        finally:
+            release.set()
+            stream.close()
+        if advancing or change == "zero":
+            assert owner.status_future is followup
+            assert model.published_file(keys[-1]).transferred_size == (60 if advancing else 40)
+            consume = state.consume
+
+            def settle(*args, **kwargs):
+                result = consume(*args, **kwargs)
+                if result.fresh_healthy:
+                    state.refresh_at(state.expires_at)
+                return result
+
+            with patch.object(state, "consume", settle), _blocked(controller):
+                assert state.adopted.statuses is second.statuses
+            assert command.call_count == 2
+            assert model.published_file(keys[-1]).transferred_size == (60 if advancing else 0)
+        if advancing:
+            values = [size for _, size in listener.records]
+            assert values == sorted(values)
