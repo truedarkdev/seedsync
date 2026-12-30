@@ -31,6 +31,7 @@ from .process_wake import queue_busy
 from .queue_render import QueueRender, active_generation_snapshot
 from .render_admission import RenderAdmission
 from .render_diagnostics import render_observations
+from .split_root_progress import percent_of_root
 from .stop_display_progress import queue_transfer_paths
 from .storage_geometry import configured_transfers_overlap
 from .transfer_status_runtime import TransferStatusRuntime
@@ -591,6 +592,7 @@ class RenderProgress:
         timing = self.owner.status.native_observation
         native_poll.stamp(timing, "preview_started_ns")
         accepted, eligible, excluded, seen = {}, [], [], set()
+        rounded = False
         for row, identity in zip(result.statuses, result.rows, strict=True):
             key = row.file_id
             if (key in seen or key in self.controller._pending_completions
@@ -623,15 +625,23 @@ class RenderProgress:
                     or raw.percent_local != raw.size_local * 100 // raw.size_remote):
                 self.trace.projection(self.builder, row, root.row, root.shown)
                 return False
-            if raw.percent_local < shown.download_progress:
-                self.trace.record("observe", "percent_regression")
-                return False
             if job not in (None, (row.id, row.type.value)):
                 self.trace.record("observe", "job_changed")
                 return False
             if raw.size_local < shown.transferred_size or raw.size_local < root.active.total_transfer_state.size_local:
                 self.trace.record("observe", "bytes_regression")
                 return False
+            percent = raw.percent_local
+            if percent < shown.download_progress:
+                # The PGET floor rounds whole-file bytes while the engine
+                # truncates. Both counts must justify the same visible value.
+                if not (percent + 1 == shown.download_progress < 100
+                        and percent_of_root(shown.transferred_size, raw.size_remote) == shown.download_progress
+                        and percent_of_root(raw.size_local, raw.size_remote) == shown.download_progress):
+                    self.trace.record("observe", "percent_regression")
+                    return False
+                percent = shown.download_progress
+                rounded = True
             if not checkpoint or not self.builder.preview_regular(row, root.row, root.shown, initial=root.initial):
                 # This same-job reading lacks a file-local proof. Keep its
                 # overlay untouched and leave this poll for ordinary intake.
@@ -643,7 +653,7 @@ class RenderProgress:
                 excluded.append(row)
                 continue
             eligible.append(row)
-            accepted[key] = ActiveProgressOverlay(raw.percent_local, raw.size_local, raw.speed, raw.eta)
+            accepted[key] = ActiveProgressOverlay(percent, raw.size_local, raw.speed, raw.eta)
         if excluded and (not eligible or not self._disjoint(eligible, excluded)):
             return False
         admission = admit_direct_root_counters(eligible, accepted,
@@ -674,10 +684,11 @@ class RenderProgress:
             native_poll.stamp(timing, "preview_published_ns")
         # A mirror carries child observations, and an unreadable regular
         # row may carry a reset. Leave that whole result for normal intake.
-        intact = self.receipt is not None and len(accepted) + len(self.queued) == len(result.statuses)
+        # Leave the original engine percentage for ordinary intake.
+        intact = not rounded and self.receipt is not None and len(accepted) + len(self.queued) == len(result.statuses)
         # Never chain deferrals: a resumed render cannot postpone another
         # placement opportunity, even when the next census also looks idle.
-        if (not intact and changed and self.deadline is not None and not self.resumed and not excluded
+        if (not intact and not rounded and changed and self.deadline is not None and not self.resumed and not excluded
                 and not self.transfer.retired_folders
                 and self.transfer.evictions is None):
             measured = next(row for row in eligible if row.file_id in changed)
