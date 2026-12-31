@@ -30,6 +30,7 @@ from .pending_completion_floor import regular_job_identity
 from .pending_folder import MirrorRetirement
 from .pending_regular import RegularRetirement
 from .peer_observation import observe_render_preview
+from .placement_completion import MoveBinding
 from .process_wake import queue_busy
 from .queue_dispatch_registry import PendingQueueDispatch
 from .queue_render import QueueContinuation, QueuePollReady, QueueRender, active_generation_snapshot
@@ -76,17 +77,59 @@ def _disjoint_preview(model, paths, prior, statuses):
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _WaitingFolder:
+    """Path reservation only. A wait without a mirror cannot prove completion."""
+
+    key: str
+    name: str
+    pair: str
+    route: tuple[str, str, str]
+    binding: MoveBinding
+    session: str
+    source_wait: object
+
+    def blocker(self, controller, authority):
+        pending = controller._pending_completions
+        file = controller._Controller__model.published_file(self.key)
+        if (file is None or not file.is_dir or file.parent is not None or file.file_id != self.key
+                or file.full_path != self.name or file.path_pair_id != self.pair
+                or not authority.contains(self.name, self.pair)):
+            return "folder_scope"
+        if file.state is not ModelFile.State.DEFAULT or file.complete_local_coverage:
+            return "folder_state"
+        if (file.is_stoppable or file.current_child_active or file.explicitly_stopped
+                or controller._Controller__is_explicitly_stopped(self.name, self.pair)
+                or self.key in controller._Controller__pending_queues):
+            return "folder_command"
+        if pending.source_wait_marker(self.key) is not self.source_wait:
+            return "folder_replaced"
+        if (self.key in pending.folders or pending.folders.mirror(self.key) is not None
+                or pending.folder_exit(self.key) is not None or pending.regular.record(self.key) is not None
+                or pending.regular.stopping(self.key)):
+            return "folder_owner"
+        if (not self.session or self.session != controller._Controller__local_scan_process.session_token
+                or authority.refreshing or type(self.binding.lifecycle_epoch) is not int
+                or self.binding != authority.binding(self.key, self.pair)):
+            return "folder_binding"
+        if queue_transfer_paths(file, controller._placement_paths) != self.route:
+            return "folder_path"
+        return None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _Placements:
     snapshot: PendingCompletionSnapshot
     records: tuple[RegularRetirement, ...]
     mirrors: tuple[tuple[str, str, str, MirrorRetirement], ...]
     waiting: tuple[tuple[str, PendingQueueDispatch, int], ...]
+    folders: tuple[_WaitingFolder, ...]
 
     def current(self, controller):
         pending = controller._pending_completions
         authority = regular_authority(controller, pending)
         queues = controller._Controller__pending_queues
         return (pending.snapshot() is self.snapshot
+                and all(folder.blocker(controller, authority) is None for folder in self.folders)
                 and (not self.waiting or len(queues) == len(self.waiting))
                 and all(queues.get(key) is item and queues.owns_file_check(key, sequence)
                         and key not in pending
@@ -174,8 +217,8 @@ def _placement_blocker(controller, transfer, marker, current):
     return None
 
 
-def _disjoint_placements(controller, rows, *, allow_waiting=False, trace=None):
-    """Bind verified retirements and any stationary Queue attempts outside the writer paths."""
+def _disjoint_placements(controller, rows, *, allow_waiting=False, progress_only=False, trace=None):
+    """Reserve every pending path. Only progress previews may pass an idle folder."""
     def refuse(reason):
         if trace is not None:
             trace.skip(reason)
@@ -190,7 +233,7 @@ def _disjoint_placements(controller, rows, *, allow_waiting=False, trace=None):
         return refuse("placement_scope")
     if any(row.type is not TransferKind.SEGMENTED for row in rows):
         return refuse("placement_nonregular")
-    retiring, records, mirrors, waiting = [], [], [], []
+    retiring, records, mirrors, waiting, folders = [], [], [], [], []
     for key in snapshot.file_ids:
         file = model.published_file(key)
         record = controller._pending_completions.regular.record(key)
@@ -199,10 +242,28 @@ def _disjoint_placements(controller, rows, *, allow_waiting=False, trace=None):
             return refuse("retirement_path")
         if file.is_dir:
             retired = controller._pending_completions.folders.mirror(key)
-            if (record is not None or retired is None or file.parent is not None
-                    or type(retired.binding.lifecycle_epoch) is not int):
-                return refuse("retirement_folder")
-            mirrors.append((key, file.full_path, file.path_pair_id, retired))
+            if record is not None or file.parent is not None:
+                return refuse("folder_subject")
+            if retired is None:
+                if not progress_only:
+                    return refuse("retirement_folder")
+                # A dormant folder may be waiting through many polls. Keep
+                # its full namespace reserved, without requiring a transfer
+                # receipt from a different owner before reading this writer.
+                wait = controller._pending_completions.source_wait_marker(key)
+                if wait is None:
+                    return refuse("folder_first_turn")
+                authority = regular_authority(controller, controller._pending_completions)
+                folder = _WaitingFolder(key, file.full_path, file.path_pair_id, route,
+                                        authority.binding(key, file.path_pair_id),
+                                        controller._Controller__local_scan_process.session_token, wait)
+                if (reason := folder.blocker(controller, authority)) is not None:
+                    return refuse(reason)
+                folders.append(folder)
+            elif type(retired.binding.lifecycle_epoch) is not int:
+                return refuse("folder_lifecycle")
+            else:
+                mirrors.append((key, file.full_path, file.path_pair_id, retired))
         else:
             if (record is None or (record.name, record.pair_id) != (file.full_path, file.path_pair_id)
                     or regular_job_identity(record.job) is None):
@@ -227,7 +288,7 @@ def _disjoint_placements(controller, rows, *, allow_waiting=False, trace=None):
             return refuse("placement_overlap")
     if waiting and len(waiting) != len(queues):
         return refuse("placement_queue_census")
-    return _Placements(snapshot, tuple(records), tuple(mirrors), tuple(waiting))
+    return _Placements(snapshot, tuple(records), tuple(mirrors), tuple(waiting), tuple(folders))
 
 
 def disjoint_regular_retirement(controller, previous, rows):
@@ -474,7 +535,8 @@ class RenderProgress:
             return None
         reason = "pending_read" if source == "cached_inflight" else "handoff" if lane.deadline is None else "scheduled"
         trace.record("capture", reason, eligible=len(roots),
-                     evidence={"released_read": released, "disjoint": placements is not None}
+                     evidence={"released_read": released, "disjoint": placements is not None,
+                               "waiting_folders": len(placements.folders) if placements is not None else 0}
                      if released or placements is not None else None)
         return lane
 
@@ -940,7 +1002,8 @@ class RenderProgress:
                 and not self.transfer.retired_folders
                 and self.transfer.evictions is None):
             measured = next(row for row in eligible if row.file_id in changed)
-            placements = (_disjoint_placements(self.controller, result.statuses, allow_waiting=True, trace=self.trace)
+            placements = (_disjoint_placements(self.controller, result.statuses, allow_waiting=True,
+                                                progress_only=True, trace=self.trace)
                           if self.controller._pending_completions else None)
             if placements is not None or not self.controller._pending_completions:
                 self.partial = poll, _PartialPreview(self.epoch, self.active_session, ref(measured), placements)
@@ -1142,7 +1205,8 @@ class RenderProgress:
                   and len(self.roots) == len(self.receipt.statuses) <= 64):
                 # The read had no preview decision. A new submission or discard
                 # clears this hint. Only normal intake can establish continuity.
-                placements = (_disjoint_placements(controller, self.receipt.statuses, trace=self.trace)
+                placements = (_disjoint_placements(controller, self.receipt.statuses, progress_only=True,
+                                                    trace=self.trace)
                               if controller._pending_completions else None)
                 if placements is not None or not controller._pending_completions:
                     owner.placement_preview = _ReleasedRead(

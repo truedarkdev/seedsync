@@ -40,6 +40,9 @@ class PendingCompletions:
         # Presence acknowledges a lifecycle pass. The flag distinguishes a
         # missing source proof from a move that may have work in progress.
         self._authority_rebuilt: dict[str, bool] = {}
+        # A scheduling marker for the lifetime of a single retirement.
+        # It never replaces a current source or placement acknowledgement.
+        self._source_waits: dict[str, object] = {}
         self.register_retirements({entry: ModelFile.build_file_id(entry[0], entry[1]) for entry in entries})
 
     def __bool__(self) -> bool:
@@ -106,6 +109,7 @@ class PendingCompletions:
             self._cache = _SnapshotCache()
         for file_id in targets.values():
             self._discovered.discard(file_id)
+            self._source_waits.pop(file_id, None)
             self.invalidate_authority(file_id)
             self.folders.discard(file_id)
             self._folder_exits.pop(file_id, None)
@@ -125,6 +129,7 @@ class PendingCompletions:
         if self._by_id.pop(file_id, None) is not None:
             self._cache = _SnapshotCache()
         self._discovered.discard(file_id)
+        self._source_waits.pop(file_id, None)
         self.regular.discard(file_id)
         self.folders.discard(file_id)
         self._folder_exits.pop(file_id, None)
@@ -140,6 +145,12 @@ class PendingCompletions:
     def await_source(self, file_id: str) -> None:
         if file_id in self._authority_rebuilt:
             self._authority_rebuilt[file_id] = True
+            if file_id not in self._source_waits:
+                self._source_waits[file_id] = object()
+
+    def source_wait_marker(self, file_id: str) -> object | None:
+        """Has this attempt already had a turn and lacked a verified source?"""
+        return self._source_waits.get(file_id)
 
     def awaiting_source(self, file_id: str) -> bool:
         return self._authority_rebuilt.get(file_id, False)
