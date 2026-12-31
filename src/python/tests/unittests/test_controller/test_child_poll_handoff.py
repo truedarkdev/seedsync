@@ -28,15 +28,35 @@ def _consume(controller):
     state = controller._lftp_status
 
     def snapshot():
+        # Match the native poll lifecycle even when the previous build ran late.
+        state.begin_poll(asynchronous=True)
         result = controller._Controller__lftp.poll_transfers()
         assert result.complete and result.healthy
         state.accept_native(result, controller._Controller__progress_publication_epoch, "initial")
         return result.statuses, True
 
     state.refresh_at()
-    with patch.object(controller, "_get_lftp_status_snapshot", snapshot), \
+    with patch.object(controller, "_get_lftp_status_snapshot", side_effect=snapshot) as read, \
             patch.object(state, "consume", _settle_once(state)):
         controller.runtime_turn.run()
+    read.assert_called_once_with()
+
+
+@pytest.mark.parametrize("pair", ["one", "two"])
+def test_new_child_poll_supersedes_an_overdue_initial_render(tmp_path, pair):
+    with _downloads(tmp_path) as controller:
+        # Make the initial build cross its deadline without relying on host speed.
+        with patch("controller.lftp_status_intake.accepted_status_poll_deadline", return_value=datetime.min):
+            native = _active(controller, tmp_path, pair, mixed=False, scan=False)
+        state = controller._lftp_status
+        initial = state.adopted
+        assert initial is not None and state.render_overrun is initial
+
+        _consume(controller)
+
+        native.assert_called_once()
+        assert state.latest is state.adopted and state.latest is not None and state.latest is not initial
+        assert state.render_overrun is None
 
 
 @pytest.mark.parametrize("pair", ["one", "two"])
