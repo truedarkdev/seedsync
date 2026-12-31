@@ -577,6 +577,10 @@ class RenderProgress:
         if not folders or len(members) > 8:
             return None
         lane = cls(controller, builder, transfer, owner, receipt, {}, set(pending), continues)
+        added = pending.keys() - previous.keys()
+        if len(added) == 1 and not lane.bind_queue_reset(next(iter(added))):
+            trace.record("capture", "missing_queue_reset")
+            return None
         lane.trace = trace
         if not lane.current():
             return None
@@ -585,7 +589,8 @@ class RenderProgress:
             MappingProxyType({key: controller.transfer_lifecycle.epoch(key) for key in members}),
             MappingProxyType({key: item.operation_sequence for key, item in pending.items()}),
         )
-        trace.record("capture", "folder_read", eligible=folders)
+        trace.record("capture", "folder_read", eligible=folders,
+                     evidence={"journal_pending": lane.queue_reset is not None})
         return lane
 
     def _folder_blocker(self, poll: LftpStatusPoll) -> str | None:
@@ -693,12 +698,9 @@ class RenderProgress:
             return None
         lane = cls(controller, builder, transfer, owner, None, roots, set(dispatches), continues)
         target, = dispatches.keys() - queued
-        if dispatches[target].awaiting_journal:
-            resets = getattr(controller, "_queue_resets", None)
-            reset = resets.pending.get(target) if resets is not None else None
-            if reset is None:
-                return None
-            lane.queue_reset = target, dispatches[target].operation_sequence, reset
+        if not lane.bind_queue_reset(target):
+            trace.record("capture", "missing_queue_reset")
+            return None
         lane.trace = trace
         if not lane.current():
             return None
@@ -798,6 +800,22 @@ class RenderProgress:
             return True
         self.trace.record("fence", reason)
         return False
+
+    def bind_queue_reset(self, key):
+        """Keep a single new dispatch tied to its unfinished journal work.
+
+        The status owner can take a disjoint reading before the reply.
+        Only the journal owner can complete the Queue command.
+        """
+        attempt = self.dispatches[key]
+        if not attempt.awaiting_journal:
+            return True
+        resets = getattr(self.controller, "_queue_resets", None)
+        reset = resets.pending.get(key) if resets is not None else None
+        if reset is None:
+            return False
+        self.queue_reset = key, attempt.operation_sequence, reset
+        return True
 
     def queues_current(self):
         queued = self.controller._Controller__pending_queues
@@ -1141,7 +1159,7 @@ class RenderProgress:
                     if reason is None and not future.done():
                         self.discard.set()
                         self.trace.record("release", "folder_poll_ready")
-                        raise QueuePollReady(QueueContinuation(self.pool, future, None))
+                        raise QueuePollReady(QueueContinuation(self.pool, future, self.queue_reset))
                     self.trace.record("observe", "folder_deferred", evidence={"blocked_by": reason or "finished"})
                     poll = None
                 elif deadline is None:
