@@ -216,6 +216,17 @@ class CheckpointOwnership:
         # A writer may advance ctime, but not change inode, link count or site.
         return witness[:2] + witness[3:] if witness else ()
 
+    def renamed_temporary(self, key: str, stage: SystemFile) -> bool:
+        """Match a single writer's existing checkpoint, without granting new scan authority."""
+        owner = self._committed.get(key)
+        witness = stage.active_stat_witness
+        return (owner is not None and owner.measured and witness is not None
+                and witness[3:] == (1, "named_ctime") and not stage.status_sidecar_ready
+                and stage.status_sidecar_coverage is None and not stage.is_dir
+                and stage.is_staging and not stage.has_staging_collision
+                and not stage.scan_incomplete and not stage.name_lossy
+                and owner.active_identity == (*witness[:2], 1, "temporary_ctime"))
+
     def same_queue_stage(self, builder, key):
         previous = self._committed.get(key)
         return (previous is not None and previous.active_identity != ()

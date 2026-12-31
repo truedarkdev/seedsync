@@ -1012,7 +1012,9 @@ class RenderProgress:
                     root = self.roots[key]
                     if self.receipt is None:
                         self.owner.remember_queue_preview(poll, root.active, overlay)
-                    if self.receipt is None or root.adopted_preview:
+                    # Retain exact measurement provenance for a cached
+                    # rebuild after the writer renames its temporary file.
+                    if self.receipt is None or root.adopted_preview or root.row is root.active:
                         self.owner.status.remember_preview_base(root.row, root.active, overlay, self.epoch)
         if changed:
             native_poll.stamp(timing, "preview_published_ns")

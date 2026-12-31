@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from model import ModelFile
+from model.transfer import TransferKind, TransferStatus
 from system import SystemFile
 
 from .file_state_policy import LeafCompletion, settle_root_completion
@@ -14,6 +16,81 @@ from .pending_regular import PendingRegular, RegularAuthority
 
 if TYPE_CHECKING:
     from .candidate_publication import CandidatePublication
+
+
+def renamed_preview(previous: ModelFile, candidate: ModelFile, update: CandidatePublication) -> ModelFile | None:
+    """An older cached census must not undo the last measurement at native rename."""
+    if (candidate.is_dir or candidate.parent is not None or not candidate.complete_local_coverage
+            or candidate.state != ModelFile.State.DOWNLOADING or candidate.is_stoppable
+            or candidate.explicitly_stopped or candidate.final_move_active or candidate.final_move_pending
+            or candidate.final_move_succeeded or candidate.resume_checkpoint_present
+            or not candidate.remote_present or not candidate.local_present
+            or not candidate.remote_size or candidate.local_size != candidate.remote_size
+            or previous.file_id != candidate.file_id or previous.state != ModelFile.State.DOWNLOADING
+            or previous.explicitly_stopped or previous.final_move_pending or previous.final_move_active
+            or previous.remote_size != candidate.remote_size
+            or previous.remote_modified_timestamp != candidate.remote_modified_timestamp):
+        return None
+    key, pair = candidate.file_id, candidate.path_pair_id
+    rows = update.transfer.rows
+    if (rows.intake.source != "cached_inflight" or not pair or update.choice.pair.build is not None
+            or (pair, candidate.name) in update.scan_wave.result.remote_touched
+            or (isinstance(update.scan_wave.remote_incomplete, (set, frozenset))
+                and pair in update.scan_wave.remote_incomplete)):
+        return None
+    controller = update.folders.controller
+    builder = update.model_builder
+    status = builder.get_lftp_status(key)
+    stage = builder.get_active_source_root(key)
+    state = controller._lftp_status
+    origin = state.origin(rows.epoch)
+    if (origin is None or not origin.complete or origin.exits or origin.unobserved
+            or not state.refreshing_current(
+                rows.intake, rows.epoch, controller._Controller__progress_publication_epoch, datetime.now())
+            or getattr(controller, "_Controller__progressive_remote_scan_session_changed", False)
+            or getattr(getattr(controller, "_transfer_settings", None), "awaiting_invalidation", False)
+            or controller._Controller__lftp_owner.pending_read(rows.epoch) is None
+            or key in controller._pending_completions or key in controller._Controller__pending_queues
+            or status is None or status.type is not TransferKind.SEGMENTED
+            or status.state != TransferStatus.State.RUNNING or status.path_pair_id != pair
+            or status.name != candidate.name or len(rows.raw_index.get(key, ())) != 1
+            or rows.raw_index[key][0] is not status or builder.get_local_source_root(key) is not None
+            or stage is None or stage.size != candidate.remote_size
+            or stage.timestamp_modified != candidate.remote_modified_timestamp):
+        return None
+    updater = controller._Controller__updater
+    if (not updater._continues_regular_counter(status, False)
+            or not updater._checkpoint_ownership.renamed_temporary(key, stage)):
+        return None
+    published, job = update.folders.model.published_file_with_job_identity(key)
+    overlay = state.measured_preview(status, rows.epoch)
+    if overlay is None:
+        return None
+    if previous.is_stoppable:
+        if job != (status.id, status.type.value) or update.folders.model.active_progress_overlay(key) is not overlay:
+            return None
+    else:
+        # A second rebuild can follow the same rename before the read
+        # returns. Only carry the exact projection already displayed.
+        if (job is not None and job != (status.id, status.type.value)
+                or not previous.complete_local_coverage or previous.local_size != stage.size
+                or previous.transferred_size != overlay.transferred_size):
+            return None
+    raw = status.total_transfer_state
+    if (published is None or published.state != ModelFile.State.DOWNLOADING
+            or type(raw.size_local) is not int or type(overlay.transferred_size) is not int
+            or not 0 < raw.size_local == candidate.transferred_size < overlay.transferred_size < candidate.remote_size
+            or raw.size_remote != candidate.remote_size or published.transferred_size != overlay.transferred_size
+            or published.download_progress != overlay.download_progress):
+        return None
+
+    # Copy measured progress only. The scan owns the source and controls,
+    # and normal intake still owns retirement and any permission to move.
+    row = candidate.detached_snapshot()
+    row.transferred_size = overlay.transferred_size
+    row.download_progress = overlay.download_progress
+    row.downloading_speed = row.eta = None
+    return row
 
 
 def deferred_regular_row(

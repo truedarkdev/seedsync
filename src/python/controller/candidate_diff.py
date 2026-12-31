@@ -33,7 +33,9 @@ from .measured_lock import DurationSpan as _ModelUpdateDurationSpan
 from .build_route import BuildRoute
 from .pending_folder import FolderEvidence, MirrorRetirement, credit_moving_checkpoint, retains_activity, verified_active_mirror
 from .pending_folder import retain_queued_measurement, unscanned_mirror_children
-from .regular_handoff import deferred_regular_row, project_regular_handoff, retains_unread_preview, unchanged_stage
+from .regular_handoff import (
+    deferred_regular_row, project_regular_handoff, renamed_preview, retains_unread_preview, unchanged_stage,
+)
 from .pending_completion_proof import (
     CompletionRoute,
 )
@@ -514,6 +516,12 @@ class CandidateDiff:
                     and new_file.file_id not in self.candidate.evidence.poll.active
                     and new_file.name not in self.candidate.evidence.poll.unscoped):
                 credit_moving_checkpoint(new_file, *self.candidate.source_roots(new_file))
+        if (change == ModelDiff.Change.UPDATED and old_file is not None and new_file is not None
+                and not floor_reset and new_file.file_id not in self.moves.parked
+                and new_file.file_id not in self.moves.recovering):
+            row = renamed_preview(old_file, new_file, self.candidate)
+            if row is not None:
+                return PreparedDiff(floor_disposition, False, False, presentation_only=row)
         return PreparedDiff(
             floor_disposition, floor_reset,
             folder_missing_from_scan and folder_evidence is not FolderEvidence.ABSENT,

@@ -101,6 +101,25 @@ def _status_only_partial(
     return True if parsed is not None else None
 
 
+def _renamed_root(scanner: SystemScanner, name: str) -> SystemFile | None:
+    """A PGET may rename its temporary file between this root's two probes."""
+    path = os.path.join(scanner.path_to_scan, name)
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            return None
+        root = scanner.scan_single(name)
+        after = os.lstat(path)
+    except PermissionError:
+        raise
+    except (OSError, SystemScannerError):
+        return None
+    if (os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns and not root.is_dir
+            and root.active_stat_witness == (after.st_dev, after.st_ino, after.st_mode, 1, "named_ctime")):
+        return root
+    return None
+
+
 def read_active_root(
         scanner: SystemScanner, name: str, *, use_temp_file: bool, trace: object, role: str, logger: logging.Logger,
 ) -> tuple[SystemFile | None, bool]:
@@ -110,6 +129,8 @@ def read_active_root(
         try:
             root = scanner.scan_single(name)
         except SystemScannerError as error:
+            if use_temp_file and (renamed := _renamed_root(scanner, name)) is not None:
+                return (renamed.copy(incomplete=True) if scanner.scan_had_errors else renamed), False
             status = _status_only_partial(scanner, name, use_temp_file, trace, role)
             if status is not True:
                 logger.warning(str(error))

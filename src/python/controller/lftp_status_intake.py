@@ -199,6 +199,14 @@ class LftpStatusState:
         if self.expires_at is not None and self.healthy_lease == (self.expires_at, origin):
             self._preview_bases[active.file_id] = _PreviewBase(prior, active, overlay, epoch, self.expires_at)
 
+    def measured_preview(self, active: TransferStatus, epoch: int) -> ActiveProgressOverlay | None:
+        """Return existing counters only while the same poll still owns them."""
+        witness = self._preview_bases.get(active.file_id)
+        if (witness is not None and witness.active is active and witness.epoch == epoch
+                and self.expires_at == witness.expiry and self.healthy_lease == (witness.expiry, epoch)):
+            return witness.overlay
+        return None
+
     def preview_base(self, active: TransferStatus, overlay: ActiveProgressOverlay) -> TransferStatus:
         witness = self._preview_bases.get(active.file_id)
         if witness is not None and witness.active is active and witness.overlay is overlay:
