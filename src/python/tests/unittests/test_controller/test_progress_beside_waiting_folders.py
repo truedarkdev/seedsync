@@ -1,6 +1,7 @@
 """An idle folder owns its paths, but it does not own another transfer's progress."""
 
 import json
+import shutil
 from threading import Event
 from time import monotonic
 from unittest.mock import Mock, patch
@@ -21,17 +22,23 @@ from tests.unittests.test_controller.test_render_progress import (
 @pytest.mark.parametrize("late", [False, True], ids=["partial", "pending"])
 @pytest.mark.parametrize("case", [
     "steady", "disabled", "broken", "overlap", "stop", "replaced", "session", "lifecycle",
-    "late_stop", "late_lifecycle", "late_replaced", "reset", "job",
+    "late_stop", "late_lifecycle", "late_replaced", "reset", "job", "covered",
 ])
 def test_writer_progress_beside_waiting_folder(tmp_path, pair, late, case):
     with _downloads(tmp_path) as controller:
+        if case == "covered":
+            # The final tree can cover the source while the pending move
+            # has no corresponding verified staging directory.
+            shutil.copytree(tmp_path / pair / "remote" / "peer", tmp_path / pair / "final" / "peer")
+            controller._Controller__local_scan_process.run_loop()
         keys, command = _seed(controller, tmp_path, "one", starting_second=not late)
         model = controller._Controller__model
         owner = controller._Controller__lftp_owner
         pending = controller._pending_completions
         key = ModelFile.build_file_id("peer", pair)
         file = model.published_file(key)
-        assert file.is_dir and file.state is ModelFile.State.DEFAULT and not file.complete_local_coverage
+        assert file.is_dir and file.complete_local_coverage is (case == "covered")
+        assert file.state is (ModelFile.State.DOWNLOADED if case == "covered" else ModelFile.State.DEFAULT)
         assert key not in pending and not pending.folders.mirror(key)
         subject = (file.full_path, pair, file.path_pair_name)
         pending.add(subject)
@@ -122,7 +129,7 @@ def test_writer_progress_beside_waiting_folder(tmp_path, pair, late, case):
                     change(case.removeprefix("late_"))
                 finish.set()
                 assert second.result(timeout=2).complete
-                if case in ("steady", "disabled", "broken"):
+                if case in ("steady", "disabled", "broken", "covered"):
                     assert listener.ready.wait(1)
                     end = monotonic() + 1
                     while owner.status_future is not None and monotonic() < end:
@@ -134,10 +141,11 @@ def test_writer_progress_beside_waiting_folder(tmp_path, pair, late, case):
                     event = json.loads(next(stream).split("data: ", 1)[1])
                     assert any(r["file_id"] == keys[0] and r["transferred_size"] == 60 for r in event["records"])
                     assert key in pending and pending.folders.mirror(key) is None
-                    assert not model.published_file(key).complete_local_coverage
-                    if case == "steady":
+                    assert model.published_file(key).complete_local_coverage is (case == "covered")
+                    if case in ("steady", "covered"):
                         decisions = records.snapshot(generation)["render_admissions"]
                         assert any((r["evidence"] or {}).get("waiting_folders") == 1
+                                   and r["evidence"]["covered_folders"] == int(case == "covered")
                                    and r["evidence"]["released_read"] is late for r in decisions)
                     # Keep the existing limit on consecutive deferrals of a move.
                     Event().wait(.15)
@@ -162,6 +170,10 @@ def test_writer_progress_beside_waiting_folder(tmp_path, pair, late, case):
     ("session", "folder_binding"),
     ("missing", "folder_scope"),
     ("renewal", "folder_replaced"),
+    ("admitted", "folder_moving"),
+    ("moving", "folder_moving"),
+    ("coverage_lost", "folder_state"),
+    ("presentation", "folder_state"),
 ])
 def test_idle_folder_reservation_expires_with_its_owner(tmp_path, event, reason):
     from controller.automatic_placement import regular_authority
@@ -181,6 +193,8 @@ def test_idle_folder_reservation_expires_with_its_owner(tmp_path, event, reason)
         pending.await_source(key)
         marker = pending.source_wait_marker(key)
         pending.invalidate_authority(key)
+        if event in ("admitted", "moving", "coverage_lost", "presentation"):
+            row.complete_local_coverage = True
         assert marker is not None and not pending.awaiting_source(key)
         proof = render_progress._disjoint_placements(controller, rows, progress_only=True)
         assert proof is not None and proof.current(controller)
@@ -201,6 +215,14 @@ def test_idle_folder_reservation_expires_with_its_owner(tmp_path, event, reason)
                 row.state = ModelFile.State.QUEUED
             elif event == "child":
                 row.current_child_active = True
+            elif event == "admitted":
+                row.final_move_pending = True
+            elif event == "moving":
+                row.final_move_active = True
+            elif event == "coverage_lost":
+                row.complete_local_coverage = False
+            elif event == "presentation":
+                row.state = ModelFile.State.DOWNLOADED
             return row
 
         def configured(item, roots):

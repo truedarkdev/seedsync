@@ -87,6 +87,8 @@ class _WaitingFolder:
     binding: MoveBinding
     session: str
     source_wait: object
+    state: ModelFile.State
+    covered: bool
 
     def blocker(self, controller, authority):
         pending = controller._pending_completions
@@ -95,8 +97,14 @@ class _WaitingFolder:
                 or file.full_path != self.name or file.path_pair_id != self.pair
                 or not authority.contains(self.name, self.pair)):
             return "folder_scope"
-        if file.state is not ModelFile.State.DEFAULT or file.complete_local_coverage:
+        # A final tree may be complete even when this attempt has no
+        # verified staging source. Coverage is a stability check here.
+        if (file.state is not self.state or file.complete_local_coverage is not self.covered
+                or self.state not in (ModelFile.State.DEFAULT, ModelFile.State.DOWNLOADED)
+                or (self.state is ModelFile.State.DOWNLOADED and not self.covered)):
             return "folder_state"
+        if file.final_move_pending or file.final_move_active:
+            return "folder_moving"
         if (file.is_stoppable or file.current_child_active or file.explicitly_stopped
                 or controller._Controller__is_explicitly_stopped(self.name, self.pair)
                 or self.key in controller._Controller__pending_queues):
@@ -256,7 +264,8 @@ def _disjoint_placements(controller, rows, *, allow_waiting=False, progress_only
                 authority = regular_authority(controller, controller._pending_completions)
                 folder = _WaitingFolder(key, file.full_path, file.path_pair_id, route,
                                         authority.binding(key, file.path_pair_id),
-                                        controller._Controller__local_scan_process.session_token, wait)
+                                        controller._Controller__local_scan_process.session_token, wait,
+                                        file.state, file.complete_local_coverage)
                 if (reason := folder.blocker(controller, authority)) is not None:
                     return refuse(reason)
                 folders.append(folder)
@@ -536,7 +545,8 @@ class RenderProgress:
         reason = "pending_read" if source == "cached_inflight" else "handoff" if lane.deadline is None else "scheduled"
         trace.record("capture", reason, eligible=len(roots),
                      evidence={"released_read": released, "disjoint": placements is not None,
-                               "waiting_folders": len(placements.folders) if placements is not None else 0}
+                               "waiting_folders": len(placements.folders) if placements is not None else 0,
+                               "covered_folders": sum(f.covered for f in placements.folders) if placements else 0}
                      if released or placements is not None else None)
         return lane
 
