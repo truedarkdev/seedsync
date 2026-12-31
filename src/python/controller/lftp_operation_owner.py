@@ -16,7 +16,9 @@ from common import native_poll
 from lftp import Lftp, LftpError, LftpJobStatusParserError
 from transfer.observation import poll_transfers
 
-from .lftp_operation_settlement import LftpOperation, LftpSettlementActions, SettledQueueOperation, drain_lftp_operations
+from .lftp_operation_settlement import (
+    LftpCompletion, LftpOperation, LftpSettlementActions, SettledQueueOperation, drain_lftp_operations,
+)
 from .lftp_status_intake import LftpStatusResult, LftpStatusState
 from .lock_observation import status_entry
 from .queue_admission import RootQueueGuard
@@ -377,6 +379,16 @@ class LftpOperationOwner:
             if poll is not None and self._status is poll:
                 _emit(native_poll.stamp, self.status.native_observation, "pending_ns")
             return None
+        # A saved folder can be refused after this turn's command phase.
+        # Leave an idle result with its owner until that refusal can retire
+        # the saved row or schedule an unsent retry. Keep peer updates live.
+        if self._operations and any(
+                op.action == "queue" and op.pending_dispatch is not None
+                and op.pending_dispatch.startup_folder_recovery and op.future.done()
+                and LftpCompletion.harvest(op).failed for op in self._operations):
+            result = poll.read()
+            if isinstance(result, LftpStatusResult) and result.healthy and result.complete and not result.statuses:
+                return None
         _emit(native_poll.stamp, self.status.native_observation, "harvest_ns")
         return poll
 
