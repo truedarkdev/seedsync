@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from datetime import datetime
 import posixpath
 from threading import Event
 from time import monotonic
+from types import MappingProxyType
 from weakref import ReferenceType, ref
 
 from common import native_poll
@@ -19,7 +21,7 @@ from system import SystemFile
 from . import render_costs
 from .active_progress_publication import admit_direct_root_counters, status_rows_by_file_id
 from .automatic_placement import regular_authority
-from .lftp_operation_owner import LftpOperationOwner
+from .lftp_operation_owner import LftpOperationOwner, LftpStatusPoll
 from .lftp_status_intake import _ACTIVE_POLL_INTERVAL, positive_running_mirror_identity
 from .model_builder import ModelBuilder
 from .omitted_stage import _Stage, _session, confirm_peer, has_unpublished_stage, recheck_peer
@@ -106,6 +108,16 @@ class _PartialPreview:
     session: str
     row: ReferenceType[TransferStatus]
     placements: _Placements | None = None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FolderRead:
+    """One native request, its earlier membership and per-file ownership at render entry."""
+
+    poll: LftpStatusPoll
+    rows: Mapping[str, TransferStatus]
+    epochs: Mapping[str, int]
+    sequences: Mapping[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +319,9 @@ class RenderProgress:
                 lane = cls.after_queue(controller, builder, transfer, owner, continues, trace)
                 if lane is not None:
                     return lane
+                lane = cls._folder_read(controller, builder, transfer, owner, None, continues, trace)
+                if lane is not None:
+                    return lane
                 startup = QueueRender.capture(controller, builder, owner, epoch, trace)
                 if startup is not None:
                     return startup
@@ -433,6 +448,10 @@ class RenderProgress:
                 or queued != ({item[0] for item in placements.waiting} if placements is not None else set())):
             trace.record("capture", "placement_turn", eligible=len(roots), evidence={"blocked_by": "partial_census"})
             return None
+        if not roots and source == "cached_inflight" and continuation is None:
+            lane = cls._folder_read(controller, builder, transfer, owner, receipt, continues, trace)
+            if lane is not None:
+                return lane
         if not roots or not (seen - queued <= consumed <= seen) or len(consumed) != len(transfer.rows.consumed):
             trace.record("capture", "no_eligible" if not roots else "consumed_mismatch", eligible=len(roots))
             return None
@@ -458,6 +477,116 @@ class RenderProgress:
                      evidence={"released_read": released, "disjoint": placements is not None}
                      if released or placements is not None else None)
         return lane
+
+    @classmethod
+    def _folder_read(cls, controller, builder, transfer, owner, receipt, continues, trace):
+        """Let an unfinished folder read reach ordinary intake ahead of a cached rebuild."""
+        epoch = transfer.rows.epoch
+        poll = owner.pending_read(epoch)
+        rows = owner.status.rows if receipt is None else receipt.statuses
+        pending = controller._Controller__pending_queues
+        # Bound pairwise overlap checks on the controller thread.
+        if (poll is None or not rows or len(rows) > 8 or len(pending) > 8 or owner.placement_turn_due
+                or transfer.retired_folders or transfer.evictions is not None
+                or (receipt is None) != bool(pending)):
+            return None
+        # The old list proves neither membership after Queue nor completion.
+        # It only identifies continuing owners that could justify giving up
+        # an unpublished render if the exact pending request overtakes it.
+        previous = {}
+        folders = 0
+        for row in rows:
+            key = row.file_id
+            if not row.path_pair_id or key in previous or key in controller._pending_completions:
+                return None
+            previous[key] = row
+            if row.type is TransferKind.SEGMENTED and row.state is TransferStatus.State.QUEUED:
+                # Queue owns a waiting command before the builder has a running row.
+                if key not in pending:
+                    return None
+                continue
+            if key in pending or builder.get_lftp_status(key) is not row:
+                return None
+            if positive_running_mirror_identity(row) is not None:
+                folders += 1
+            elif row.type is not TransferKind.SEGMENTED or row.state is not TransferStatus.State.RUNNING:
+                return None
+        members = previous.keys() | pending.keys()
+        if not folders or len(members) > 8:
+            return None
+        lane = cls(controller, builder, transfer, owner, receipt, {}, set(pending), continues)
+        lane.trace = trace
+        if not lane.current():
+            return None
+        lane.folder_read = _FolderRead(
+            poll, MappingProxyType(previous),
+            MappingProxyType({key: controller.transfer_lifecycle.epoch(key) for key in members}),
+            MappingProxyType({key: item.operation_sequence for key, item in pending.items()}),
+        )
+        trace.record("capture", "folder_read", eligible=folders)
+        return lane
+
+    def _folder_blocker(self, poll: LftpStatusPoll) -> str | None:
+        """Cancel only the old rendering. The real consumer still owns the entire read."""
+        proof = self.folder_read
+        if (proof is None or proof.poll is not poll or self.discard is None or not self.current()
+                or self.owner.pending_read(self.epoch) is not poll):
+            return "owner"
+        result = poll.read()
+        if (isinstance(result, Exception) or not result.complete or not result.healthy or not result.positive
+                or result.exits or result.staged_display or result.stage_recheck is not None
+                or len(result.statuses) != len(result.rows) or len(result.statuses) != len(proof.epochs)):
+            return "census"
+        paths = self.controller._placement_paths
+        seen, routes, advanced = set(), [], False
+        for row, identity in zip(result.statuses, result.rows, strict=True):
+            key = row.file_id
+            if (key in seen or key not in proof.epochs
+                    or self.controller.transfer_lifecycle.epoch(key) != proof.epochs[key]
+                    or key in self.controller._pending_completions or not row.path_pair_id
+                    or self.controller._Controller__is_explicitly_stopped(row.name, row.path_pair_id)
+                    or identity != (key, row.path_pair_id, row.remote_path, row.local_path,
+                                    row.type, row.state, row.job_correlation)):
+                return "identity"
+            seen.add(key)
+            shown, job = self.model.published_file_with_job_identity(key)
+            route = queue_transfer_paths(shown, paths) if shown is not None else None
+            if (route is None or row.remote_path != route[0] or shown.explicitly_stopped
+                    or row.local_path != posixpath.dirname(route[1]).rstrip("/") + "/"
+                    or any(configured_transfers_overlap(route, peer) for peer in routes)):
+                return "path"
+            routes.append(route)
+            prior = proof.rows.get(key)
+            if prior is None or prior.type is TransferKind.SEGMENTED:
+                if (row.type is not TransferKind.SEGMENTED or shown.is_dir
+                        or row.state not in (TransferStatus.State.RUNNING, TransferStatus.State.QUEUED)
+                        or key in self.dispatches and self.dispatches[key].operation_sequence != proof.sequences[key]):
+                    return "queue"
+                if prior is not None and (
+                        prior.remote_path != row.remote_path or prior.local_path != row.local_path
+                        or prior.state is TransferStatus.State.RUNNING
+                        and (row.id != prior.id or row.state is not prior.state)):
+                    return "peer_changed"
+                continue
+            raw = row.total_transfer_state
+            if (job is None or positive_running_mirror_identity(row) != job
+                    or positive_running_mirror_identity(prior) != job
+                    or self.builder.get_lftp_status(key) is not prior or row.job_correlation != prior.job_correlation
+                    or row.remote_path != prior.remote_path or row.local_path != prior.local_path
+                    or not shown.is_dir or not shown.is_stoppable or shown.state != ModelFile.State.DOWNLOADING
+                    or type(shown.transferred_size) is not int or type(raw.size_remote) is not int
+                    or raw.size_remote != shown.remote_size or raw.size_remote != prior.total_transfer_state.size_remote
+                    or type(raw.percent_local) is not int or not 0 < raw.percent_local < 100
+                    or raw.size_local >= raw.size_remote
+                    or raw.size_local < max(shown.transferred_size, prior.total_transfer_state.size_local)):
+                return "counter"
+            advanced |= raw.size_local > shown.transferred_size
+        if not advanced:
+            return "unchanged"
+        if (not self.current() or self.owner.pending_read(self.epoch) is not poll
+                or self.builder.pending_invalidation_token_ids() != self.tokens):
+            return "changed"
+        return None
 
     @classmethod
     def after_queue(cls, controller, builder, transfer, owner, continues, trace):
@@ -546,6 +675,7 @@ class RenderProgress:
         self.partial = None
         self.queue_reset = None
         self.queue_guard = None
+        self.folder_read: _FolderRead | None = None
         self.queue_preview = None
         self.discard = None
         self.pool = self.discarded = None
@@ -869,7 +999,8 @@ class RenderProgress:
         """One turn owns the worker, including a single Queue replacement."""
         if discarded is not None:
             self.pool, self.discarded = discarded.pool, discarded.abandoned
-        elif renders is not None and self.receipt is None and not self.controller._pending_completions:
+        elif renders is not None and (
+                self.folder_read is not None or self.receipt is None and not self.controller._pending_completions):
             self.discard = Event()
             self.queue_guard = {
                 key: (item.operation_sequence, self.controller.transfer_lifecycle.epoch(key))
@@ -942,7 +1073,15 @@ class RenderProgress:
                 else:
                     self.trace.record("serve", "deadline_fence")
             if poll is not None and poll.future.done():
-                if deadline is None:
+                if self.folder_read is not None:
+                    reason = self._folder_blocker(poll)
+                    if reason is None and not future.done():
+                        self.discard.set()
+                        self.trace.record("release", "folder_poll_ready")
+                        raise QueuePollReady(QueueContinuation(self.pool, future, None))
+                    self.trace.record("observe", "folder_deferred", evidence={"blocked_by": reason or "finished"})
+                    poll = None
+                elif deadline is None:
                     if self.observe(poll):
                         deadline = monotonic() + _ACTIVE_POLL_INTERVAL.total_seconds()
                         if self.deadline is not None:
