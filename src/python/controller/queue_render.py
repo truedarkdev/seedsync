@@ -1,13 +1,16 @@
 """Yield an unpublished Queue render to the same owner's completed native poll."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
 import posixpath
 
 from model.transfer import TransferKind, TransferStatus
 
 from . import render_costs
 from .process_wake import queue_busy
+
+if TYPE_CHECKING:
+    from .render_progress import FolderRead
 
 
 def active_generation_snapshot(controller):
@@ -27,6 +30,7 @@ class QueueContinuation(NamedTuple):
     pool: ThreadPoolExecutor
     abandoned: Future
     reset: tuple | None
+    folder_read: "FolderRead | None" = None
 
 
 class QueuePollReady(Exception):

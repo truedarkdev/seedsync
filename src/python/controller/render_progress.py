@@ -162,13 +162,31 @@ class _PartialPreview:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class _FolderRead:
+class FolderRead:
     """One native request, its earlier membership and per-file ownership at render entry."""
 
     poll: LftpStatusPoll
     rows: Mapping[str, TransferStatus]
     epochs: Mapping[str, int]
     sequences: Mapping[str, int]
+    masked: tuple[str, object] | None
+
+    def confirmed_folders(self, controller, builder, transfer) -> frozenset[str]:
+        """Match the exact disjoint reader again after ordinary intake has adopted it."""
+        if self.masked is None or not self.poll.future.done():
+            return frozenset()
+        key, check = self.masked
+        result = self.poll.read()
+        poll = transfer.rows
+        if (isinstance(result, Exception) or self.poll.epoch != poll.epoch
+                or not poll.intake.fresh_healthy or poll.intake.rows is not result.statuses
+                or controller._Controller__malformed_status_only_file_ids != {key}
+                or any(controller.transfer_lifecycle.epoch(k) != e for k, e in self.epochs.items())):
+            return frozenset()
+        expiry = controller._lftp_status.expires_at
+        if RenderProgress._peer_check(controller, builder, self.rows[key], poll.epoch, expiry) is not check:
+            return frozenset()
+        return frozenset(k for k, row in self.rows.items() if positive_running_mirror_identity(row) is not None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,6 +445,13 @@ class RenderProgress:
         elif owner.pending_read(epoch) is None:
             trace.record("capture", "no_pending")
             return None
+        if (source == "cached_inflight" and continuation is None
+                and controller._Controller__malformed_status_only_file_ids):
+            # A masked regular row cannot be previewed. A different folder
+            # can still cause normal intake to supersede the private render.
+            lane = cls._folder_read(controller, builder, transfer, owner, receipt, continues, trace)
+            if lane is not None:
+                return lane
         roots, queued, seen, retain = {}, set(), set(), {}
         previous = status_rows_by_file_id(transfer.progress.prior)
         model = controller._Controller__model
@@ -567,6 +592,8 @@ class RenderProgress:
         # an unpublished render if the exact pending request overtakes it.
         previous = {}
         folders = 0
+        markers = controller._Controller__malformed_status_only_file_ids
+        masked = None
         for row in rows:
             key = row.file_id
             if not row.path_pair_id or key in previous or key in controller._pending_completions:
@@ -577,7 +604,18 @@ class RenderProgress:
                 if key not in pending:
                     return None
                 continue
-            if key in pending or builder.get_lftp_status(key) is not row:
+            if key in pending:
+                return None
+            if key in markers:
+                if len(markers) != 1:
+                    return None
+                check = cls._peer_check(controller, builder, row, epoch, owner.status.expires_at)
+                if check is None:
+                    trace.skip("unbound_recheck")
+                    return None
+                masked = key, check
+                trace.skip("peer_recheck")
+            elif builder.get_lftp_status(key) is not row:
                 return None
             if positive_running_mirror_identity(row) is not None:
                 folders += 1
@@ -592,16 +630,34 @@ class RenderProgress:
             trace.record("capture", "missing_queue_reset")
             return None
         lane.trace = trace
-        if not lane.current():
-            return None
-        lane.folder_read = _FolderRead(
+        lane.folder_read = FolderRead(
             poll, MappingProxyType(previous),
             MappingProxyType({key: controller.transfer_lifecycle.epoch(key) for key in members}),
-            MappingProxyType({key: item.operation_sequence for key, item in pending.items()}),
+            MappingProxyType({key: item.operation_sequence for key, item in pending.items()}), masked,
         )
+        if not lane.current():
+            return None
         trace.record("capture", "folder_read", eligible=folders,
                      evidence={"journal_pending": lane.queue_reset is not None})
         return lane
+
+    @staticmethod
+    def _peer_check(controller, builder, row, epoch, expiry):
+        scan = active_generation_snapshot(controller)
+        if scan is None or scan[0] != controller._Controller__active_scan_process.session_token:
+            return None
+        checks = controller._Controller__updater._checkpoint_ownership
+        return checks.pending_peer(row, builder.get_lftp_status(row.file_id), scan[0], scan[1], epoch,
+                                   controller.transfer_lifecycle.epoch(row.file_id), expiry)
+
+    def _markers_current(self):
+        keys = self.controller._Controller__malformed_status_only_file_ids
+        proof = self.folder_read
+        if proof is None or proof.masked is None:
+            return not keys
+        key, check = proof.masked
+        return (keys == {key} and self.owner.status.expires_at == self.expiry
+                and self._peer_check(self.controller, self.builder, proof.rows[key], self.epoch, self.expiry) is check)
 
     def _folder_blocker(self, poll: LftpStatusPoll) -> str | None:
         """Cancel only the old rendering. The real consumer still owns the entire read."""
@@ -749,7 +805,7 @@ class RenderProgress:
         self.partial = None
         self.queue_reset = None
         self.queue_guard = None
-        self.folder_read: _FolderRead | None = None
+        self.folder_read: FolderRead | None = None
         self.queue_preview = None
         self.discard = None
         self.pool = self.discarded = None
@@ -785,7 +841,7 @@ class RenderProgress:
             reason = "settings"
         elif not self.queues_current():
             reason = "queue_owner"
-        elif controller._Controller__malformed_status_only_file_ids:
+        elif not self._markers_current():
             reason = "malformed"
         elif state.origin(epoch) is not self.receipt:
             reason = "origin"
@@ -1171,7 +1227,7 @@ class RenderProgress:
                     if reason is None and not future.done():
                         self.discard.set()
                         self.trace.record("release", "folder_poll_ready")
-                        raise QueuePollReady(QueueContinuation(self.pool, future, self.queue_reset))
+                        raise QueuePollReady(QueueContinuation(self.pool, future, self.queue_reset, self.folder_read))
                     self.trace.record("observe", "folder_deferred", evidence={"blocked_by": reason or "finished"})
                     poll = None
                 elif deadline is None:

@@ -50,7 +50,7 @@ from .source_update import SourceUpdate
 from .update_scans import FolderPublication, UpdateScans
 
 if TYPE_CHECKING:
-    pass
+    from .queue_render import QueueContinuation
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +358,7 @@ def choose_pair(
 def select_render(
         folders: FolderPublication, model_builder: ModelBuilder, scan_wave: UpdateScans,
         transfer: TransferUpdate, sources: SourceUpdate, evidence: RebuildEvidence, trace: CompletionTrace,
+        continuation: QueueContinuation | None = None,
 ) -> RenderChoice:
     model, controller = folders.model, folders.controller
     diagnostics = getattr(getattr(controller, "_Controller__context", None), "performance_diagnostics", None)
@@ -382,6 +383,10 @@ def select_render(
             update_timing._controller_breadcrumb_effectively_enabled(controller, "model.progress", "debug"):
         with suppress(Exception):
             retired_counter = model.single_active_progress_owner()
+    if continuation is not None and continuation.folder_read is not None:
+        transfer.progress.rechecked_folders = continuation.folder_read.confirmed_folders(
+            controller, model_builder, transfer,
+        )
     with direct_publication():
         transfer.progress.publish_direct(
             model_builder, transfer.rows.consumed, len(transfer.rows.intake.rows),

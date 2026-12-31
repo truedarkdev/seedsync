@@ -2386,7 +2386,7 @@ class ModelUpdater:
             model_builder.sync_child_handoffs(folders.moving_child if handing_off else None)
 
         evidence = self._prepare_rebuild(scan_wave, transfer, pending_completion_ids, stage_timer)
-        choice = select_render(folders, model_builder, scan_wave, transfer, sources, evidence, self.completion_trace)
+        choice = select_render(folders, model_builder, scan_wave, transfer, sources, evidence, self.completion_trace, discarded)
 
         pending = PendingObservation.begin(controller, scan_wave, choice, evidence, transfer, self.completion_trace)
         observation = RenderObservation(pending)

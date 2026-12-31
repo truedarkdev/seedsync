@@ -201,6 +201,7 @@ class ProgressPublication:
         self.statuses = replacement_status_evidence(poll.raw, poll.filtered, fresh_healthy=poll.intake.fresh_healthy)
         self.direct = DirectProgress()
         self.render_peers: ProtectedOverlays = {}
+        self.rechecked_folders: frozenset[str] = frozenset()
         self.prior = poll.prior
 
     def _contains(self, file_id: str) -> bool:
@@ -231,7 +232,7 @@ class ProgressPublication:
 
     def _before_rebuild(self, builder: ModelBuilder, counters: CounterPoll) -> CounterPoll | None:
         """Only advance unchanged running folders from the exact complete poll."""
-        if (not counters.fresh or not counters.rows or counters.malformed
+        if (not counters.fresh or not counters.rows or (counters.malformed and not self.rechecked_folders)
                 or len(counters.rows) != counters.raw_count or len(counters.raw) != counters.raw_count):
             return None
         admit = getattr(builder, "can_publish_during_rebuild", None)
@@ -245,6 +246,10 @@ class ProgressPublication:
         selected = []
         for row in counters.rows:
             key = row.file_id
+            # The observer of a different file's checkpoint is not a
+            # source of counters. Only the already verified folder may advance.
+            if counters.malformed and (key in counters.malformed or key not in self.rechecked_folders):
+                continue
             if (self.statuses.get(key) is not row or key in self._pending or row.path_pair_id is None
                     or admit(key) is not True):
                 continue

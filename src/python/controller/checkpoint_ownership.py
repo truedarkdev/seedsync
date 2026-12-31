@@ -58,6 +58,7 @@ class _Recheck:
     requested_at: datetime
     scan_generation: int
     recovered: bool = False
+    projection: TransferStatus | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +111,20 @@ class CheckpointOwnership:
         self.rechecks: dict[str, _Recheck] = {}
         self._committed: dict[str, _Witness] = {}
         self._pending: dict[str, _Witness] | None = None
+
+    def pending_peer(self, row, projection, session, generation, epoch, lifecycle, expiry) -> _Recheck | None:
+        """Identify a masked peer for scheduling. Never lend its counters or retire its check."""
+        check = self.rechecks.get(row.file_id)
+        job = _identity(row)
+        if (check is None or job is None or row.type is not TransferKind.SEGMENTED
+                or projection is None or projection is not check.projection or _identity(projection) != job
+                or projection.file_id != row.file_id or projection.total_transfer_state.size_local is not None
+                or projection.local_path != row.local_path or projection.remote_path != row.remote_path
+                or session != self._session or generation != self._generation
+                or check.owner.expiry <= datetime.now()
+                or check.owner != _Witness(job, lifecycle, epoch, session, expiry)):
+            return None
+        return check
 
     def recovered_for_intake(self, row, session, generation, epoch, lifecycle, expiry) -> bool:
         """Only ordinary intake can retire the marker or commit a repaired writer."""
@@ -490,5 +505,6 @@ class CheckpointOwnership:
                 continue
             replacement = TransferStatus(row.id, row.type, row.state, row.name, row.remote_path, row.local_path)
             replacement.path_pair_id, replacement.path_pair_name = row.path_pair_id, row.path_pair_name
+            check.projection = replacement
             replacements[key] = replacement
         return replacements
