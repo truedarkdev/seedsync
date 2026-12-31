@@ -1,5 +1,7 @@
 seedsync (1.0.1) stable; urgency=low
 
+  * Fix a blank Dashboard on startup when the browser requests several
+    scripts at once
   * Show 0% and the total size for newly queued files and folders
   * Fix completed files that could stay at 99% with an outdated speed
     and ETA after the next download started

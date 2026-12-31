@@ -138,11 +138,13 @@ class _BoundedWSGIServer(WSGIServer):
     ) -> None:
         self._worker_shutdown = Event()
         self._request_admission_lock = Lock()
-        # Reserve one terminal slot per worker. Real-request admission below
-        # still enforces the documented logical queue sizes, so shutdown can
-        # wake every blocked worker without waiting for a request slot.
+        # A browser can send a burst of scripts before the first idle worker
+        # wakes. Count waiting and active requests together in each pool.
+        # Reserve one extra queue entry per worker for its shutdown marker.
+        normal_capacity = self.normal_worker_count + self.normal_queue_size
+        self._normal_admission = BoundedSemaphore(normal_capacity)
         self._normal_request_queue: Queue[WorkerQueueItem] = Queue(
-            maxsize=self.normal_queue_size + self.normal_worker_count
+            maxsize=normal_capacity + self.normal_worker_count
         )
         self._stream_request_queue: Queue[WorkerQueueItem] = Queue(
             maxsize=self.stream_queue_size + self.stream_worker_count
@@ -193,8 +195,9 @@ class _BoundedWSGIServer(WSGIServer):
                 self._process_request_from_worker(request, client_address)
             finally:
                 request_queue.task_done()
-                if releases_stream_slot and not isinstance(item, _WorkerShutdown):
-                    self._stream_admission.release()
+                if not isinstance(item, _WorkerShutdown):
+                    admission = self._stream_admission if releases_stream_slot else self._normal_admission
+                    admission.release()
 
     def _process_request_from_worker(
         self, request: object, client_address: ClientAddress
@@ -221,24 +224,22 @@ class _BoundedWSGIServer(WSGIServer):
                 return
 
             is_stream_request = self._is_stream_request(request)
-            if is_stream_request and not self._stream_admission.acquire(blocking=False):
-                self._reject_stream_request(request)
-                return
+            if is_stream_request:
+                request_queue, admission = self._stream_request_queue, self._stream_admission
+            else:
+                request_queue, admission = self._normal_request_queue, self._normal_admission
 
-            request_queue = (
-                self._stream_request_queue if is_stream_request else self._normal_request_queue
-            )
-            if not is_stream_request and request_queue.qsize() >= self.normal_queue_size:
+            if admission.acquire(blocking=False):
+                try:
+                    request_queue.put_nowait((request, client_address))
+                    return
+                except Full:
+                    admission.release()
+
+            if is_stream_request:
+                self._reject_stream_request(request)
+            else:
                 _call_request_lifecycle(self.shutdown_request, request)
-                return
-            try:
-                request_queue.put_nowait((request, client_address))
-            except Full:
-                if is_stream_request:
-                    self._stream_admission.release()
-                    self._reject_stream_request(request)
-                else:
-                    _call_request_lifecycle(self.shutdown_request, request)
 
     def _reject_stream_request(self, request: object) -> None:
         sendall = getattr(request, "sendall", None)

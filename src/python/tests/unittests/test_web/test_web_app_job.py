@@ -141,6 +141,7 @@ class TestBoundedWSGIServer(unittest.TestCase):
         server._worker_shutdown = Event()
         server._request_admission_lock = Lock()
         stream_capacity = stream_capacity or _BoundedWSGIServer.stream_capacity
+        server._normal_admission = BoundedSemaphore(server.normal_worker_count + server.normal_queue_size)
         server._normal_request_queue = Queue(maxsize=1)
         server._stream_request_queue = Queue(maxsize=stream_capacity)
         server._stream_admission = BoundedSemaphore(stream_capacity)
@@ -186,6 +187,99 @@ class TestBoundedWSGIServer(unittest.TestCase):
         self.assertTrue(server._worker_shutdown.is_set())
         self.assertTrue(all(not worker.is_alive()
                             for worker in (*server._normal_workers, *server._stream_workers)))
+
+    def test_dashboard_burst_can_use_idle_workers_before_they_wake(self):
+        wake = Event()
+
+        class SleepingServer(_BoundedWSGIServer):
+            def _worker_loop(self, request_queue, releases_stream_slot=False):
+                if not releases_stream_slot:
+                    wake.wait(timeout=5)
+                super()._worker_loop(request_queue, releases_stream_slot)
+
+        server = SleepingServer(("127.0.0.1", 0), _RequestHandler)
+        handled = Queue()
+        server.finish_request = lambda request, address: handled.put(request)
+        server.shutdown_request = MagicMock()
+        capacity = server.normal_worker_count + server.normal_queue_size
+        scripts = [_FakeSocket(f"GET /{n}.js HTTP/1.1\r\n\r\n".encode()) for n in range(capacity)]
+        try:
+            for index, request in enumerate(scripts):
+                server.process_request(request, ("127.0.0.1", 1000 + index))
+            server.shutdown_request.assert_not_called()
+            self.assertEqual(capacity, server._normal_request_queue.qsize())
+
+            extra = _FakeSocket(b"GET /extra.js HTTP/1.1\r\n\r\n")
+            server.process_request(extra, ("127.0.0.1", 2000))
+            server.shutdown_request.assert_called_once_with(extra)
+            # Even a full burst must leave room for every shutdown marker.
+            stop = Thread(target=server.stop_accepting)
+            stop.start()
+            stop.join(timeout=1)
+            self.assertFalse(stop.is_alive())
+        finally:
+            wake.set()
+            server.server_close()
+        self.assertCountEqual(scripts, [handled.get_nowait() for _ in scripts])
+        self.assertTrue(handled.empty())
+        self.assertTrue(all(not worker.is_alive() for worker in server._normal_workers))
+
+    def test_normal_queue_stays_bounded_when_all_workers_are_busy(self):
+        server = _BoundedWSGIServer(("127.0.0.1", 0), _RequestHandler)
+        release = Event()
+        started = Queue()
+
+        def hold(request, address):
+            started.put(request)
+            release.wait(timeout=5)
+
+        server.finish_request = hold
+        server.shutdown_request = MagicMock()
+        try:
+            for index in range(server.normal_worker_count):
+                request = _FakeSocket(b"GET /index.html HTTP/1.1\r\n\r\n")
+                server.process_request(request, ("127.0.0.1", 1000 + index))
+                self.assertIs(request, started.get(timeout=1))
+            for index in range(server.normal_queue_size):
+                server.process_request(_FakeSocket(b"GET /main.js HTTP/1.1\r\n\r\n"), ("127.0.0.1", 2000 + index))
+            server.shutdown_request.assert_not_called()
+            extra = _FakeSocket(b"GET /extra.js HTTP/1.1\r\n\r\n")
+            server.process_request(extra, ("127.0.0.1", 3000))
+            server.shutdown_request.assert_called_once_with(extra)
+            self.assertEqual(server.normal_queue_size, server._normal_request_queue.qsize())
+
+            stream = _FakeSocket(b"GET /server/stream HTTP/1.1\r\n\r\n")
+            server.process_request(stream, ("127.0.0.1", 4000))
+            self.assertIs(stream, started.get(timeout=1))
+        finally:
+            release.set()
+            server.server_close()
+
+    def test_normal_slot_is_returned_after_success_error_or_a_full_queue(self):
+        for case in ("success", "error", "full"):
+            with self.subTest(case=case):
+                server = self._routing_server()
+                server._normal_admission = BoundedSemaphore(1)
+                server._normal_request_queue = Queue(maxsize=2)
+                server.finish_request = MagicMock()
+                server.handle_error = MagicMock()
+                request = _FakeSocket(b"GET /main.js HTTP/1.1\r\n\r\n")
+                if case == "full":
+                    server._normal_request_queue.put_nowait(web_app_job._WORKER_SHUTDOWN)
+                    server._normal_request_queue.put_nowait(web_app_job._WORKER_SHUTDOWN)
+                elif case == "error":
+                    server.finish_request.side_effect = OSError("client disconnected")
+
+                server.process_request(request, ("127.0.0.1", 1001))
+                if case != "full":
+                    self.assertFalse(server._normal_admission.acquire(blocking=False))
+                    server._normal_request_queue.put_nowait(web_app_job._WORKER_SHUTDOWN)
+                    server._worker_loop(server._normal_request_queue)
+                    server.finish_request.assert_called_once_with(request, ("127.0.0.1", 1001))
+                self.assertEqual(case == "error", server.handle_error.called)
+                server.shutdown_request.assert_called_once_with(request)
+                self.assertTrue(server._normal_admission.acquire(blocking=False))
+                self.assertFalse(server._normal_admission.acquire(blocking=False))
 
     def test_idle_worker_blocks_without_timeout_polling(self):
         server = object.__new__(_BoundedWSGIServer)
@@ -376,12 +470,8 @@ class TestBoundedWSGIServer(unittest.TestCase):
         server.shutdown_request.assert_called_once_with(nonreading_stream)
 
     def test_unreadable_or_partial_request_line_uses_normal_queue(self):
-        server = object.__new__(_BoundedWSGIServer)
-        server._worker_shutdown = Event()
-        server._request_admission_lock = Lock()
+        server = self._routing_server(stream_capacity=2)
         server._normal_request_queue = Queue(maxsize=2)
-        server._stream_request_queue = Queue(maxsize=2)
-        server.shutdown_request = MagicMock()
 
         unreadable_request = _FakeSocket(recv_error=BlockingIOError())
         partial_request = _FakeSocket(b"GET /server/stream")
@@ -399,13 +489,7 @@ class TestBoundedWSGIServer(unittest.TestCase):
         server.shutdown_request.assert_not_called()
 
     def test_encoded_stream_target_uses_stream_queue(self):
-        server = object.__new__(_BoundedWSGIServer)
-        server._worker_shutdown = Event()
-        server._request_admission_lock = Lock()
-        server._normal_request_queue = Queue(maxsize=1)
-        server._stream_request_queue = Queue(maxsize=1)
-        server._stream_admission = BoundedSemaphore(1)
-        server.shutdown_request = MagicMock()
+        server = self._routing_server(stream_capacity=1)
 
         encoded_stream_request = _FakeSocket(b"GET /server%2fstream?since=1 HTTP/1.1\r\n\r\n")
 
@@ -418,13 +502,8 @@ class TestBoundedWSGIServer(unittest.TestCase):
         server.shutdown_request.assert_not_called()
 
     def test_model_sse_routes_use_stream_queue_and_non_sse_suffixes_do_not(self):
-        server = object.__new__(_BoundedWSGIServer)
-        server._worker_shutdown = Event()
-        server._request_admission_lock = Lock()
+        server = self._routing_server(stream_capacity=4)
         server._normal_request_queue = Queue(maxsize=4)
-        server._stream_request_queue = Queue(maxsize=4)
-        server._stream_admission = BoundedSemaphore(4)
-        server.shutdown_request = MagicMock()
         requests = [
             _FakeSocket(b"GET /server/model/v1/summary/stream?watch=1 HTTP/1.1\r\n\r\n"),
             _FakeSocket(b"GET /server/model/v1/pairs/pair%2Da/stream?limit=200 HTTP/1.1\r\n\r\n"),
