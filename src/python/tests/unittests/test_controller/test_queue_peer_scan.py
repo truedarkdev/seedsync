@@ -28,7 +28,10 @@ from tests.unittests.test_controller.test_scan.test_partial_coverage import _den
                                      "steady", "restart", "replacement", "reset", "consecutive", "consecutive_replaced",
                                      "consecutive_restart", "consecutive_cancel", "consecutive_reset",
                                      "consecutive_expired", "consecutive_stopped",
-                                     "consecutive_late_session", "consecutive_late_lifecycle"])
+                                     "consecutive_late_session", "consecutive_late_lifecycle",
+                                     "consecutive_pre_ack", "consecutive_pre_ack_ready",
+                                     "consecutive_pre_ack_cancel", "consecutive_pre_ack_superseded",
+                                     "consecutive_pre_ack_taken"])
 def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
     final = tmp_path / "one" / "final"
     with _downloads(tmp_path) as controller, _denied(final / "unrelated"):
@@ -203,7 +206,10 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
                 listener.ready.clear()
                 ingress.clear()
                 assert controller._Controller__progress_publication_epoch == epoch + 1
-                # No intervening poll between command submission and confirmation.
+                # A normal status request can be submitted after Queue
+                # dispatch and before the controller receives confirmation.
+                pre_ack = change.startswith("consecutive_pre_ack")
+                read_status = controller._get_lftp_status_snapshot
                 with ExitStack() as stack, patch.object(RenderProgress, "observe", observed):
                     with _blocked(controller):
                         try:
@@ -238,12 +244,41 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
                         finally:
                             ingress.set()
                         assert sent.wait(1)
-                    _drive(controller, lambda: answer)
+                    if pre_ack:
+                        assert owner.status_future is None
+                        assert owner.discarded_queue_preview(keys[0], epoch + 1) is not None
+                        release.clear()
+                        assert read_status() is None
+                        interim = owner.status_future
+                        assert interim is not None and interim is not pending
+                        if change in ("consecutive_pre_ack_ready", "consecutive_pre_ack_taken"):
+                            release.set()
+                            assert interim.result(timeout=2).complete
+                        else:
+                            assert not interim.done()
+                        assert owner.discarded_queue_preview(keys[0], epoch + 1) is not None
+                        if change == "consecutive_pre_ack_cancel":
+                            owner.discard_status(cancel=True)
+                        elif change == "consecutive_pre_ack_superseded":
+                            owner.discard_status(refresh=True)
+                        elif change == "consecutive_pre_ack_taken":
+                            assert owner.take_status(owner.completed_status(), epoch + 1) == "accepted"
+                        if change not in ("consecutive_pre_ack", "consecutive_pre_ack_ready"):
+                            assert owner.discarded_queue_preview(keys[0], epoch + 1) is None
+                        assert state.latest is state.adopted is None
+                        assert not controller._completion_custody().census_current()
+                    try:
+                        _drive(controller, lambda: answer)
+                    finally:
+                        release.set()
                 assert answer == ["ok"] and terminal.call_count == 2
                 assert controller._Controller__progress_publication_epoch == epoch + 2
                 assert owner.status_future is None and state.adopted is state.latest is None
                 assert owner.discarded_queue_preview(keys[0], epoch + 1) is None
-                if change in ("consecutive", "consecutive_reset") or change.startswith("consecutive_late_"):
+                if pre_ack and not interim.cancelled():
+                    assert interim.result(timeout=2).complete
+                if change in ("consecutive", "consecutive_reset", "consecutive_pre_ack",
+                              "consecutive_pre_ack_ready") or change.startswith("consecutive_late_"):
                     assert model.published_file(keys[0]).transferred_size == amount, listener.records
                     assert [n for _, n in listener.records] == [50, amount]
                     assert not controller._completion_custody().census_current()
@@ -272,13 +307,15 @@ def test_disjoint_queue_with_partial_local_inventory(tmp_path, pair, change):
                         release.set()
                 else:
                     assert model.published_file(keys[0]).transferred_size == 30
-            if change in ("steady", "reset", "renewed", "renewed_ready", "renewed_reset", "consecutive", "consecutive_reset"):
+            if change in ("steady", "reset", "renewed", "renewed_ready", "renewed_reset", "consecutive", "consecutive_reset",
+                          "consecutive_pre_ack", "consecutive_pre_ack_ready"):
                 receipt = pending.result(timeout=2)
                 assert receipt.healthy and receipt.complete and len(receipt.statuses) == (4 if consecutive else 3)
                 peer, = [row for row in receipt.statuses if row.file_id == keys[0]]
                 assert peer.total_transfer_state.size_local == readings[-1]
                 assert command.call_count == (3 if renewed else 2) + len(readings)
-                assert len(readings) in ((2, 3) if consecutive else (1, 2))
+                extra = int(consecutive and pre_ack and not interim.cancelled())
+                assert len(readings) - extra in ((2, 3) if consecutive else (1, 2))
 
                 with patch.object(state, "consume", settle):
                     controller.runtime_turn.run()

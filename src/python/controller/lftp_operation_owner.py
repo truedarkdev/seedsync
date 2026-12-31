@@ -167,7 +167,7 @@ class LftpOperationOwner:
         self._status: LftpStatusPoll | None = None
         self._early_read: LftpStatusPoll | None = None
         self._queue_previews: dict[str, tuple[TransferStatus, ActiveProgressOverlay]] = {}
-        self._discarded_preview_epoch: int | None = None
+        self._discarded_previews: tuple[int, dict[str, tuple[TransferStatus, ActiveProgressOverlay]]] | None = None
         self.placement_turn_due = False
         # One weak scheduling witness, never a status or a placement proof.
         self.placement_preview = None
@@ -322,8 +322,9 @@ class LftpOperationOwner:
         if command.action == "status":
             self.placement_preview = None
             self._queue_previews.clear()
-            self._discarded_preview_epoch = None
             self._status = LftpStatusPoll(future, *(status_binding or ()), timing=timing)
+            if self._discarded_previews is not None and self._discarded_previews[0] != self._status.epoch:
+                self._discarded_previews = None
             if timing is not None and self.request_observer is not None:
                 _emit(self.request_observer, timing, self._status.epoch, "submitted")
         else:
@@ -341,17 +342,21 @@ class LftpOperationOwner:
             self._queue_previews[prior.file_id] = prior, overlay
 
     def discarded_queue_preview(self, key: str, epoch: int) -> tuple[TransferStatus, ActiveProgressOverlay] | None:
-        if not self.closing and self._discarded_preview_epoch == epoch:
-            return self._queue_previews.get(key)
+        saved = self._discarded_previews
+        if not self.closing and saved is not None and saved[0] == epoch:
+            return saved[1].get(key)
         return None
 
     def discard_status(self, *, cancel: bool = False, refresh: bool = False) -> None:
         poll, self._status = self._status, None
-        # A successful Queue submission retires the pending read before
-        # confirmation. Any new poll, cancellation or intake ends this bridge.
-        self._discarded_preview_epoch = poll.epoch if refresh and not cancel and poll is not None else None
-        if self._discarded_preview_epoch is None:
-            self._queue_previews.clear()
+        # A replacement poll may start before Queue confirmation. Its
+        # submission cannot invalidate a measurement already on screen.
+        # Keep that exact preview separate until intake, another discard
+        # or cancellation. Never transfer its membership to the new poll.
+        self._discarded_previews = None
+        if refresh and not cancel and poll is not None and poll.epoch is not None and self._queue_previews:
+            self._discarded_previews = poll.epoch, self._queue_previews
+        self._queue_previews = {}
         self.placement_preview = None
         self._early_read = None
         if refresh:
@@ -381,6 +386,7 @@ class LftpOperationOwner:
             return "retired"
         self._status = None
         self._queue_previews.clear()
+        self._discarded_previews = None
         if self.request_observer is not None and completed.timing is not None:
             _emit(self.request_observer, completed.timing, completed.epoch,
                   "taken" if completed.epoch in (None, epoch) else "epoch_rejected")
