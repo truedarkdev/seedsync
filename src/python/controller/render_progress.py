@@ -100,6 +100,60 @@ class _PartialPreview:
     placements: _Placements | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _ReleasedRead:
+    """Scheduling hint for a poll still owned at private render release."""
+
+    epoch: int
+    session: str
+    started_ns: int
+    writers: tuple[tuple[str, int, int], ...]
+    membership: tuple
+
+    def continuing(self, controller, current):
+        # The normal consumer must have adopted precisely this positive read.
+        # Binding uses the native request start, independent of optional tracing.
+        positive = controller._lftp_status.positive
+        if (positive is None or positive.started_ns != self.started_ns
+                or positive.publication_epoch != self.epoch or positive.statuses is not current.statuses
+                or positive.identities != self.membership
+                or current.stage_recheck is not None or controller._pending_completions
+                or controller._Controller__pending_queues or len(self.writers) != len(current.statuses)):
+            return False
+        return all(row.type is TransferKind.SEGMENTED and row.state is TransferStatus.State.RUNNING
+                   and (row.file_id, row.id, controller.transfer_lifecycle.epoch(row.file_id)) == identity
+                   for row, identity in zip(current.statuses, self.writers, strict=True))
+
+
+def _placement_blocker(controller, transfer, marker, current):
+    """Keep normal placement exclusive unless the exact continuing read is proven."""
+    if marker is None:
+        return "no_preview"
+    if marker.epoch != transfer.rows.epoch:
+        return "epoch"
+    if marker.session != controller._Controller__active_scan_process.session_token:
+        return "scan_session"
+    if current is None:
+        return "origin"
+    if current.staged_display:
+        return "staged_display"
+    placements = marker.placements if isinstance(marker, _PartialPreview) else None
+    if placements is not None and not placements.current(controller):
+        return "placement_changed"
+    if controller._pending_completions and placements is None:
+        return "pending_completion"
+    if transfer.retired_folders:
+        return "retired_folder"
+    if transfer.evictions is not None:
+        return "eviction"
+    if isinstance(marker, _ReleasedRead):
+        if not marker.continuing(controller, current):
+            return "writer_changed"
+    elif not any(row is marker.row() for row in current.statuses):
+        return "preview_changed"
+    return None
+
+
 def _disjoint_placements(controller, rows):
     """Only verified retirements can share a render with an all-regular writer census."""
     snapshot = controller._pending_completions.snapshot()
@@ -205,21 +259,17 @@ class RenderProgress:
         fresh = source == "fresh_healthy"
         resumed = fresh and owner.placement_turn_due
         placements = None
+        released = False
         if resumed:
-            # A partial preview still needs normal intake. The exact
-            # adopted reading may continue alongside unchanged, disjoint
-            # regular retirements once every writer can be verified.
+            # Require ordinary intake after a partial preview or a read
+            # still pending when the previous private render finished.
             marker, owner.placement_preview = owner.placement_preview, None
             current = owner.status.origin(epoch)
-            placements = marker.placements if marker is not None else None
-            if (marker is None or marker.epoch != epoch
-                    or marker.session != controller._Controller__active_scan_process.session_token
-                    or current is None or current.staged_display
-                    or (placements is not None and not placements.current(controller))
-                    or (controller._pending_completions and placements is None)
-                    or transfer.retired_folders or transfer.evictions is not None
-                    or not any(row is marker.row() for row in current.statuses)):
-                trace.record("capture", "placement_turn")
+            released = isinstance(marker, _ReleasedRead)
+            placements = marker.placements if isinstance(marker, _PartialPreview) else None
+            blocker = _placement_blocker(controller, transfer, marker, current)
+            if blocker is not None:
+                trace.record("capture", "placement_turn", evidence={"blocked_by": blocker})
                 owner.placement_turn_due = False
                 return None
             owner.placement_turn_due = False
@@ -325,7 +375,7 @@ class RenderProgress:
                 # The private builder still owns the preceding base.
                 # The newly stoppable writer can already have both its
                 # current measurement and its matching published overlay.
-                if (placements is not None and jobs.get(key) == (prior.id, prior.type.value)
+                if ((released or placements is not None) and jobs.get(key) == (prior.id, prior.type.value)
                         and builder.preview_regular(prior, prior, shown, initial=initial)):
                     roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), active, initial)
                     continue
@@ -351,8 +401,8 @@ class RenderProgress:
                     continue
             roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), active, initial)
         consumed = {row.file_id for row in transfer.rows.consumed}
-        if placements is not None and len(roots) != len(seen):
-            trace.record("capture", "placement_turn")
+        if (released or placements is not None) and len(roots) != len(seen):
+            trace.record("capture", "placement_turn", eligible=len(roots), evidence={"blocked_by": "partial_census"})
             return None
         if not roots or not (seen - queued <= consumed <= seen) or len(consumed) != len(transfer.rows.consumed):
             trace.record("capture", "no_eligible" if not roots else "consumed_mismatch", eligible=len(roots))
@@ -375,7 +425,8 @@ class RenderProgress:
             trace.record("capture", "ingress_fence", eligible=len(roots))
             return None
         reason = "pending_read" if source == "cached_inflight" else "handoff" if lane.deadline is None else "scheduled"
-        trace.record("capture", reason, eligible=len(roots))
+        trace.record("capture", reason, eligible=len(roots),
+                     evidence={"released_read": True} if released else None)
         return lane
 
     @classmethod
@@ -906,14 +957,34 @@ class RenderProgress:
                 break
             timeout = max(0., deadline - monotonic()) if deadline is not None else 1.
             controller.wait_for_process_wake(observed, timeout)
+        release_evidence = None
         if self.deadline is not None and owner.pending_read(self.epoch) is not None:
-            # Preserve the next placement turn unless ordinary intake
-            # confirms this exact partial preview and no work is waiting.
+            # Preserve the next placement turn until ordinary intake
+            # verifies the exact poll and the work still waiting.
             owner.placement_turn_due = True
             owner.placement_preview = None
             if self.partial is not None and not superseded and owner.pending_read(self.epoch) is self.partial[0]:
                 owner.placement_preview = self.partial[1]
-        self.trace.record("release", "superseded" if superseded else "render_finished")
+            elif (not superseded and poll is owner.pending_read(self.epoch) and self.current()
+                  and not self.placements and not controller._pending_completions
+                  and not controller._Controller__pending_queues and self.receipt is not None
+                  and owner.status._poll_started_ns is not None
+                  and self.receipt.census is not None
+                  and len(self.roots) == len(self.receipt.statuses) <= 64):
+                # The read had no preview decision. A new submission or discard
+                # clears this hint. Only normal intake can establish continuity.
+                owner.placement_preview = _ReleasedRead(
+                    self.epoch, self.active_session, owner.status._poll_started_ns,
+                    tuple((key, root.active.id, root.epoch) for key, root in self.roots.items()),
+                    self.receipt.census[0],
+                )
+            release_evidence = {
+                "poll_unobserved": poll is owner.pending_read(self.epoch),
+                "placement_pending": bool(controller._pending_completions),
+                "preview_bound": owner.placement_preview is not None,
+                "resumed": self.resumed,
+            }
+        self.trace.record("release", "superseded" if superseded else "render_finished", evidence=release_evidence)
         return superseded
 
     def build(self, timing, kwargs):
