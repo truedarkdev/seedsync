@@ -132,6 +132,12 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
     """Prove configured-pair authority deferral across the real authority path."""
 
     def test_queue_defers_until_pair_authority_then_dispatches_once(self) -> None:
+        self._check_queue_authority(remote_ready_on_first_turn=False)
+
+    def test_queue_defers_with_remote_ready_on_first_turn(self) -> None:
+        self._check_queue_authority(remote_ready_on_first_turn=True)
+
+    def _check_queue_authority(self, *, remote_ready_on_first_turn: bool) -> None:
         import tempfile
         from unittest.mock import patch
 
@@ -223,9 +229,12 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
             backend = _RecordingTransferBackend()
             controller: Controller | None = None
             release_local = threading.Event()
+            release_remote = threading.Event()
+            remote_published = threading.Event()
             local_scanner = _SequencedScanner([staged_root], first_scan_gate=release_local, path_pair_id=pair_id)
             remote_scanner = _SequencedScanner(
                 _directory_fixture(path_pair_id=pair_id, path_pair_name=pair_name),
+                first_scan_gate=release_remote,
                 path_pair_id=pair_id,
             )
             active_scanner = _SequencedScanner([], path_pair_id=pair_id)
@@ -234,13 +243,18 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
                     controller = Controller(context, ControllerPersist())
 
                 def process(scanner: IScanner) -> ScannerProcess:
+                    def published() -> None:
+                        controller.wake_process()
+                        if scanner is remote_scanner:
+                            remote_published.set()
+
                     return ScannerProcess(
                         scanner=scanner,
                         interval_in_ms=1,
                         verbose=False,
                         breadcrumb_trace=context.breadcrumb_trace.create_emitter(),
                         recycle_scan_worker=False,
-                        result_available_callback=controller.wake_process,
+                        result_available_callback=published,
                     )
 
                 # Keep the coordinator and updater real; only the external
@@ -271,7 +285,15 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
                 reconciliation_events.clear()
 
                 self.assertTrue(local_scanner.first_scan_started.wait(1.0))
-                self.assertTrue(remote_scanner.first_scan_returned.wait(1.0))
+                self.assertTrue(remote_scanner.first_scan_started.wait(1.0))
+                # Control whether startup and remote authority reconcile in the
+                # same turn. Returning from scan() precedes result publication.
+                if not remote_ready_on_first_turn:
+                    controller.process()
+                    self.assertEqual([({None}, None)], reconciliation_events)
+                release_remote.set()
+                self.assertTrue(remote_published.wait(1.0))
+                self.assertTrue(remote_scanner.first_scan_returned.is_set())
 
                 # Consume the remote-only publication while the local side is
                 # still gated.  The configured pair must remain fenced at this
@@ -309,9 +331,12 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
 
                 # A configured pair must remain fenced until its local
                 # inventory result supplies the first local authority.
-                self.assertGreaterEqual(len(reconciliation_events), 2)
-                self.assertEqual(({None}, None), reconciliation_events[0])
-                self.assertEqual((None, {pair_id}), reconciliation_events[1])
+                if remote_ready_on_first_turn:
+                    self.assertEqual(({None}, {pair_id}), reconciliation_events[0])
+                else:
+                    self.assertGreaterEqual(len(reconciliation_events), 2)
+                    self.assertEqual(({None}, None), reconciliation_events[0])
+                    self.assertEqual((None, {pair_id}), reconciliation_events[1])
                 self.assertIsNone(first_local_assignment)
                 self.assertEqual([], backend.queue_calls)
                 self.assertFalse(local_scanner.first_scan_returned.is_set())
@@ -380,6 +405,7 @@ class TestConfiguredPairAuthorityComposition(unittest.TestCase):
                     for entry in entries_after_settlement
                 ))
             finally:
+                release_remote.set()
                 release_local.set()
                 if controller is not None:
                     controller.exit()
