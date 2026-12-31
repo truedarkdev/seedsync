@@ -98,30 +98,45 @@ def _writer_refusal(process, inode: tuple, required: tuple[str, ...] = (), *, ob
         return "peer_missing"
     if observed is not None:
         observed.update(expected)
-    writable = set()
-    before = descriptors()
-    if not before:
-        return "descriptors_unknown"
     relevant = {inode[:2], *expected.values()}
-    for fd in before:
-        # Every descriptor must be identifiable. Only the retiring file
-        # and required peers need an access-mode read. Opening fdinfo for
-        # unrelated files can delay the entire poll during a model build.
-        path = f"{directory}/{fd}"
-        opened = os.stat(path)
-        identity = opened.st_dev, opened.st_ino
-        if not stat.S_ISREG(opened.st_mode) or identity not in relevant:
-            continue
-        with open(f"/proc/{pid}/fdinfo/{fd}", "rb") as stream:
-            flags, = (int(line.split()[1], 8) for line in stream.read(4096).splitlines()
-                      if line.startswith(b"flags:"))
-        if not os.path.samestat(opened, os.stat(path)):
+    # A transport socket can close while walking /proc. Never combine
+    # evidence across passes. Only a fresh, complete sample of the same
+    # process can establish closure and the required peer writers.
+    for attempt in range(2):
+        writable = set()
+        if process.pid != pid or process.isalive() is not True:
             return "descriptors_unknown"
-        if flags & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR):
-            if identity == inode[:2]:
-                return "still_open"
-            writable.add(identity)
-    if before != descriptors() or process.pid != pid or process.isalive() is not True:
+        before = descriptors()
+        if not before:
+            return "descriptors_unknown"
+        try:
+            for fd in before:
+                # Every descriptor must be identifiable. Only the retiring file
+                # and required peers need an access-mode read. Opening fdinfo for
+                # unrelated files can delay the entire poll during a model build.
+                path = f"{directory}/{fd}"
+                opened = os.stat(path)
+                identity = opened.st_dev, opened.st_ino
+                if not stat.S_ISREG(opened.st_mode) or identity not in relevant:
+                    continue
+                with open(f"/proc/{pid}/fdinfo/{fd}", "rb") as stream:
+                    flags, = (int(line.split()[1], 8) for line in stream.read(4096).splitlines()
+                              if line.startswith(b"flags:"))
+                if not os.path.samestat(opened, os.stat(path)):
+                    return "descriptors_unknown"
+                if flags & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR):
+                    if identity == inode[:2]:
+                        return "still_open"
+                    writable.add(identity)
+        except FileNotFoundError:
+            if not attempt:
+                continue
+            return "descriptor_disappeared"
+        if before == descriptors():
+            break
+    else:
+        return "descriptors_changed"
+    if process.pid != pid or process.isalive() is not True:
         return "descriptors_unknown"
     for path, value in expected.items():
         if value not in writable or _temporary_inode(path) != value:
@@ -445,6 +460,12 @@ def bind_stage_observation(controller, poll, epoch):
         for writer in writers:
             try:
                 observation = _observe(backend, writer, result.statuses, result.complete)
+            except FileNotFoundError:
+                observation = "probe_missing"
+            except PermissionError:
+                observation = "probe_denied"
+            except OSError:
+                observation = "probe_io_error"
             except Exception:
                 observation = "probe_unavailable"
             if isinstance(observation, _Stage):
@@ -662,7 +683,16 @@ def display_rows(update):
         if not fresh and not old.final_move_pending:
             note("cached_start", key)
             continue
-        if ((not unmeasured_temp and new.state is not ModelFile.State.DOWNLOADING)
+        # A concurrent Active read may already show the named file in
+        # full. Keep placement pending until its independent proof arrives.
+        # The exact named inode and source are rechecked below.
+        scanned_stage = (
+            fresh and receipt.complete and active is not None and local is None
+            and new.state is ModelFile.State.DOWNLOADED and new.complete_local_coverage
+            and new.local_size == new.remote_size == stage.leaf.size and not new.resume_checkpoint_present
+            and active.session_token == writer.scan_session
+        )
+        if ((not unmeasured_temp and not scanned_stage and new.state is not ModelFile.State.DOWNLOADING)
                 or new.is_dir or new.explicitly_stopped
                 or new.final_move_succeeded or new.final_move_active or old.final_move_succeeded):
             note("candidate_state", key)
@@ -705,7 +735,7 @@ def display_rows(update):
                 and active.session_token == writer.scan_session and active.active_read_finished_ns is not None
                 and active.active_read_finished_ns < stage.observed_ns
             )
-            if not earlier_temp and (
+            if (scanned_stage or not earlier_temp) and (
                     unmeasured_temp or custody[0][1][4] != "named_ctime" or current[0].status_sidecar_ready
                     or current[0].timestamp_created != stage.leaf.timestamp_created
                     or SourceVersion.of(current[0]) != SourceVersion.of(stage.leaf)):
@@ -719,7 +749,7 @@ def display_rows(update):
         row = new.detached_snapshot()
         fill_model_file(row, remote, stage.leaf, None, remote_has_content=new.remote_has_transferable_content)
         row.state = ModelFile.State.DOWNLOADING
-        measured = old if unmeasured_temp else new
+        measured = old if unmeasured_temp or scanned_stage else new
         row.transferred_size, row.download_progress = measured.transferred_size, measured.download_progress
         row.complete_local_coverage = row.final_move_pending = True
         row.display_size_total = row.display_transferred_size = row.remote_size

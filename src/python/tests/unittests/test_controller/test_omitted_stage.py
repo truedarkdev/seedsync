@@ -1,11 +1,12 @@
 """A native poll can keep an omitted owner while its staged inode has closed."""
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime
 import os
 import shutil
 import sys
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pexpect
@@ -15,7 +16,7 @@ from common import Constants, native_poll
 from common.breadcrumb_trace import opaque_trace_correlation
 from common.performance_diagnostics import PerformanceDiagnosticsCollector
 from controller.peer_observation import PeerObservations
-from controller import Controller, ModelBuilder, omitted_stage
+from controller import Controller, ModelBuilder, candidate_diff, omitted_stage
 from controller.model_query import render_model_records
 from controller.omitted_stage import _writer_refusal
 from controller.render_progress import RenderProgress
@@ -25,6 +26,67 @@ from model.transfer import TransferPoll
 from tests.unittests.test_controller.test_deferred_regular_handoff import _observe, _record, _running, _turn
 from tests.unittests.test_controller.test_independent_download_updates import _drive, _submit
 from tests.unittests.test_controller.test_scan.test_partial_coverage import _controller, _denied
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux descriptor metadata")
+@pytest.mark.parametrize("event", ["repeated", "held_after_retry", "changed_again", "lost_peer", "exited"])
+def test_descriptor_retry_needs_one_complete_pass(tmp_path, event):
+    retired = tmp_path / "retired"
+    retired.touch()
+    peer = tmp_path / "peer"
+    info = retired.stat()
+    child = pexpect.spawn(sys.executable, ["-u", "-c", """
+import sys
+a = open(sys.argv[1], 'ab')
+b = open(sys.argv[2], 'ab')
+print("ready")
+input()
+a.close()
+if sys.argv[3] == 'held_after_retry':
+    c = open(sys.argv[4], 'ab')
+    b.close()
+if sys.argv[3] == 'lost_peer':
+    b.close()
+if sys.argv[3] == 'exited':
+    sys.exit(0)
+print("changed")
+input()
+""", str(tmp_path / "other"), str(peer), event, str(retired)], echo=False, timeout=3)
+    try:
+        child.delaybeforesend = None
+        child.expect_exact(b"ready")
+        checks = []
+
+        @contextmanager
+        def changing(directory):
+            checks.append(directory)
+            with os.scandir(directory) as entries:
+                items = list(entries)
+            if event == "repeated" or (event == "held_after_retry" and len(checks) == 1):
+                items = [SimpleNamespace(name="99999999")]
+            if event == "changed_again" and len(checks) % 2 == 0:
+                items.pop()
+            yield items
+            if len(checks) == 1 and event not in ("repeated", "changed_again"):
+                child.sendline(b"change")
+                if event == "exited":
+                    child.expect(pexpect.EOF)
+                    child.wait()
+                else:
+                    child.expect_exact(b"changed")
+
+        with patch.object(omitted_stage, "scandir", changing):
+            refusal = _writer_refusal(child, (info.st_dev, info.st_ino), (str(peer),))
+        assert refusal == {
+            "held_after_retry": "still_open", "lost_peer": "peer_not_writable",
+            "repeated": "descriptor_disappeared", "changed_again": "descriptors_changed",
+            "exited": "descriptors_unknown",
+        }[event]
+        assert len(checks) == {
+            "repeated": 2, "exited": 1, "changed_again": 4, "held_after_retry": 2, "lost_peer": 3,
+        }[event]
+    finally:
+        child.close(force=True)
 
 
 def _due_render(owner, backend, reply, key, successor, stage, *, second=False, reuse=False):
@@ -141,13 +203,21 @@ def _slot_history(owner, keys):
     "complete_same_job", "complete_entry_reuse_disabled", "complete_entry_reuse_broken",
     "complete_entry_reuse_due", "complete_entry_reuse_measured_other", "complete_entry_reuse_later_reset",
     "complete_entry_reuse_stale", "complete_entry_reuse_old_replaced", "complete_entry_reuse_process_changed",
-    "complete_entry_cached_zero",
+    "complete_entry_cached_zero", "complete_entry_reuse_scanned", "complete_entry_reuse_scanned_replaced",
+    "complete_entry_reuse_churn", "complete_entry_reuse_churn_disabled", "complete_entry_reuse_churn_broken",
     "complete_entry_reuse_late", "complete_entry_reuse_late_scan", "complete_entry_reuse_late_absent",
     "complete_entry_reuse_late_replaced", "complete_entry_reuse_late_reopened", "complete_entry_reuse_late_stop",
     "complete_entry_reuse_late_existing", "complete_entry_reuse_late_peer_swap", "complete_entry_reuse_late_session",
     "complete_entry_reuse_foreign", "complete_entry_reuse_wrong_target", "complete_entry_reuse_late_queue",
 ])
 def test_native_omission_needs_verified_closed_stage(tmp_path, case):
+    scanned = case.startswith("complete_entry_reuse_scanned")
+    exchanged = case == "complete_entry_reuse_scanned_replaced"
+    churn = case.startswith("complete_entry_reuse_churn")
+    if scanned:
+        case = "complete_entry_reuse"
+    if churn:
+        case = case.replace("_churn", "")
     complete_poll = case.startswith("complete_")
     case = case.removeprefix("complete_")
     reuse = case.startswith("entry_reuse")
@@ -227,10 +297,13 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 other = peer_temp
         child = pexpect.spawn(sys.executable, ["-u", "-c",
             "import sys; f=open(sys.argv[1], 'ab'); other=open(sys.argv[2], sys.argv[3]); "
+            "extra=open(sys.argv[1], 'rb') if sys.argv[6] else None; "
             "print('armed'); input(); f.close(); print('closed'); input(); "
+            "extra.close() if extra else None; print('gone') if extra else None; input() if extra else None; "
             "late=open(sys.argv[4], 'ab'); prior=open(sys.argv[5], 'ab') if sys.argv[5] else None; "
             "print('late'); input()", str(temp), str(other),
-            "rb" if case == "entry_readonly" else "ab", str(peer_temp), str(stage) if case == "entry_late_reopened" else ""],
+            "rb" if case == "entry_readonly" else "ab", str(peer_temp), str(stage) if case == "entry_late_reopened" else "",
+            "churn" if churn else ""],
             echo=False, timeout=3)
         stack.callback(child.close, force=True)
         child.expect_exact(b"armed")
@@ -341,6 +414,9 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                     backend.writer_session.return_value = (MagicMock(pid=child.pid), 2)
                 if case in ("stale", "entry_stale"):
                     assert reply.staged_display
+                if exchanged:
+                    stage.rename(tmp_path / "replaced")
+                    shutil.copy2(source, stage)
                 if active_scan:
                     owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
                 state.next_poll_at = None
@@ -414,7 +490,47 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
             if case == "entry_stale":
                 clock = stack.enter_context(patch("controller.omitted_stage.time"))
                 clock.monotonic_ns.side_effect = [1, 10**18]
-            reply = publish(peers, complete_poll, active_scan=False)
+            if churn:
+                child.delaybeforesend = None
+                closed = Event()
+
+                @contextmanager
+                def close_after_listing(directory):
+                    with os.scandir(directory) as entries:
+                        yield entries
+                    if not closed.is_set():
+                        assert directory == f"/proc/{child.pid}/fd"
+                        child.sendline(b"close")
+                        child.expect_exact(b"gone")
+                        closed.set()
+
+                stack.enter_context(patch.object(omitted_stage, "scandir", close_after_listing))
+            if scanned:
+                original_diff = candidate_diff.ModelDiffUtil.diff_models
+
+                def successor_first(*args, **kwargs):
+                    return sorted(original_diff(*args, **kwargs), key=lambda diff: diff.new_file.file_id == key)
+
+                stack.enter_context(patch.object(candidate_diff.ModelDiffUtil, "diff_models", successor_first))
+            reply = publish(peers, complete_poll, active_scan=scanned)
+            if churn:
+                assert closed.is_set()
+            if scanned:
+                row = _record(owner, key)
+                assert reply.staged_display and stage.exists() and not owner._pending_completions.regular.has_proof(key)
+                assert not (tmp_path / "final/one" / b.name).exists()
+                if exchanged:
+                    assert row["view"]["status"] != "moving"
+                    return
+                assert row["view"]["status"] == "moving" and row["transferred_size"] == 99
+                assert row["downloading_speed"] is None and row["eta"] is None and not row["view"]["actions"]
+                assert versions[0][0] < successor[0][0], history
+                assert history and all(snapshot.count("downloading") <= 2 for snapshot in history)
+                publish(peers, True, active_scan=True)
+                assert _record(owner, key)["view"]["status"] == "downloaded"
+                assert not stage.exists() and key not in owner._pending_completions
+                assert (tmp_path / "final/one" / b.name).read_bytes() == source.read_bytes()
+                return
             if late_peer:
                 row = _record(owner, key)
                 assert not row["final_move_succeeded"] and stage.exists()
