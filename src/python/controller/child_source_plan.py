@@ -90,6 +90,9 @@ class ChildSourcePlan:
             return cached.named()
         return {child.name: child for child in source.iter_children()}
 
+    def unscanned_root(self, key: str) -> bool:
+        return self.local is None and key not in self._active
+
     def mirror_stage(self, child: ChildSourceInput) -> SystemFile | None:
         """Resolve the Active inode separately from Local or a merged display copy."""
         selected, remote = child.local, child.remote

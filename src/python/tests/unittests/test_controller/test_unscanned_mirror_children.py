@@ -10,10 +10,94 @@ import pytest
 
 from controller import Controller
 from lftp import LftpJobStatus, LftpJobStatusParser
+from model import ModelFile
 from tests.unittests.test_controller.test_default_mirror_handoff import _default_mirror_controller
 from tests.unittests.test_controller.test_deferred_regular_handoff import _record
 from tests.unittests.test_controller.test_retired_mirror_children import _refuse_pending
 from tests.unittests.test_controller.test_scan.test_partial_coverage import _during_local_scan
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires native staging")
+@pytest.mark.parametrize("event", [
+    "omitted", "reset", "changed_job", "source", "queued", "stopped", "lower", "new_counter", "revoked", "smaller_frame", "first_scan", "earlier_scan",
+])
+def test_unscanned_child_leaves_running_mirror(tmp_path, event):
+    with _default_mirror_controller(tmp_path) as (owner, remote, stage, final, active, local, sources, poll, _):
+        folder = remote / "batch"
+        folder.mkdir()
+        for name in "abc":
+            path = folder / name
+            path.write_bytes(b"x" * 1000)
+            os.utime(path, (1700000000,) * 2)
+        for process in active, local, sources:
+            process._ScannerProcess__run_inline_scan()
+        poll([])
+
+        def sample(total, count=None, *, number=1, queued=False):
+            status = LftpJobStatus.State.QUEUED if queued else LftpJobStatus.State.RUNNING
+            job = LftpJobStatus(number, LftpJobStatus.Type.MIRROR, status, "batch", "")
+            job.path_pair_id = "one"
+            if not queued:
+                job.total_transfer_state = job.TransferState(total, 3000, total // 30, 8, 1)
+                job.add_active_file_transfer_state("a", job.TransferState(600, 1000, 60, 8, 1))
+                if count is not None:
+                    job.add_active_file_transfer_state("b", job.TransferState(count, 1000, count // 10, 8, 1))
+            poll([job])
+            rows = owner.get_model_page("one", 10, parent_file_id=job.file_id)["records"]
+            return {r["name"]: r for r in rows}
+
+        if event == "earlier_scan":
+            (stage / "batch").mkdir()
+            (stage / "batch/b").write_bytes(b"x" * 150)
+            local._ScannerProcess__run_inline_scan()
+        original = sample(1180, 580)
+        previous = original["b"]
+        assert previous["transferred_size"] == 580
+        if event == "earlier_scan":
+            assert previous["local_present"]
+            (stage / "batch/b").unlink()
+            (stage / "batch").rmdir()
+            local._ScannerProcess__run_inline_scan()
+            row = sample(1560)["b"]
+            assert not row["local_present"] and row["transferred_size"] is None
+            return
+        assert not previous["local_present"]
+        (stage / "batch").mkdir()
+        shutil.copy2(folder / "b", stage / "batch/b")
+        if event == "first_scan":
+            local._ScannerProcess__run_inline_scan()
+        if event == "source":
+            os.utime(folder / "b", (1700000010,) * 2)
+            sources._ScannerProcess__run_inline_scan()
+        elif event == "revoked":
+            owner._Controller__model_builder.evict_transfer_progress_for_lifecycle({previous["file_id"]})
+        elif event == "stopped":
+            owner._Controller__persist.stopped_file_names.add(previous["file_id"])
+        rows = sample(400 if event == "lower" else 1560,
+                      {"reset": 0, "new_counter": 680, "smaller_frame": 210}.get(event),
+                      number=5 if event == "changed_job" else 1, queued=event == "queued")
+        row = rows["b"]
+        if event == "smaller_frame":
+            # A lower nonzero frame alone keeps the existing same-job floor.
+            assert row["transferred_size"] == 580
+            return
+        if event != "omitted":
+            assert row["transferred_size"] != 580
+            if event == "first_scan":
+                assert row["local_present"] and row["complete_local_coverage"]
+            if event == "new_counter":
+                assert row["transferred_size"] == 680
+            return
+        assert row["transferred_size"] == 580 and row["view"]["percent"] == 58
+        assert row["state"] == "queued" and not row["local_present"] and not row["complete_local_coverage"]
+        assert row["downloading_speed"] is None and row["eta"] is None
+        assert rows["a"]["transferred_size"] == 600 and rows["c"]["transferred_size"] is None
+        assert row["view"]["actions"] == rows["c"]["view"]["actions"]
+        assert _record(owner, ModelFile.build_file_id("batch", "one"))["transferred_size"] == 1560
+        assert sample(1600)["b"]["transferred_size"] == 580
+        assert not (final / "batch/b").exists()
+        assert sample(1620, 0)["b"]["transferred_size"] == 0
+        assert sample(1630, 140)["b"]["transferred_size"] == 140
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires native staging")

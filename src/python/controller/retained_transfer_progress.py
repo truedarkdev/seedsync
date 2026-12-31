@@ -94,6 +94,9 @@ class _RecentLiveTransferSnapshot:
     # Keep only the immutable counter sample, never the job or its child tree.
     measurement: _TransferState | None = field(default=None, compare=False, repr=False)
     frozen_folder: bool = False
+    # Only a measurement taken before the first local observation can
+    # bridge an omission without a matching stage checkpoint.
+    unscanned_mirror: bool = field(default=False, compare=False, repr=False)
     # Active scanner identity and parsed coverage at the last measured mirror child.
     stage_checkpoint: MirrorCheckpoint | None = field(
         default=None, compare=False, repr=False,
