@@ -1,3 +1,23 @@
+seedsync (1.0.1) stable; urgency=low
+
+  * Show 0% and the total size for newly queued files and folders
+  * Fix completed files that could stay at 99% with an outdated speed
+    and ETA after the next download started
+  * Fix an extra Downloading row that could appear when a queued file
+    took over a finished download's slot
+  * Keep completed files from briefly returning to Remote Only while
+    a local scan catches up
+  * Keep progress from going backwards when a temporary file is renamed
+    or a scan has only checked part of a folder
+  * Let other downloads keep updating while SeedSync handles a Queue
+    request, refreshes the file list or moves completed files into Final
+  * Avoid reporting Local scan failed when SeedSync moves a file during
+    a scan or cannot read one subfolder
+  * Add timing details to the optional diagnostics to help track down
+    delays in transfer checks, lock waits and Dashboard updates
+
+ -- Johan Rosén <johan.rosen.91@gmail.com>  Thu, 31 Dec 2026 11:59:26 +0100
+
 seedsync (1.0.0) stable; urgency=low
 
   * Reduce delays in Queue and progress updates while SeedSync scans or
