@@ -209,6 +209,10 @@ def _slot_history(owner, keys):
     "complete_entry_reuse_late_replaced", "complete_entry_reuse_late_reopened", "complete_entry_reuse_late_stop",
     "complete_entry_reuse_late_existing", "complete_entry_reuse_late_peer_swap", "complete_entry_reuse_late_session",
     "complete_entry_reuse_foreign", "complete_entry_reuse_wrong_target", "complete_entry_reuse_late_queue",
+    "complete_entry_late", "complete_entry_late_existing", "complete_entry_late_absent",
+    "complete_entry_late_replaced", "complete_entry_late_reopened", "complete_entry_late_peer_swap",
+    "complete_entry_late_session", "complete_entry_late_stop",
+    "entry_late_partial", "complete_entry_late_wrong_root", "complete_entry_late_unlisted",
 ])
 def test_native_omission_needs_verified_closed_stage(tmp_path, case):
     scanned = case.startswith("complete_entry_reuse_scanned")
@@ -224,6 +228,7 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
     if reuse:
         case = case.replace("entry_reuse", "entry", 1) if case != "entry_reuse" else "entry_zero"
     late_peer = case.startswith("entry_late") and case != "entry_later_reset"
+    retry_refused = case in ("entry_late_partial", "entry_late_wrong_root", "entry_late_unlisted")
     with _controller(tmp_path, tmp_path / "final") as (owner, scan), ExitStack() as stack:
         owner._Controller__explicit_staging_path_configured = True
         active = owner._Controller__active_scanner
@@ -383,7 +388,9 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 for peer in rows:
                     peer.remote_path = str(tmp_path / "one/remote" / peer.name)
                     peer.local_path = str(tmp_path / "one/stage" / peer.name)
-                if case == "entry_wrong_target":
+                if case == "entry_late_unlisted":
+                    c.name = "not-queued.bin"
+                if case in ("entry_wrong_target", "entry_late_wrong_root"):
                     c.local_path = str(tmp_path / "two/stage" / c.name)
                 backend._status_with_private_census.return_value = (rows, True, complete)
                 transport = nullcontext()
@@ -420,6 +427,9 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
                 if active_scan:
                     owner._Controller__active_scan_process._ScannerProcess__run_inline_scan()
                 state.next_poll_at = None
+                if retry_refused:
+                    assert not reply.staged_display and reply.stage_recheck is None
+                    return reply
                 if late_peer:
                     original = ModelBuilder.build_model
                     child.delaybeforesend = None
@@ -513,6 +523,11 @@ def test_native_omission_needs_verified_closed_stage(tmp_path, case):
 
                 stack.enter_context(patch.object(candidate_diff.ModelDiffUtil, "diff_models", successor_first))
             reply = publish(peers, complete_poll, active_scan=scanned)
+            if retry_refused:
+                assert reply.healthy and reply.complete is complete_poll
+                assert not reply.staged_display and reply.stage_recheck is None
+                assert stage.exists() and not (tmp_path / "final/one" / b.name).exists()
+                return
             if churn:
                 assert closed.is_set()
             if scanned:

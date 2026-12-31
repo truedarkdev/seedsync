@@ -189,10 +189,19 @@ def _observe(backend, writer: _Writer, rows, complete: bool) -> _Stage | _PeerCh
     slots = _running_slots(writer, rows, complete=complete)
     if slots is None:
         return None if any(row.file_id == writer.key for row in rows) else "slots_unverified"
-    return _check_stage(backend, writer, slots)
+    # A queued peer can receive a new job number or reuse the old one.
+    # Its first census can precede the creation of its temporary file.
+    root = writer.binding.staging_root
+    entering = complete and any(
+        row.state is TransferStatus.State.RUNNING and row.file_id in writer.queued
+        and (row.id, row.name, False) in slots and root and row.local_path
+        and row.local_path.rstrip("/") in (root.rstrip("/"), os.path.join(root, row.name))
+        for row in rows
+    )
+    return _check_stage(backend, writer, slots, entering=entering)
 
 
-def _check_stage(backend, writer, slots, *, retry=None):
+def _check_stage(backend, writer, slots, *, entering=False, retry=None):
     if _session(backend) != writer.session:
         return "session_changed"
     epoch, generation, final, stage = writer.binding
@@ -211,7 +220,7 @@ def _check_stage(backend, writer, slots, *, retry=None):
     process = backend.writer_session()[0]
     refusal = _writer_refusal(process, writer.inode, required, observed=observed)
     if (refusal in ("peer_missing", "peer_not_writable") and retry is None and len(required) == 1
-            and any(job == writer.job for job, _, _ in slots)):
+            and (entering or any(job == writer.job for job, _, _ in slots))):
         # A missing peer short-circuits the initial descriptor walk. Still
         # require closure of the exact retiring writer on this first pass.
         if refusal == "peer_missing" and (blocked := _writer_refusal(process, writer.inode)):
