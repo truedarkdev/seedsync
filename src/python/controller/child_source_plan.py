@@ -90,8 +90,49 @@ class ChildSourcePlan:
             return cached.named()
         return {child.name: child for child in source.iter_children()}
 
-    def unscanned_root(self, key: str) -> bool:
-        return self.local is None and key not in self._active
+    def mirror_display_source(
+            self, key: str, child: ChildSourceInput, active_leaf: SystemFile | None,
+    ) -> tuple[SystemFile | None, SystemFile | None] | None:
+        """Bind an omitted measurement to unchanged leaves, never to the whole directory."""
+        selected, source = child.local, child.remote
+        active = self._active.get(key)
+        if source is None or child.file_id in self._active:
+            return None
+        if selected is None and self.local is None and active is None:
+            return None, None
+        # A partial scan can see a sibling first. Only inspect the exact
+        # parent here. Deeper paths still need their own checkpoint.
+        if (os.path.dirname(child.full_path) != self._root_path or self.local is None
+                or not self.local.is_dir or not self.local.is_staging or not exact_scan_name(self.local)
+                or self.local.has_staging_collision or self.local.scan_incomplete):
+            return None
+        if selected is None:
+            if active is not None:
+                if (active.name != self._root_path or active.path_pair_id != self._pair_id or not active.is_dir
+                        or not active.is_staging or active.has_staging_collision or active.scan_incomplete
+                        or not exact_scan_name(active)):
+                    return None
+                if child.name in self._active_names(active):
+                    return None
+            return None, None
+        # A named Stage leaf is not completion evidence. Only a reading
+        # taken with those same stable inputs may bridge the next omission.
+        if (selected.is_dir or not selected.is_staging or selected.has_staging_collision
+                or selected.scan_incomplete or not exact_scan_name(selected) or selected.name != source.name
+                or selected.status_sidecar_ready or not 0 < selected.size == source.size
+                or final_mtime_category(source.mtime_ns, selected.mtime_ns) not in ("exact", "portable_second_match")):
+            return None
+        if active is not None and (
+                active_leaf is None or active_leaf.status_sidecar_ready or active_leaf.size != source.size
+                or final_mtime_category(source.mtime_ns, active_leaf.mtime_ns) not in ("exact", "portable_second_match")):
+            return None
+        return selected, active_leaf
+
+    def _active_names(self, directory: SystemFile) -> dict[str, SystemFile | None]:
+        names = self._active_children.get(id(directory))
+        if names is None:
+            names = self._active_children[id(directory)] = children_by_identity(directory)
+        return names
 
     def mirror_stage(self, child: ChildSourceInput) -> SystemFile | None:
         """Resolve the Active inode separately from Local or a merged display copy."""
@@ -115,10 +156,7 @@ class ChildSourcePlan:
             if (not active.is_dir or not active.is_staging or active.has_staging_collision
                     or active.scan_incomplete or not exact_scan_name(active)):
                 return None
-            names = self._active_children.get(id(active))
-            if names is None:
-                names = self._active_children[id(active)] = children_by_identity(active)
-            active = names.get(part)
+            active = self._active_names(active).get(part)
             if active is None:
                 return None
         if (active.is_dir or not active.is_staging or not exact_scan_name(active) or active.name != remote.name

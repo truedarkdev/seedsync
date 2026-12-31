@@ -94,9 +94,11 @@ class _RecentLiveTransferSnapshot:
     # Keep only the immutable counter sample, never the job or its child tree.
     measurement: _TransferState | None = field(default=None, compare=False, repr=False)
     frozen_folder: bool = False
-    # Only a measurement taken before the first local observation can
-    # bridge an omission without a matching stage checkpoint.
-    unscanned_mirror: bool = field(default=False, compare=False, repr=False)
+    # The two observed leaves (or their joint absence) guard display
+    # continuity only. Do not retain directory trees or infer completion.
+    mirror_display_source: tuple[SystemFile | None, SystemFile | None] | None = field(
+        default=None, compare=False, repr=False,
+    )
     # Active scanner identity and parsed coverage at the last measured mirror child.
     stage_checkpoint: MirrorCheckpoint | None = field(
         default=None, compare=False, repr=False,

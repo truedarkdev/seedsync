@@ -89,15 +89,17 @@ class ChildTransfers:
             statuses=self.statuses, is_stopped=self.is_stopped, child_root_scope=child_root_scope,
         )
 
-    def unscanned_bytes(
+    def omitted_bytes(
             self, file_id: str, status: TransferStatus | None, remote: SystemFile | None, total: int | None,
+            source: tuple[SystemFile | None, SystemFile | None] | None,
     ) -> int | None:
         """A missing child row is not a new measurement or evidence of completion."""
         previous = self.retention.recent.get(file_id)
-        if previous is None or not previous.unscanned_mirror:
+        if previous is None or previous.mirror_display_source is None:
             return None
         size = previous.size_local
-        if (status is not None and not isinstance(status, PendingMeasurement)
+        if (source is not None and all(a is b for a, b in zip(source, previous.mirror_display_source, strict=True))
+                and status is not None and not isinstance(status, PendingMeasurement)
                 and status.type is TransferKind.FOLDER_WORK and status.state is TransferStatus.State.RUNNING
                 and previous.root_file_id == status.file_id and previous.lftp_job_id == status.id
                 and previous.lftp_job_type == status.type.value and previous.stage_checkpoint is None
@@ -112,7 +114,7 @@ class ChildTransfers:
             if (progress is not None and type(progress.size_local) is int
                     and type(total) is int and progress.size_remote == total and size <= progress.size_local <= total):
                 return size
-        self.retention.recent[file_id] = replace(previous, unscanned_mirror=False)
+        self.retention.recent[file_id] = replace(previous, mirror_display_source=None)
         return None
 
     def mirror_handoff_bytes(
@@ -188,7 +190,8 @@ class ChildTransfers:
             self, row: ModelFile, remote: SystemFile | None, local: SystemFile | None,
             transfer: _TransferState | None, *, live_observation: LiveTransferObservation | None,
             file_id: str, remote_has_content: bool, mirror_stage: SystemFile | None = None,
-            reset_checkpoint: bool = False, unscanned_mirror: bool = False,
+            reset_checkpoint: bool = False,
+            display_source: tuple[SystemFile | None, SystemFile | None] | None = None,
     ) -> _RenderedTransfer:
         if transfer is not None and live_observation is not None:
             checkpoint = None
@@ -219,8 +222,9 @@ class ChildTransfers:
                 source=SourceVersion.of(remote) if remote is not None else None, stage_checkpoint=checkpoint,
             )
             if snapshot is not None:
-                if unscanned_mirror and checkpoint is None and live_observation.raw.size_local == snapshot.size_local:
-                    snapshot = replace(snapshot, unscanned_mirror=True)
+                if (display_source is not None and checkpoint is None
+                        and live_observation.raw.size_local == snapshot.size_local):
+                    snapshot = replace(snapshot, mirror_display_source=display_source)
                     self.retention.recent[file_id] = snapshot
                 self.promote_live(file_id, live_observation.file_id, snapshot, live_observation.raw)
         return fill_model_file(row, remote, local, transfer, remote_has_content=remote_has_content,
@@ -373,13 +377,13 @@ class ChildRenderer:
                     observation.status.id, observation.status.type,
                     self.transfers.checkpoint_bytes(_child_file_id, _remote_child, _local_child, observation.raw),
                 )
-            unscanned_mirror = (
-                root_transfers is not None and status is not None and status.type is TransferKind.FOLDER_WORK
-                and root_owns_counter and not isinstance(status, PendingMeasurement)
-                and _child_status is None and not _is_dir and not _child_is_stopped and not finalized
-                and _local_child is None and not _ancestor_has_staging_collision
-                and remote is not None and not remote.scan_incomplete and sources.unscanned_root(root_file_id)
-            )
+            display_source = None
+            if (root_transfers is not None and status is not None and status.type is TransferKind.FOLDER_WORK
+                    and root_owns_counter and not isinstance(status, PendingMeasurement)
+                    and _child_status is None and not _is_dir and not _child_is_stopped and not finalized
+                    and not _ancestor_has_staging_collision and remote is not None and not remote.scan_incomplete
+                    and (observation is not None or _child_file_id in self.transfers.retention.recent)):
+                display_source = sources.mirror_display_source(root_file_id, child, mirror_stage)
             transfer = self.transfers.write_row(
                 _child_model_file,
                 _remote_child,
@@ -388,14 +392,14 @@ class ChildRenderer:
                 live_observation=observation,
                 file_id=_child_file_id,
                 remote_has_content=sources.has_remote_content(_remote_child), mirror_stage=mirror_stage,
-                reset_checkpoint=reset_checkpoint, unscanned_mirror=unscanned_mirror,
+                reset_checkpoint=reset_checkpoint, display_source=display_source,
             )
             if observation is None and _child_file_id in self.transfers.retention.recent:
                 # The root already owns the aggregate. Keep the prior child
                 # count out of coverage, directory credit and action decisions.
-                omitted = unscanned_mirror and rendering.source == "queued_by_root_state"
-                held = self.transfers.unscanned_bytes(
-                    _child_file_id, status if omitted else None, _remote_child, root_model_file.remote_size,
+                omitted = rendering.source == "queued_by_root_state"
+                held = self.transfers.omitted_bytes(
+                    _child_file_id, status if omitted else None, _remote_child, root_model_file.remote_size, display_source,
                 )
                 if held is not None:
                     _child_model_file.transferred_size = held
