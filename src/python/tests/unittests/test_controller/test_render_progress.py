@@ -1915,10 +1915,16 @@ def test_advancing_peer_after_partial_harvest(tmp_path, pair, case):
 @pytest.mark.parametrize("pair", ["one", "two"])
 @pytest.mark.parametrize("coverage", [
     "ready", "waiting", "unknown", "changed_queue", "reset", "replacement", "dispatch", "inode", "growth", "position",
-    "adopted", "late_ingress",
+    "adopted", "late_ingress", "growth_overdue",
 ])
 def test_queue_retains_a_newer_peer_preview(tmp_path, pair, coverage):
+    from contextlib import nullcontext
+
     from common import Constants
+
+    overdue = coverage == "growth_overdue"
+    if overdue:
+        coverage = "growth"
 
     with _downloads(tmp_path) as controller:
         active = controller._Controller__active_scanner
@@ -1966,11 +1972,13 @@ def test_queue_retains_a_newer_peer_preview(tmp_path, pair, coverage):
         assert controller._get_lftp_status_snapshot() is None
         prior = owner.status_future.result(timeout=2)
         consume = state.consume
+        adopted = Event()
 
         def settle(*args, **kwargs):
             result = consume(*args, **kwargs)
             if result.fresh_healthy:
                 state.refresh_at(datetime.now() + timedelta(seconds=5))
+                adopted.set()
             return result
 
         with patch.object(state, "consume", settle):
@@ -2034,12 +2042,24 @@ def test_queue_retains_a_newer_peer_preview(tmp_path, pair, coverage):
                     for listener in listeners:
                         listener.ready.clear()
                     stream = _stream(controller, pair)
-                    with patch.object(state, "consume", settle), _blocked(controller) as turn:
+                    # Keep the scripted preview pending until the next turn.
+                    # The overdue case instead holds the rebuild through the
+                    # real poll deadline and checks intake before release.
+                    interval = nullcontext() if overdue else patch(
+                        "controller.render_progress._ACTIVE_POLL_INTERVAL", timedelta(seconds=5)
+                    )
+                    adopted.clear()
+                    with interval, patch.object(state, "consume", settle), _blocked(controller) as turn:
                         pending = owner.status_future
+                        epoch = controller._Controller__progress_publication_epoch
+                        assert owner.pending_read(epoch).future is pending
                         if coverage == "dispatch":
                             controller._Controller__pending_queues.next_sequence(third)
                         release.set()
                         result = pending.result(timeout=2)
+                        # The worker may start this request after we release it.
+                        calls = command.call_count
+                        assert command.call_args.args == ("jobs -v",)
                         assert result.complete and result.healthy and len(result.statuses) == 4
                         if coverage in ("ready", "growth", "position"):
                             assert all(listener.ready.wait(.5) for listener in listeners)
@@ -2051,14 +2071,21 @@ def test_queue_retains_a_newer_peer_preview(tmp_path, pair, coverage):
                             assert [model.published_file(k).transferred_size for k in keys] == [
                                 20 if coverage == "inode" else 40, 40,
                             ]
-                        assert not turn.done() and owner.status_future is pending and state.adopted is None
+                        if overdue:  # Keep the older render held until intake.
+                            assert adopted.wait(2)
+                            assert state.adopted.statuses is result.statuses
+                            assert command.call_count == calls
+                        else:
+                            assert owner.status_future is pending and state.adopted is None
+                        assert not turn.done()
                     stream.close()
             finally:
                 release.set()
-        if coverage == "inode":
-            # The replacement vetoes preview. QueueRender took this exact
-            # receipt through ordinary intake after the held build released.
+        if coverage == "inode" or overdue:
+            # The inode replacement vetoes preview. The overdue preview was
+            # consumed during the rebuild. Both use the original receipt.
             assert owner.status_future is None
+            assert command.call_count == calls
             fresh = result
         else:
             fresh = owner.status_future.result(timeout=2)
