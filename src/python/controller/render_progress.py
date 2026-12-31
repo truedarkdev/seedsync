@@ -29,6 +29,7 @@ from .pending_folder import MirrorRetirement
 from .pending_regular import RegularRetirement
 from .peer_observation import observe_render_preview
 from .process_wake import queue_busy
+from .queue_dispatch_registry import PendingQueueDispatch
 from .queue_render import QueueContinuation, QueuePollReady, QueueRender, active_generation_snapshot
 from .render_admission import RenderAdmission
 from .render_diagnostics import render_observations
@@ -77,11 +78,18 @@ class _Placements:
     snapshot: PendingCompletionSnapshot
     records: tuple[RegularRetirement, ...]
     mirrors: tuple[tuple[str, str, str, MirrorRetirement], ...]
+    waiting: tuple[tuple[str, PendingQueueDispatch, int], ...]
 
     def current(self, controller):
         pending = controller._pending_completions
         authority = regular_authority(controller, pending)
+        queues = controller._Controller__pending_queues
         return (pending.snapshot() is self.snapshot
+                and (not self.waiting or len(queues) == len(self.waiting))
+                and all(queues.get(key) is item and queues.owns_file_check(key, sequence)
+                        and key not in pending
+                        and not controller._Controller__is_explicitly_stopped(item.name, item.path_pair_id)
+                        for key, item, sequence in self.waiting)
                 and all(pending.folders.mirror(key) is retired and monotonic() < retired.deadline
                         and retired.baseline[0] == controller._Controller__local_scan_process.session_token
                         and authority.binding(key, pair) == retired.binding and authority.contains(name, pair)
@@ -109,6 +117,7 @@ class _ReleasedRead:
     started_ns: int
     writers: tuple[tuple[str, int, int], ...]
     membership: tuple
+    placements: _Placements | None
 
     def continuing(self, controller, current):
         # The normal consumer must have adopted precisely this positive read.
@@ -117,8 +126,7 @@ class _ReleasedRead:
         if (positive is None or positive.started_ns != self.started_ns
                 or positive.publication_epoch != self.epoch or positive.statuses is not current.statuses
                 or positive.identities != self.membership
-                or current.stage_recheck is not None or controller._pending_completions
-                or controller._Controller__pending_queues or len(self.writers) != len(current.statuses)):
+                or current.stage_recheck is not None or controller._Controller__pending_queues or len(self.writers) != len(current.statuses)):
             return False
         return all(row.type is TransferKind.SEGMENTED and row.state is TransferStatus.State.RUNNING
                    and (row.file_id, row.id, controller.transfer_lifecycle.epoch(row.file_id)) == identity
@@ -137,7 +145,7 @@ def _placement_blocker(controller, transfer, marker, current):
         return "origin"
     if current.staged_display:
         return "staged_display"
-    placements = marker.placements if isinstance(marker, _PartialPreview) else None
+    placements = marker.placements
     if placements is not None and not placements.current(controller):
         return "placement_changed"
     if controller._pending_completions and placements is None:
@@ -154,43 +162,60 @@ def _placement_blocker(controller, transfer, marker, current):
     return None
 
 
-def _disjoint_placements(controller, rows):
-    """Only verified retirements can share a render with an all-regular writer census."""
+def _disjoint_placements(controller, rows, *, allow_waiting=False, trace=None):
+    """Bind verified retirements and any stationary Queue attempts outside the writer paths."""
+    def refuse(reason):
+        if trace is not None:
+            trace.skip(reason)
+        return None
+
     snapshot = controller._pending_completions.snapshot()
     paths = controller._placement_paths
     model = controller._Controller__model
     # Bound path comparisons on the controller. Larger sets retain the
     # ordinary exclusive placement pass.
-    if (not rows or not snapshot.file_ids or len(snapshot.file_ids) * len(rows) > 64
-            or any(row.type is not TransferKind.SEGMENTED or row.state is not TransferStatus.State.RUNNING
-                   for row in rows)):
-        return None
-    retiring, records, mirrors = [], [], []
+    if not rows or not snapshot.file_ids or len(snapshot.file_ids) * len(rows) > 64:
+        return refuse("placement_scope")
+    if any(row.type is not TransferKind.SEGMENTED for row in rows):
+        return refuse("placement_nonregular")
+    retiring, records, mirrors, waiting = [], [], [], []
     for key in snapshot.file_ids:
         file = model.published_file(key)
         record = controller._pending_completions.regular.record(key)
         if (file is None or not file.path_pair_id or file.explicitly_stopped
                 or (route := queue_transfer_paths(file, paths)) is None):
-            return None
+            return refuse("retirement_path")
         if file.is_dir:
             retired = controller._pending_completions.folders.mirror(key)
             if (record is not None or retired is None or file.parent is not None
                     or type(retired.binding.lifecycle_epoch) is not int):
-                return None
+                return refuse("retirement_folder")
             mirrors.append((key, file.full_path, file.path_pair_id, retired))
         else:
             if (record is None or (record.name, record.pair_id) != (file.full_path, file.path_pair_id)
                     or regular_job_identity(record.job) is None):
-                return None
+                return refuse("retirement_regular")
             records.append(record)
         retiring.append(route)
+    queues = controller._Controller__pending_queues
     for row in rows:
+        if row.state is not TransferStatus.State.RUNNING:
+            item = queues.get(row.file_id)
+            if (not allow_waiting or row.state is not TransferStatus.State.QUEUED or item is None
+                    or len(rows) * len(queues) > 64 or not queues.owns_file_check(row.file_id, item.operation_sequence)):
+                return refuse("placement_queue_owner")
+            if not _disjoint_preview(model, paths, row, rows):
+                return refuse("placement_queue_path")
+            waiting.append((row.file_id, item, item.operation_sequence))
         file = model.published_file(row.file_id)
         if (file is None or file.is_dir or (route := queue_transfer_paths(file, paths)) is None
-                or route[0] != row.remote_path or posixpath.dirname(route[1]).rstrip("/") + "/" != row.local_path
-                or any(configured_transfers_overlap(route, peer) for peer in retiring)):
-            return None
-    return _Placements(snapshot, tuple(records), tuple(mirrors))
+                or route[0] != row.remote_path or posixpath.dirname(route[1]).rstrip("/") + "/" != row.local_path):
+            return refuse("placement_peer_path")
+        if any(configured_transfers_overlap(route, peer) for peer in retiring):
+            return refuse("placement_overlap")
+    if waiting and len(waiting) != len(queues):
+        return refuse("placement_queue_census")
+    return _Placements(snapshot, tuple(records), tuple(mirrors), tuple(waiting))
 
 
 def disjoint_regular_retirement(controller, previous, rows):
@@ -266,7 +291,7 @@ class RenderProgress:
             marker, owner.placement_preview = owner.placement_preview, None
             current = owner.status.origin(epoch)
             released = isinstance(marker, _ReleasedRead)
-            placements = marker.placements if isinstance(marker, _PartialPreview) else None
+            placements = marker.placements if marker is not None else None
             blocker = _placement_blocker(controller, transfer, marker, current)
             if blocker is not None:
                 trace.record("capture", "placement_turn", evidence={"blocked_by": blocker})
@@ -401,7 +426,11 @@ class RenderProgress:
                     continue
             roots[key] = _Root(prior, shown, controller.transfer_lifecycle.epoch(key), active, initial)
         consumed = {row.file_id for row in transfer.rows.consumed}
-        if (released or placements is not None) and len(roots) != len(seen):
+        # Waiting dispatches can only remain spectators. Every running
+        # row still needs its own independently verified measurement.
+        if (released or placements is not None) and (
+                len(roots) + len(queued) != len(seen)
+                or queued != ({item[0] for item in placements.waiting} if placements is not None else set())):
             trace.record("capture", "placement_turn", eligible=len(roots), evidence={"blocked_by": "partial_census"})
             return None
         if not roots or not (seen - queued <= consumed <= seen) or len(consumed) != len(transfer.rows.consumed):
@@ -426,7 +455,8 @@ class RenderProgress:
             return None
         reason = "pending_read" if source == "cached_inflight" else "handoff" if lane.deadline is None else "scheduled"
         trace.record("capture", reason, eligible=len(roots),
-                     evidence={"released_read": True} if released else None)
+                     evidence={"released_read": released, "disjoint": placements is not None}
+                     if released or placements is not None else None)
         return lane
 
     @classmethod
@@ -780,7 +810,7 @@ class RenderProgress:
                 and not self.transfer.retired_folders
                 and self.transfer.evictions is None):
             measured = next(row for row in eligible if row.file_id in changed)
-            placements = (_disjoint_placements(self.controller, result.statuses)
+            placements = (_disjoint_placements(self.controller, result.statuses, allow_waiting=True, trace=self.trace)
                           if self.controller._pending_completions else None)
             if placements is not None or not self.controller._pending_completions:
                 self.partial = poll, _PartialPreview(self.epoch, self.active_session, ref(measured), placements)
@@ -966,21 +996,25 @@ class RenderProgress:
             if self.partial is not None and not superseded and owner.pending_read(self.epoch) is self.partial[0]:
                 owner.placement_preview = self.partial[1]
             elif (not superseded and poll is owner.pending_read(self.epoch) and self.current()
-                  and not self.placements and not controller._pending_completions
-                  and not controller._Controller__pending_queues and self.receipt is not None
+                  and self.placements is None and not controller._Controller__pending_queues
+                  and self.receipt is not None
                   and owner.status._poll_started_ns is not None
                   and self.receipt.census is not None
                   and len(self.roots) == len(self.receipt.statuses) <= 64):
                 # The read had no preview decision. A new submission or discard
                 # clears this hint. Only normal intake can establish continuity.
-                owner.placement_preview = _ReleasedRead(
-                    self.epoch, self.active_session, owner.status._poll_started_ns,
-                    tuple((key, root.active.id, root.epoch) for key, root in self.roots.items()),
-                    self.receipt.census[0],
-                )
+                placements = (_disjoint_placements(controller, self.receipt.statuses, trace=self.trace)
+                              if controller._pending_completions else None)
+                if placements is not None or not controller._pending_completions:
+                    owner.placement_preview = _ReleasedRead(
+                        self.epoch, self.active_session, owner.status._poll_started_ns,
+                        tuple((key, root.active.id, root.epoch) for key, root in self.roots.items()),
+                        self.receipt.census[0], placements,
+                    )
             release_evidence = {
                 "poll_unobserved": poll is owner.pending_read(self.epoch),
                 "placement_pending": bool(controller._pending_completions),
+                "waiting": len(self.queued), "writers": len(self.roots),
                 "preview_bound": owner.placement_preview is not None,
                 "resumed": self.resumed,
             }
