@@ -2,6 +2,7 @@ from controller.path_pair_refresh import PathPairRefreshRequests
 from datetime import datetime, timedelta
 import copy
 import errno
+import gc
 import os
 import json
 import logging
@@ -28968,10 +28969,15 @@ class TestController(unittest.TestCase):
         self.controller._Controller__lftp.backend_name = "lftp"
         queued = threading.Event()
         release = threading.Event()
+        finished = threading.Event()
+        queue_thread = None
 
         def blocking_queue(*_args, **_kwargs):
+            nonlocal queue_thread
+            queue_thread = threading.current_thread()
             queued.set()
             release.wait(2)
+            finished.set()
 
         self.controller._Controller__lftp.queue.side_effect = blocking_queue
         remote_file = SimpleNamespace(name="movie.mkv", path_pair_id=None, is_dir=False)
@@ -28979,11 +28985,15 @@ class TestController(unittest.TestCase):
             with patch("controller.controller.os.listdir", return_value=["movie.mkv.lftp"]), \
                     patch("controller.startup_resume.safe_recovery_staging_entry",
                                  side_effect=lambda root, name, _is_dir: os.path.join(root, name)):
+                # Collect cycles left by earlier fixtures before timing dispatch.
+                gc.collect()
                 started_at = time.monotonic()
                 self.controller._Controller__recover_interrupted_downloads([remote_file])
                 self.assertLess(time.monotonic() - started_at, 0.2)
                 # The executor revalidates the staging artifact before entering Queue.
                 self.assertTrue(queued.wait(1))
+                self.assertIsNot(queue_thread, threading.current_thread())
+                self.assertFalse(finished.is_set())
                 file_id = ModelFile.build_file_id("movie.mkv", None)
                 self.assertIn(file_id, self.controller._Controller__pending_queues._pending)
         finally:

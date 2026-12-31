@@ -2,9 +2,11 @@
 import os
 import shutil
 import sys
+from unittest.mock import patch
 
 import pytest
 
+from controller.child_placement import NativeChildScanPublication
 from lftp import LftpJobStatus
 from model import ModelFile
 from tests.unittests.test_controller.test_default_mirror_handoff import _default_mirror_controller
@@ -15,11 +17,23 @@ from tests.unittests.test_controller.test_deferred_regular_handoff import _recor
 @pytest.mark.parametrize("scan", ["local", "both"])
 @pytest.mark.parametrize("event", [
     "omitted", "fresh_count", "changed_job", "changed_source", "smaller_total", "revoked",
-    "zero", "stopped", "arrival", "replacement", "active_refresh", "disappeared",
+    "zero", "stopped", "arrival", "arrival_during_move", "replacement", "active_refresh", "disappeared",
     "mismatch", "partial", "active_reset", "empty", "queued",
 ])
 def test_scanned_mirror_progress(tmp_path, scan, event):
-    with _default_mirror_controller(tmp_path) as (owner, remote, stage, final, active, local, sources, poll, _):
+    # A full staged child can finish preparing between scripted polls. Keep
+    # its placement from fencing a scan until the test opens that fence.
+    with _default_mirror_controller(tmp_path) as fixture, \
+            patch.object(NativeChildScanPublication, "ready", return_value=False):
+        owner, remote, stage, final, active, local, sources, poll, _ = fixture
+        key = ModelFile.build_file_id("batch", "one")
+        builder = owner._Controller__model_builder
+
+        def local_names():
+            tree = builder.get_local_source_root(key)
+            assert tree is not None
+            return {child.name for child in tree.iter_children()}
+
         folder = remote / "batch"
         folder.mkdir()
         for name in "abc":
@@ -71,12 +85,12 @@ def test_scanned_mirror_progress(tmp_path, scan, event):
                 os.utime(folder / name, (1700000010,) * 2)
             sources._ScannerProcess__run_inline_scan()
         elif event == "revoked":
-            owner._Controller__model_builder.evict_transfer_progress_for_lifecycle(
+            builder.evict_transfer_progress_for_lifecycle(
                 {seen[name]["file_id"] for name in "ac"})
         elif event == "stopped":
             owner._Controller__persist.stopped_file_names.update(seen[name]["file_id"] for name in "ac")
-        elif event in ("arrival", "replacement", "disappeared"):
-            if event != "arrival":
+        elif event in ("arrival", "arrival_during_move", "replacement", "disappeared"):
+            if event in ("replacement", "disappeared"):
                 (initial / "c").unlink()
                 if event == "replacement":
                     shutil.copy2(folder / "c", initial / "c")
@@ -87,7 +101,20 @@ def test_scanned_mirror_progress(tmp_path, scan, event):
         omitted = [None, 880, None]
         counts = {"zero": [0, 880, 0], "fresh_count": [920, 880, 995]}.get(event, omitted)
         total = 400 if event == "smaller_total" else 2880
-        owner._Controller__model_builder.request_rebuild()
+        if event == "arrival_during_move":
+            # A move starting after the scan protects the earlier inventory.
+            updater = owner._Controller__updater
+            token = updater.begin_final_move_local_root_invalidation("batch", "one", local.generation)
+            assert token is not None
+            try:
+                builder.request_rebuild()
+                held = sample(total, counts)
+                assert local_names() == {"b", "c"}
+                assert held["c"]["transferred_size"] == 990
+            finally:
+                updater.finish_final_move_local_root_invalidation("batch", "one", token, False)
+            local._ScannerProcess__run_inline_scan()
+        builder.request_rebuild()
         now = sample(total, counts, number=2 if event == "changed_job" else 1, queued=event == "queued")
         if event == "omitted":
             for name, previous in (("a", 880), ("c", 990)):
@@ -98,7 +125,7 @@ def test_scanned_mirror_progress(tmp_path, scan, event):
                 for field in ("local_present", "local_size", "complete_local_coverage"):
                     assert leaf[field] == seen[name][field]
             assert now["b"]["transferred_size"] == 880
-            assert _record(owner, ModelFile.build_file_id("batch", "one"))["transferred_size"] == total
+            assert _record(owner, key)["transferred_size"] == total
             assert sample(2900, omitted)["c"]["transferred_size"] == 990
             assert not list((final / "batch").glob("*"))
             assert all((initial / name).is_file() for name in "abc")
@@ -108,12 +135,13 @@ def test_scanned_mirror_progress(tmp_path, scan, event):
             if event == "zero":
                 assert sample(2900, omitted)["a"]["transferred_size"] != 880
             return
-        if event in ("arrival", "replacement", "disappeared") and scan == "both":
+        if event in ("arrival", "arrival_during_move", "replacement", "disappeared"):
+            assert local_names() == ({"a", "b"} if event == "disappeared" else {"a", "b", "c"})
             # The active tree can still be selected for this row.
-            if not now["a"]["local_present"]:
+            if scan == "both" and not now["a"]["local_present"]:
                 assert now["c"]["transferred_size"] != 990
                 active._ScannerProcess__run_inline_scan()
-                owner._Controller__model_builder.request_rebuild()
+                builder.request_rebuild()
                 now = sample(total, counts)
                 assert now["a"]["local_present"]
         assert now["a"]["transferred_size"] != 880
