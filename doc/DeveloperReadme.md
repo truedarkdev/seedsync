@@ -623,8 +623,7 @@ and `linux/arm/v7` through the existing CI gates.
    explicitly authorizes the release through the existing CI route.
 3. Check existing tags. Never move or recreate a published release tag to repair
    a release. Validate the exact `vX.Y.Z` grammar and bind the local tag to the
-   chosen commit. Only the maintainer may publish Git refs. After the pre-tag
-   unit gates pass, the maintainer deliberately publishes that exact verified
+   chosen commit. After the pre-tag unit gates pass, publish the approved
    `vX.Y.Z` tag/source, authorizing CI to build, test and automatically promote
    its same-run immutable artifact only after all supported platform gates pass.
    This authorizes the existing CI route; it does not authorize agent or manual
