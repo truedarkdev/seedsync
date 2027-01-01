@@ -1,7 +1,10 @@
 # Installation
 
-SeedSync requires installation on a local machine.
-Nothing needs to be installed on the remote server.
+Install SeedSync on the machine that will store your downloads. SeedSync connects to the remote Linux server over SSH and copies a small scanner there. You only need to run SeedSync locally.
+
+**Already running v0.8.6?** Read the [upgrade and recovery guide](upgrade.md) before changing images.
+
+Keep first-time setup on a trusted network. The first browser to complete the claim becomes the administrator. Open SeedSync in your own browser and complete that step before exposing the service to other clients.
 
 ## Requirements
 
@@ -63,8 +66,13 @@ Select the section for your platform:
     only when the root and every entry already have exactly that UID/GID, and
     then narrows the root to mode `0700`. Symlinks, nested mounts, hard-linked
     files, owner mismatches, and conflicting `PUID`/`PGID` values still abort
-    startup. This compatibility path is intended for image-only upgrades; use
-    the root-start `PUID`/`PGID` model for new deployments.
+    startup. If the image has no account for that numeric UID, the entrypoint
+    provides a private identity for OpenSSH. This compatibility path supports
+    image-only upgrades. Use the root-start `PUID`/`PGID` model for new deployments.
+
+    Only trusted administrators should control the Docker daemon. During
+    startup, keep other processes from writing to the configuration directory
+    or holding it open for writing, including processes running as the same user.
 
     If you need different container file permissions, set `UMASK` to an octal value such as `002` before starting Docker. Invalid values abort startup. The container runs with the configured primary `PUID`/`PGID` only, so it does not retain supplementary groups; mounted paths should be writable by that UID/GID. Container-path prefixes are not special: SeedSync validates the roots actually used by enabled path pairs and active staging/extraction settings. You may omit an explicit `/downloads` bind after enabled path pairs use other mounted roots; disabled historical pairs do not require their old roots. Original deployments can keep `/downloads` unchanged.
 
@@ -154,7 +162,15 @@ contract. Use the tracked Windows Compose override below; it replaces only the
 SeedSync's web-based GUI can be accessed at [http://localhost:8800](http://localhost:8800).
 Or in case of docker, whatever host port you specified in the `-p <port>:8800` option.
 
-You may also access it from another device by replacing 'localhost' with the IP address or hostname of the machine where it is installed.
+The example above publishes the port on the local machine only. To connect
+from another device, use a trusted network or proxy that can reach the
+service. After setup, the default configuration requires an authenticated
+browser session or a valid API key. Browser changes also require the same origin.
+
+If you use a reverse proxy, overwrite any client-supplied `X-Forwarded-Host`
+and `X-Forwarded-Proto` headers. HTTPS-proxied sessions use `Secure` cookies.
+Plain HTTP is supported on trusted local networks. The [migration page](upgrade.md#connection-and-proxy-settings)
+uses different origin checks.
 
 ### Fully open browser-auth compatibility mode
 

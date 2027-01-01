@@ -21,5 +21,6 @@ repo_url: https://github.com/truedarkdev/seedsync
 nav:
   - Home: index.md
   - Installation: install.md
+  - Upgrade from v0.8.6: upgrade.md
   - Usage: usage.md
   - FAQ: faq.md

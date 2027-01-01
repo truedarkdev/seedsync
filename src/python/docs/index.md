@@ -17,6 +17,7 @@ External links:
 * GitHub: [truedarkdev/seedsync](https://github.com/truedarkdev/seedsync)
 * Releases: [Latest release](https://github.com/truedarkdev/seedsync/releases/latest)
 * Installation Guide: [install.md](install.md)
+* [Upgrade from v0.8.6](upgrade.md)
 * Usage Guide: [usage.md](usage.md)
 
 ## Quick start
@@ -24,4 +25,4 @@ External links:
 1. Follow the [Installation Guide](install.md) to run the container.
 2. Open the web UI at `http://localhost:8800`.
 3. Go to Settings and configure your remote server and local paths.
-4. Set up the [recommended workflow](usage.md#recommended-setup) with hard links and `Delete remote files after download` so SeedSync syncs newly completed items without touching seeding originals.
+4. To keep seeding, leave remote deletion off or follow the [hard-link setup](usage.md#recommended-setup) for a separate completion directory.

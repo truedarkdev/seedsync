@@ -2,19 +2,17 @@
 
 ## Recommended Setup
 
-The best way to use SeedSync is with hard links and a dedicated completion directory. This setup helps avoid duplicate syncing and re-downloading in the intended workflow, including after a container restart.
+To keep seeding, leave **Delete remote files after download** off when SeedSync watches your original files. If you want SeedSync to clear finished items from a separate inbox, use hard links as described below.
 
 ### How it works
 
 1. Configure your torrent client (qBittorrent, ruTorrent, etc.) to hard link completed downloads into a dedicated directory. For example, if your client downloads to `/downloads/tv`, have it hard link completed files to `/downloads/complete`.
 2. Point SeedSync at the completion directory (`/downloads/complete`).
-3. Enable `Auto-queue` and turn on `Delete remote files after download` in Settings.
+3. Enable **Auto-queue**. Check that the watched directory contains only the extra links, with the originals still in the torrent client's directory. Only then enable **Delete remote files after download** if you want the extra links removed.
 
-Hard links don't consume extra disk space on the seedbox - they create another reference to the same data on disk. When SeedSync finishes syncing and deletes from `/downloads/complete`, only the hard-link copy is removed. The original file stays intact for seeding.
+Hard links give the same data two names without storing a second copy. Removing a link from `/downloads/complete` leaves the original in place for seeding.
 
-:::note
-Hard links only work when both directories are on the same filesystem or device. If your download and completion directories are on different mounts, use a bind mount to place them on the same filesystem, or use a copy-on-complete script instead (at the cost of extra disk space).
-:::
+**Both directories must be on the same filesystem.** Across filesystems, use a separate copy instead. A copy takes additional space.
 
 ### Setting up hard links
 
@@ -30,27 +28,21 @@ Hard links only work when both directories are on the same filesystem or device.
 └── complete/        ← Hard links go here, SeedSync watches this directory
 ```
 
-:::tip
-This setup also solves the common problem of setting up SeedSync on a seedbox that already has many existing files. Since only newly completed downloads get hard-linked into the completion directory, SeedSync won't try to sync your entire library.
-:::
+To start with new downloads only, leave existing files out of the completion directory.
 
 ## Dashboard
 
-The Dashboard page shows all the files and directories on the remote server and the local machine.
-Here you can manually queue files to be transferred, extract archives and delete files.
-If you use path pairs, the Dashboard and Files page also show which configured source path a file came from.
-This keeps duplicate names distinguishable and lets you see per-path-pair activity at a glance.
+With one folder pair, the Dashboard opens the file list directly. With multiple enabled pairs, it shows the local file count, storage use and transfer progress for each library. Select a library in the sidebar to open its file list.
 
-When multiple path pairs are enabled, the files list shows a small source label with the path-pair name for each file.
-The files page also includes a path-pair stats card so you can compare queued, downloading, completed, and other counts across sources.
+Search by name or filter by status. Select one file to see its actions. To work with several files or folders, tick their checkboxes and use the toolbar above the list. You can queue or stop downloads, extract archives and delete local or remote copies. The available actions depend on the items you select.
+
+For a large library, choose 25, 50, 100, 500 or 1,000 items per page, or choose **All** to scroll through the full list. Search and sorting apply to the whole library, even when you browse one page at a time. SeedSync remembers your page size in this browser.
 
 ## Path Pairs
 
-Path pairs let you sync multiple remote/local directory combinations in one SeedSync instance.
-Configure them in `Settings > Path Pairs`.
-On the Files page, each file can show a source label with its path-pair name so duplicate filenames stay distinguishable.
-When multiple enabled path pairs are active, the Files page also shows a path-pair statistics card for per-source totals and activity.
-`Enabled` controls whether a path pair is active, and `Auto-queue` is applied per path pair.
+A path pair connects a remote folder to a local destination. In **Settings > Path Pairs**, choose **Add Path Pair**, give it a name and enter both paths. For example, map `/completed/films` on your seedbox to `/library/films` on the machine running SeedSync. In Docker, use the path inside the container.
+
+Select **Enabled** to activate the pair. Turn on **Auto-queue** for folders you want SeedSync to watch for automatic downloads. Leave it off to queue items by hand.
 
 To relocate an enabled local path without losing its path-pair identity or history, first expose the same
 data under both the old and new container paths (for example, keep `/downloads/root-a` and add
@@ -72,11 +64,23 @@ requirement.
 
 ## AutoQueue
 
-AutoQueue queues all newly discovered files on the remote server.
-You can also restrict AutoQueue to pattern-based matches (see this option in the Settings page).
-When pattern restriction is enabled, the AutoQueue page is where you can add or remove patterns.
-Any files or directories on the remote server that match a pattern will be automatically queued for transfer.
-With path pairs, auto-queue is evaluated per enabled path pair based on that pair's `Auto-queue` setting.
+AutoQueue adds newly discovered files and directories to the download queue. To narrow that selection, open **Settings > AutoQueue**, select **Restrict to patterns** and add filename patterns. For example, `*.flac` matches names ending in `.flac`, and `Trail Notes*` matches names beginning with `Trail Notes`.
+
+The patterns are shared. When path pairs are enabled, each pair's **Auto-queue** switch replaces the global switch. You can still queue individual items manually.
+
+## Staging downloads
+
+To keep work in progress on fast storage, mount the drive in Docker at a path such as `/staging` and set **Settings > Connections > Staging Directory** (`lftp.staging_path`) to that path. SeedSync moves completed downloads to their final folders. Leave the field blank to use the `incomplete` directory under the local destination.
+
+## Notifications
+
+In **Settings > Notifications**, choose a webhook or the Apprise API. Select the events you want to hear about, such as a completed download or extraction. Save the settings and use **Test notification** to check delivery.
+
+## Logs
+
+Open **Logs** to see live messages or search history by text, severity, logger or time range. In Docker, use `docker logs <container-id>` to check startup problems. For a Debian installation, look under `~/.seedsync/log/seedsync.log` in the service user's home directory.
+
+If you share a log excerpt, remove credentials, server addresses and private paths first.
 
 ## Breadcrumb Trace
 
