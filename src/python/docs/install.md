@@ -230,9 +230,13 @@ It is strongly recommended that you set up key-based authentication.
 
 ## <a name="install-ubuntu"></a> Deb Package (Linux/Ubuntu)
 
-1. Download the deb package from the [latest](https://github.com/truedarkdev/seedsync/releases/latest) release
+GitHub Releases include release notes and Docker image details. SeedSync does
+not currently publish Debian packages. For a published build, use the
+[Docker image](#install-docker).
 
-2. From the download directory, install the package and its dependencies. Replace `seedsync.deb` with the downloaded filename.
+1. If you built a Debian package locally, open the directory containing it.
+
+2. Install the package and its dependencies. Replace `seedsync.deb` with your package filename.
 
         :::bash
         sudo apt install ./seedsync.deb

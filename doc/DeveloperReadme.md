@@ -641,10 +641,18 @@ and `linux/arm/v7` through the existing CI gates.
    `RELEASE_SOURCE_COMMIT` matching clean tracked HEAD and the local
    `refs/tags/vX.Y.Z` commit, plus matching runtime package, first changelog and
    About versions. It does not repair tags or metadata.
-6. Retrieve the public version and `latest` manifests and confirm the approved
-   digest, source/version evidence and all supported platform entries. Keep
-   Debian artifacts local while direct/deb publication remains disabled.
-7. If any gate, promotion or retrieval fails, report the completed and missing
+6. On a version tag push, CI creates a [GitHub Release](https://github.com/truedarkdev/seedsync/releases)
+   after Docker Hub promotion verifies both public tags. The release uses the
+   first changelog entry from the tested commit, the versioned Docker pull
+   command and the tested manifest digest. Only this job needs `contents: write`.
+   Branch pushes, pull requests and manual runs do not create GitHub Releases.
+7. Check the release notes and tag against the tested commit. Retrieve the
+   public version and `latest` manifests and confirm the approved digest and
+   all supported platform entries. Debian packages remain CI artifacts only.
+   If only the GitHub Release job fails, check the tag and any existing release
+   before rerunning just that job. It leaves published releases unchanged and
+   stops on a draft or prerelease.
+8. If any gate, promotion or retrieval fails, report the completed and missing
    boundaries. Do not claim the release is complete, blindly rebuild, or retag
    an unrelated diagnostic image. Preserve receipts and investigate the first
    missing boundary before retrying an approved action.
