@@ -408,8 +408,16 @@ jobs:
           gh api -H 'Accept: application/vnd.github.raw+json' \
             "$repo/contents/src/debian/changelog?ref=$GITHUB_SHA" > changelog
           [[ "$(dpkg-parsechangelog -lchangelog -SVersion)" == "$version" ]]
-          # Keep only the newest entry's bullets, without the Debian header or signature.
-          dpkg-parsechangelog -lchangelog -SChanges | sed -n '/^  /s/^  //p' > notes.md
+          # GitHub renders newlines as hard breaks. Join Debian continuation lines within each bullet.
+          dpkg-parsechangelog -lchangelog -SChanges | awk '
+            /^  \* / {
+              if (bullet) print bullet
+              bullet = substr($0, 3)
+              next
+            }
+            /^    / && bullet { sub(/^ +/, ""); bullet = bullet " " $0 }
+            END { if (bullet) print bullet }
+          ' > notes.md
           grep -q '^\* ' notes.md
           printf '\n## Docker image\n\n`docker pull truedarkdev/seedsync:%s`\n\nDigest: `%s`\n' \
             "$version" "$IMAGE_DIGEST" >> notes.md

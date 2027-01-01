@@ -14,6 +14,7 @@
   <a href="https://github.com/truedarkdev/seedsync/releases/latest">
     <img src="https://img.shields.io/github/v/release/truedarkdev/seedsync" alt="Release">
   </a>
+  <a href="https://hub.docker.com/r/truedarkdev/seedsync"><img src="https://img.shields.io/docker/pulls/truedarkdev/seedsync?logo=docker&amp;logoColor=white&amp;label=Docker%20Hub%20pulls&amp;color=2496ED" alt="Docker Hub pulls"></a>
   <a href="https://github.com/truedarkdev/seedsync/blob/master/src/angular/package.json">
     <img src="https://img.shields.io/badge/Angular-21-DD0031?logo=angular&logoColor=white" alt="Angular 21">
   </a>
