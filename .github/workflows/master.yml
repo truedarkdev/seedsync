@@ -369,3 +369,48 @@ jobs:
 
   # Deb packages remain build- and e2e-tested, but are not published until the
   # direct/deb upgrade path has its own certification evidence.
+
+  publish-github-release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')
+    needs: [ build-docker-image, publish-docker-image ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish release notes for the verified Docker image
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          IMAGE_DIGEST: ${{ needs.build-docker-image.outputs.staging_digest }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          repo="repos/$GH_REPO"
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [[ "$(gh api "$repo/commits/refs/tags/$tag" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "Release tag no longer points to the tested commit" >&2
+            exit 1
+          fi
+
+          if state=$(gh release view "$tag" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease'); then
+            if [[ "$state" != false ]]; then
+              echo "Refusing to replace a draft or prerelease for $tag" >&2
+              exit 1
+            fi
+            echo "Release $tag already published. Leaving it unchanged."
+            exit 0
+          fi
+
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "$repo/contents/src/debian/changelog?ref=$GITHUB_SHA" > changelog
+          [[ "$(dpkg-parsechangelog -lchangelog -SVersion)" == "$version" ]]
+          # Keep only the newest entry's bullets, without the Debian header or signature.
+          dpkg-parsechangelog -lchangelog -SChanges | sed -n '/^  /s/^  //p' > notes.md
+          grep -q '^\* ' notes.md
+          printf '\n## Docker image\n\n`docker pull truedarkdev/seedsync:%s`\n\nDigest: `%s`\n' \
+            "$version" "$IMAGE_DIGEST" >> notes.md
+          gh release create "$tag" --verify-tag --title "SeedSync $tag" --notes-file notes.md
